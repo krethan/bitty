@@ -1,7 +1,7 @@
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
-use crate::{bundle, HyperVector};
+use crate::{bundle, BitHNSW, HyperVector};
 
 /// Streaming hypervector memory with a dense-window cutover.
 ///
@@ -27,6 +27,11 @@ pub struct ContextMemoryConfig {
     pub min_similarity: f32,
     /// Seed for the deterministic token codebook.
     pub seed: u64,
+    /// Use a `BitHNSW` index for approximate record retrieval.
+    ///
+    /// This trades a small accuracy loss for sub-linear probe time when there
+    /// are many small records.
+    pub use_hnsw: bool,
 }
 
 impl Default for ContextMemoryConfig {
@@ -38,6 +43,7 @@ impl Default for ContextMemoryConfig {
             window: 16,
             min_similarity: 0.5,
             seed: 0x5EED_C0DE,
+            use_hnsw: false,
         }
     }
 }
@@ -58,6 +64,7 @@ pub struct ContextMemory {
     window_keys: Vec<HyperVector>,
     window_tokens: Vec<u32>,
     records: Vec<ChunkRecord>,
+    hnsw: Option<BitHNSW<usize>>,
     position: usize,
 }
 
@@ -67,12 +74,14 @@ impl ContextMemory {
         let codebook = (0..config.vocab_size)
             .map(|_| HyperVector::random_with(config.dims, &mut rng))
             .collect();
+        let hnsw = config.use_hnsw.then(|| BitHNSW::new(config.dims));
         Self {
             config,
             codebook,
             window_keys: Vec::new(),
             window_tokens: Vec::new(),
             records: Vec::new(),
+            hnsw,
             position: 0,
         }
     }
@@ -118,6 +127,22 @@ impl ContextMemory {
         items
     }
 
+    /// Approximate best-matching record using an HNSW index.
+    ///
+    /// Requires `use_hnsw: true` in the config.  Returns `None` if the index
+    /// is disabled, empty, or the nearest neighbor is below `min_similarity`.
+    pub fn probe_hnsw(&mut self, query: &HyperVector) -> Option<(f32, &ChunkRecord)> {
+        let hnsw = self.hnsw.as_mut()?;
+        let (_distance, idx) = hnsw.search_nearest(query)?;
+        let rec = self.records.get(idx)?;
+        let sim = query.similarity(&rec.key);
+        if sim >= self.config.min_similarity {
+            Some((sim, rec))
+        } else {
+            None
+        }
+    }
+
     /// Bundle of the current dense-window keys (empty window -> zero vector).
     pub fn window_bundle(&self) -> HyperVector {
         if self.window_keys.is_empty() {
@@ -143,6 +168,11 @@ impl ContextMemory {
         self.window_keys.len()
     }
 
+    /// Tokens currently held dense in the window.
+    pub fn window_tokens(&self) -> &[u32] {
+        &self.window_tokens
+    }
+
     pub fn n_records(&self) -> usize {
         self.records.len()
     }
@@ -152,17 +182,24 @@ impl ContextMemory {
     }
 
     fn evict(&mut self) {
-        while self.window_keys.len() > self.config.window {
-            let take = self.config.chunk_items.min(self.window_keys.len());
+        // Keep the most recent `window` tokens dense; bundle older tokens into
+        // `chunk_items`-sized records once the buffer grows past that.
+        while self.window_keys.len() >= self.config.window + self.config.chunk_items {
+            let take = self.config.chunk_items;
             let tokens: Vec<u32> = self.window_tokens.drain(..take).collect();
             let keys: Vec<HyperVector> = self.window_keys.drain(..take).collect();
             let start = self.position - self.window_keys.len() - take;
             let refs: Vec<&HyperVector> = keys.iter().collect();
+            let key = bundle(&refs);
+            let idx = self.records.len();
             self.records.push(ChunkRecord {
-                key: bundle(&refs),
+                key: key.clone(),
                 tokens,
                 start,
             });
+            if let Some(hnsw) = self.hnsw.as_mut() {
+                hnsw.insert(key, idx);
+            }
         }
     }
 }
@@ -179,6 +216,7 @@ mod tests {
             window: 16,
             min_similarity: 0.5,
             seed: 0x1234,
+            use_hnsw: false,
         }
     }
 

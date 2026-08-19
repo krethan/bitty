@@ -92,6 +92,7 @@ fn build_memory(history: &[u32]) -> ContextMemory {
         window: CHUNK,
         min_similarity: 0.5,
         seed: 0x5EED_C0DE,
+        use_hnsw: false,
     };
     let mut mem = ContextMemory::new(config);
     for &t in history {

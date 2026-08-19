@@ -9,6 +9,7 @@ members = [
     "crates/distributed",
     "crates/rocm",
     "crates/cognition",
+    "crates/cognitive_model",
     "crates/train",
     "benchmarks",
 ]

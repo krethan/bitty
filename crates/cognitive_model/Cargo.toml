@@ -1,0 +1,19 @@
+[package]
+name = "bitllm-cognitive-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+description = "Experimental non-Transformer cognitive core using packed ternary/hyperdimensional state"
+
+[dependencies]
+rand.workspace = true
+bitllm-tensor = { path = "../tensor" }
+bitllm-cognition = { path = "../cognition" }
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "cognitive"
+harness = false

@@ -1,8 +1,8 @@
 use crate::HyperVector;
 
 /// A node in the HNSW graph.
-#[derive(Debug)]
-struct HNSWNode<T> {
+#[derive(Debug, Clone)]
+struct HNSWNode<T: Clone> {
     key: HyperVector,
     value: T,
     /// Indices of neighbor nodes (single-layer NSW).
@@ -32,8 +32,8 @@ struct HNSWNode<T> {
 ///
 /// All distances are Hamming distances on packed bits — a few XOR+POPCOUNTs
 /// per node visit, cheap enough to stay compute-bound even in SRAM/L2.
-#[derive(Debug)]
-pub struct BitHNSW<T> {
+#[derive(Debug, Clone)]
+pub struct BitHNSW<T: Clone> {
     dims: usize,
     max_degree: usize,
     ef_search: usize,
@@ -70,7 +70,7 @@ impl PartialOrd for Match {
     }
 }
 
-impl<T> BitHNSW<T> {
+impl<T: Clone> BitHNSW<T> {
     pub fn new(dims: usize) -> Self {
         Self {
             dims,

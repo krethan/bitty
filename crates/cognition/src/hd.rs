@@ -15,28 +15,33 @@ pub fn bundle(vectors: &[&HyperVector]) -> HyperVector {
     }
 
     let words = dims.div_ceil(64);
-    let n = vectors.len() as i64;
+    let n = vectors.len();
+    let n_i64 = n as i64;
 
     let mut result = HyperVector::new(dims);
 
     for w in 0..words {
-        let mut counts: i64 = 0;
-        for b in 0..64.min(dims - w * 64) {
-            let bit_idx = w * 64 + b;
+        let bits_in_word = 64.min(dims - w * 64);
+        let mut counts = [0i64; 64];
 
-            for v in vectors {
-                if v.get_bit(bit_idx) {
-                    counts += 1;
+        for v in vectors {
+            let word = v.data[w];
+            for (b, count) in counts.iter_mut().enumerate().take(bits_in_word) {
+                if (word >> b) & 1 == 1 {
+                    *count += 1;
                 } else {
-                    counts -= 1;
+                    *count -= 1;
                 }
             }
-
-            if counts > 0 || (counts == 0 && n % 2 == 0) {
-                result.set_bit(bit_idx, true);
-            }
-            counts = 0;
         }
+
+        let mut out = 0u64;
+        for (b, count) in counts.iter().enumerate().take(bits_in_word) {
+            if *count > 0 || (*count == 0 && n_i64 % 2 == 0) {
+                out |= 1u64 << b;
+            }
+        }
+        result.data[w] = out;
     }
 
     result

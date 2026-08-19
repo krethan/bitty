@@ -3,7 +3,7 @@ use std::ops::{BitAnd, BitOr, BitXor};
 #[derive(Debug, Clone)]
 pub struct HyperVector {
     /// Bit storage, LSB-first within each u64
-    data: Vec<u64>,
+    pub(crate) data: Vec<u64>,
     /// Number of bits (dimensions)
     dims: usize,
 }
@@ -206,7 +206,31 @@ impl HyperVector {
             return self.clone();
         }
         let n = self.dims;
+        let words = self.data.len();
         let mut result = Self::new(n);
+
+        // Fast word-level rotation for dimensions that are a multiple of 64.
+        if n.is_multiple_of(64) {
+            let bit_shift = shift % 64;
+            let word_shift = shift / 64;
+            if bit_shift == 0 {
+                for w in 0..words {
+                    let src = (w + words - word_shift) % words;
+                    result.data[w] = self.data[src];
+                }
+            } else {
+                for w in 0..words {
+                    let src = (w + words - word_shift - 1) % words;
+                    let next = (src + 1) % words;
+                    let low = self.data[src] >> (64 - bit_shift);
+                    let high = self.data[next] << bit_shift;
+                    result.data[w] = low | high;
+                }
+            }
+            return result;
+        }
+
+        // Fallback bit-by-bit path for odd dimensions.
         for i in 0..n {
             let src = (i + n - shift) % n;
             if self.get_bit(src) {

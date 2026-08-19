@@ -231,6 +231,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitllm-cognitive-model"
+version = "0.1.0"
+dependencies = [
+ "bitllm-cognition",
+ "bitllm-tensor",
+ "criterion",
+ "rand",
+]
+
+[[package]]
 name = "bitllm-distributed"
 version = "0.1.0"
 dependencies = [
