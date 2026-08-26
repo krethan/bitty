@@ -193,7 +193,7 @@ pub struct Model {
     pub pos_embedding: Option<Tensor>,
     /// FP32 transformer layers (used when `bit_layers` is None).
     pub layers: Vec<TransformerLayer>,
-    /// When set, inference runs through fused 1-bit BitLinear layers.
+    /// When set, inference runs through fused packed-ternary BitLinear layers.
     pub bit_layers: Option<Vec<BitTransformerLayer>>,
     pub norm: RmsNorm,
     pub lm_head: Linear,
@@ -261,15 +261,15 @@ impl Model {
         }
     }
 
-    /// Convert all transformer layers to packed 1-bit BitLinear weights.
+    /// Convert all transformer layers to packed ternary BitLinear weights.
     /// Embeddings, norms, and lm_head stay F32. FP32 linear weights are dropped.
-    pub fn quantize_to_bit1(&mut self) {
-        self.quantize_to_bit1_with_config(&QuantConfig::ternary());
+    pub fn quantize_ternary(&mut self) {
+        self.quantize_ternary_with_config(&QuantConfig::ternary());
     }
 
-    /// Like [`quantize_to_bit1`], with an explicit quantization config (e.g.
+    /// Like [`quantize_ternary`], with an explicit quantization config (e.g.
     /// outlier channels via [`QuantConfig::ternary_with_outliers`]).
-    pub fn quantize_to_bit1_with_config(&mut self, config: &QuantConfig) {
+    pub fn quantize_ternary_with_config(&mut self, config: &QuantConfig) {
         self.bit_layers = Some(
             self.layers
                 .iter()
@@ -279,39 +279,39 @@ impl Model {
         self.layers.clear();
     }
 
-    /// Like [`quantize_to_bit1`], keeping the top `outlier_frac` fraction of
+    /// Like [`quantize_ternary`], keeping the top `outlier_frac` fraction of
     /// weights per layer exact.
-    pub fn quantize_to_bit1_outliers(&mut self, outlier_frac: f64) {
-        self.quantize_to_bit1_with_config(&QuantConfig::ternary_with_outliers(outlier_frac));
+    pub fn quantize_ternary_outliers(&mut self, outlier_frac: f64) {
+        self.quantize_ternary_with_config(&QuantConfig::ternary_with_outliers(outlier_frac));
     }
 
-    /// Like [`quantize_to_bit1_a8`], also enabling per-token int8 activation
+    /// Like [`quantize_ternary_a8`], also enabling per-token int8 activation
     /// quantization on every packed projection.
-    pub fn quantize_to_bit1_outliers_a8(&mut self, outlier_frac: f64) {
-        self.quantize_to_bit1_outliers(outlier_frac);
+    pub fn quantize_ternary_outliers_a8(&mut self, outlier_frac: f64) {
+        self.quantize_ternary_outliers(outlier_frac);
         self.enable_a8();
     }
 
-    /// Like [`quantize_to_bit1`], using per-group ternary scales along the
+    /// Like [`quantize_ternary`], using per-group ternary scales along the
     /// reduction dim. `group_size` must be a multiple of 8.
-    pub fn quantize_to_bit1_grouped(&mut self, group_size: usize) {
-        self.quantize_to_bit1_with_config(&QuantConfig::ternary_grouped(group_size));
+    pub fn quantize_ternary_grouped(&mut self, group_size: usize) {
+        self.quantize_ternary_with_config(&QuantConfig::ternary_grouped(group_size));
     }
 
-    /// Like [`quantize_to_bit1_grouped`], also enabling per-token int8
+    /// Like [`quantize_ternary_grouped`], also enabling per-token int8
     /// activation quantization on every packed projection.
-    pub fn quantize_to_bit1_grouped_a8(&mut self, group_size: usize) {
-        self.quantize_to_bit1_grouped(group_size);
+    pub fn quantize_ternary_grouped_a8(&mut self, group_size: usize) {
+        self.quantize_ternary_grouped(group_size);
         self.enable_a8();
     }
 
-    /// Like [`quantize_to_bit1`], but also enables per-token int8 activation
+    /// Like [`quantize_ternary`], but also enables per-token int8 activation
     /// quantization (W1A8) on every packed projection.
     ///
     /// W1A8 is now the default quantized path, so this is a no-op kept for
     /// backwards compatibility and explicitness.
-    pub fn quantize_to_bit1_a8(&mut self) {
-        self.quantize_to_bit1();
+    pub fn quantize_ternary_a8(&mut self) {
+        self.quantize_ternary();
         self.enable_a8();
     }
 
@@ -329,7 +329,7 @@ impl Model {
         }
     }
 
-    pub fn is_bit1(&self) -> bool {
+    pub fn is_ternary(&self) -> bool {
         self.bit_layers.is_some()
     }
 
@@ -1079,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_batch_bit1() {
+    fn test_generate_batch_ternary() {
         let config = ModelConfig::tiny_test();
         let data = create_test_model_safetensors(&config);
         let loader = crate::loader::SafeTensorsLoader::from_bytes(&data).unwrap();
@@ -1087,7 +1087,7 @@ mod tests {
         let stats =
             crate::loader::load_safetensors_weights(&mut model, &loader, &config, Some("ternary"));
         assert_eq!(stats.loaded, 20);
-        assert!(model.is_bit1());
+        assert!(model.is_ternary());
 
         let p0 = [0u32, 1];
         let p1 = [2u32, 3];
@@ -1135,7 +1135,7 @@ mod tests {
         let mut model = Model::new(config.clone());
         let stats = crate::loader::load_safetensors_weights(&mut model, &loader, &config, None);
         assert_eq!(stats.loaded, 20);
-        assert!(!model.is_bit1());
+        assert!(!model.is_ternary());
 
         let sampler = Sampler::greedy();
         let generated = model.generate(&[0, 1], 3, &sampler);
@@ -1143,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn test_load_weights_ternary_bit1_and_generate() {
+    fn test_load_weights_ternary_and_generate() {
         let config = ModelConfig::tiny_test();
         let data = create_test_model_safetensors(&config);
         let loader = crate::loader::SafeTensorsLoader::from_bytes(&data).unwrap();
@@ -1152,7 +1152,7 @@ mod tests {
         let stats =
             crate::loader::load_safetensors_weights(&mut model, &loader, &config, Some("ternary"));
         assert_eq!(stats.loaded, 20);
-        assert!(model.is_bit1());
+        assert!(model.is_ternary());
 
         let logits = model.forward(&[0, 1, 2]);
         assert_eq!(logits.shape(), &[3, 256]);

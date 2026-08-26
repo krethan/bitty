@@ -247,8 +247,8 @@ fn bytes_to_tensor(dtype: &str, data: &[u8], shape: &[usize]) -> Result<Tensor, 
             }
             Tensor::from_slice(&floats, shape)
         }
-        "BIT1" | "bit1" | "Bit1" | "1bit" => {
-            let mut tensor = Tensor::new(shape, DType::BIT1);
+        "BIT1" | "bit1" | "Bit1" | "1bit" | "Ternary" | "ternary" => {
+            let mut tensor = Tensor::new(shape, DType::Ternary);
             tensor.data_mut().copy_from_slice(data);
             tensor
         }
@@ -863,9 +863,9 @@ pub fn load_safetensors_weights(
         model.tie_embeddings();
     }
 
-    // After FP32 weights are loaded, pack linear layers into fused 1-bit kernels.
+    // After FP32 weights are loaded, pack linear layers into fused ternary kernels.
     if quantize == Some("ternary") {
-        model.quantize_to_bit1();
+        model.quantize_ternary();
     }
 
     stats

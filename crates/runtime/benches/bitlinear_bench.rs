@@ -1,4 +1,4 @@
-use bitllm_quantization::fused_bit1_matmul;
+use bitllm_quantization::fused_ternary_matmul;
 use bitllm_quantization::scheme::QuantConfig;
 use bitllm_runtime::BitLinear;
 use bitllm_tensor::{simd, DType, Tensor};
@@ -41,11 +41,11 @@ fn bench_bitlinear(c: &mut Criterion) {
         })
     });
 
-    c.bench_function("bit1_fused_matmul_256x64", |b| {
+    c.bench_function("ternary_fused_matmul_256x64", |b| {
         let i_s = input.as_f32_slice();
         let mut out = vec![0.0f32; output_size];
         b.iter(|| {
-            fused_bit1_matmul(
+            fused_ternary_matmul(
                 black_box(i_s),
                 black_box(&w_ternary),
                 &mut out,
@@ -105,11 +105,11 @@ fn bench_memory_footprint(c: &mut Criterion) {
             })
         });
 
-        c.bench_function(&format!("bit1_fused_matmul_{size}x{size}"), |b| {
+        c.bench_function(&format!("ternary_fused_matmul_{size}x{size}"), |b| {
             let i_s = input.as_f32_slice();
             let mut out = vec![0.0f32; size];
             b.iter(|| {
-                fused_bit1_matmul(
+                fused_ternary_matmul(
                     black_box(i_s),
                     black_box(&w_ternary),
                     &mut out,

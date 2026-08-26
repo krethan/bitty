@@ -7,7 +7,7 @@ use std::time::Instant;
 
 fn main() {
     let config = ModelConfig::tiny_test();
-    // Create a tiny FP32 transformer layer and convert to 1-bit
+    // Create a tiny FP32 transformer layer and convert to packed ternary
     let fp32_layer = TransformerLayer::new_dummy(&config);
     let bit_layer = BitTransformerLayer::from_fp32_layer(&fp32_layer);
 

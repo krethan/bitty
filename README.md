@@ -1,13 +1,16 @@
 # BitLLM
 
-A highly optimized, open-source 1-bit LLM inference engine written in Rust.
+A highly optimized, open-source packed-ternary LLM inference engine written in Rust.
 
-BitLLM dramatically reduces memory requirements for running large language models by supporting aggressive quantization down to 1-bit precision, while maintaining inference quality through carefully designed quantization schemes.
+BitLLM dramatically reduces memory requirements for running large language models by supporting 2-bit packed ternary quantization ({-1, 0, +1} at 4 weights per byte), while maintaining inference quality through grouped scaling, outlier correction, and fused matmul kernels.
 
 ## Features
 
-- **1-bit quantization**: Ternary weights ({-1, 0, +1}) with per-tensor absmax scaling
-- **Fused 1-bit matrix multiplication**: XNOR + LUT kernel operating directly on packed bits
+- **2-bit packed ternary quantization**: Weights encoded as sign + zero bits (2 bits/weight, 16× raw compression vs FP32), approaching the theoretical 1.58-bit ternary representation
+- **Fused packed-ternary matrix multiplication**: Sign/zero mask + subset-sum LUT kernels operating directly on 2-bit packed data
+- **INT8 activation quantization (W1A8)**: Per-token absmax activation scaling for integer accumulation
+- **Grouped quantization**: Per-group scales to handle tensors with heterogeneous magnitude bands
+- **Outlier channel correction**: Top-fraction weights kept exact in FP32 and corrected at matmul time
 - **Transformer inference**: Full LLaMA/GPT-2 architecture support with KV-cache
 - **OpenAI-compatible API server**: Drop-in replacement for `/v1/chat/completions`
 - **Tensor parallelism**: Multi-device model partitioning
@@ -40,8 +43,8 @@ BitLLM is organized as a Rust workspace with 9 crates:
 
 | Crate | Purpose | Status |
 |---|---|---|
-| `bitllm-tensor` | Core tensor operations (F32 activations, BIT1 packed weights) | active |
-| `bitllm-quantization` | Ternary quantization and fused 1-bit matmul kernels | active |
+| `bitllm-tensor` | Core tensor operations (F32 activations, ternary packed weights) | active |
+| `bitllm-quantization` | Ternary quantization and fused matmul kernels | active |
 | `bitllm-tokenizer` | BPE tokenizer and encoding/decoding | active |
 | `bitllm-runtime` | Transformer model, attention, KV-cache, sampling | active |
 | `bitllm-server` | OpenAI-compatible REST API server | active |
@@ -56,11 +59,13 @@ available.
 
 ## Quantization
 
-| Scheme | Bits | Compression |
-|---|---|---|
-| Ternary (absmax-scaled) | 1 | ~32x |
+| Scheme | Bits/weight | Compression vs FP32 | Notes |
+|---|---|---|---|
+| Ternary (absmax) | 2 | 16× | Sign + zero bits, 4 weights per byte |
+| Ternary + outlier | 2 + outliers | ~15× | Top-fraction weights kept exact FP32 |
+| Ternary grouped | 2 | 16× | Per-group absmax scales |
 
-Load with packed 1-bit weights (fused XNOR+LUT matmul at inference):
+Load with packed ternary weights (fused sign/zero mask + LUT matmul at inference):
 
 ```bash
 cargo run --release --bin bitllm -- serve \
@@ -69,7 +74,7 @@ cargo run --release --bin bitllm -- serve \
   --quantize ternary
 ```
 
-Embeddings, norms, and lm_head stay F32; attention/FFN projections are packed BIT1.
+Embeddings, norms, and lm_head stay F32; attention/FFN projections are packed ternary.
 
 ## API
 

@@ -1040,7 +1040,7 @@ impl QATModel {
     /// Deploy: quantize the fine-tuned latent weights with the training config
     /// and return the inference-ready model (embedding/norms/head stay FP32).
     pub fn deploy(mut self) -> Model {
-        self.model.quantize_to_bit1_with_config(&self.config.quant);
+        self.model.quantize_ternary_with_config(&self.config.quant);
         self.model
     }
 }
@@ -1216,7 +1216,7 @@ mod tests {
 
         // Reference: quantize the model the way deploy does, then run it.
         let mut deployed = random_model(&config, 21);
-        deployed.quantize_to_bit1_with_config(&QuantConfig::ternary().without_a8());
+        deployed.quantize_ternary_with_config(&QuantConfig::ternary().without_a8());
         deployed.clear_cache();
         let deployed_logits = deployed.forward(&window);
 
@@ -1332,7 +1332,7 @@ mod tests {
         let fp32_logits = qat_model.model.forward(&eval_window);
 
         // Naive baseline: quantize without any training.
-        baseline.quantize_to_bit1_with_config(&qat_model.config.quant);
+        baseline.quantize_ternary_with_config(&qat_model.config.quant);
         baseline.clear_cache();
         let naive_logits = baseline.forward(&eval_window);
         let mse_before = mean_sq_error(&naive_logits, &fp32_logits);
@@ -1351,13 +1351,13 @@ mod tests {
     }
 
     #[test]
-    fn deploy_produces_bit1_model() {
+    fn deploy_produces_ternary_model() {
         let config = bitllm_runtime::config::ModelConfig::tiny_test();
         // Deploy mechanics don't depend on convergence, so a short run suffices.
         let mut qat = QATModel::new(random_model(&config, 5), QATConfig::new().with_steps(20));
         qat.train(&[(0..8).collect()]);
         let deployed = qat.deploy();
-        assert!(deployed.is_bit1());
+        assert!(deployed.is_ternary());
         assert_eq!(deployed.layers.len(), 0);
     }
 

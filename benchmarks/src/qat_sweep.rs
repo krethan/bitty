@@ -1,7 +1,7 @@
 //! Phase 6: QAT hyperparameter sweep — find optimal lr and steps for each format.
 //!
 //! Runs QAT with different learning rates and training steps for each deployment
-//! format (BIT1 / BIT1-A8 / BIT1-OL / BIT1-OL-A8), measuring held-out logit MSE
+//! format (TERNARY / TERNARY-A8 / TERNARY-OL / TERNARY-OL-A8), measuring held-out logit MSE
 //! and full-corpus perplexity. Identifies the best config per format.
 
 use bitllm_quantization::QuantConfig;
@@ -72,14 +72,14 @@ pub fn bench_qat_sweep() -> Vec<QatSweepRow> {
     );
 
     let configs: &[(&str, QuantConfig)] = &[
-        ("BIT1", QuantConfig::ternary().without_a8()),
-        ("BIT1-A8", QuantConfig::ternary()),
+        ("TERNARY", QuantConfig::ternary().without_a8()),
+        ("TERNARY-A8", QuantConfig::ternary()),
         (
-            "BIT1-OL",
+            "TERNARY-OL",
             QuantConfig::ternary_with_outliers(OUTLIER_FRAC).without_a8(),
         ),
         (
-            "BIT1-OL-A8",
+            "TERNARY-OL-A8",
             QuantConfig::ternary_with_outliers(OUTLIER_FRAC),
         ),
     ];
@@ -95,7 +95,7 @@ pub fn bench_qat_sweep() -> Vec<QatSweepRow> {
         println!("  Format: {}", format_name);
 
         let mut naive = build_synthetic_model(&bigram);
-        naive.quantize_to_bit1_with_config(quant);
+        naive.quantize_ternary_with_config(quant);
         let naive_mse = logit_mse(&mut naive, &teacher_logits, &eval_window);
         let ppl_naive = corpus_ppl(&mut naive, &tokens, EVAL_CONTEXT);
 

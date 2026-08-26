@@ -75,7 +75,7 @@ Planner ──> tasks ──> Architect ──> design ──> Developer ──>
 ## Hardware Awareness
 
 - GPU support: CUDA / ROCm
-- Quantization: 1-bit ternary weights via the BitLLM engine
+- Quantization: 2-bit packed ternary weights via the BitLLM engine
 - Memory management: arena allocation (planned)
 
 ## Modular Design

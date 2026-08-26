@@ -10,7 +10,7 @@ use crate::GpuContext;
 use bitllm_quantization::QuantConfig;
 use bitllm_tensor::{DType, Tensor};
 
-/// BitTransformerLayer - Transformer layer using 1-bit quantized linear layers
+/// BitTransformerLayer - Transformer layer using packed ternary quantized linear layers
 /// for attention projections and FFN, with FP32 norms and activations.
 pub struct BitTransformerLayer {
     pub attention: BitAttention,
@@ -26,7 +26,7 @@ pub struct BitTransformerLayer {
     pub config: ModelConfig,
 }
 
-/// Attention module with 1-bit quantized Q/K/V/O projections
+/// Attention module with packed ternary quantized Q/K/V/O projections
 pub struct BitAttention {
     pub q_proj: BitLinear,
     pub k_proj: BitLinear,
@@ -86,7 +86,7 @@ impl BitAttention {
         let num_kv_heads = self.config.num_kv_heads();
         let head_dim = self.config.head_dim();
 
-        // Q, K, V projections using 1-bit linear layers
+        // Q, K, V projections using packed ternary linear layers
         let q = self.q_proj.forward(input);
         let k = self.k_proj.forward(input);
         let v = self.v_proj.forward(input);
@@ -361,7 +361,7 @@ impl BitTransformerLayer {
         gpu_add(&residual2, &ffn_out, gpu)
     }
 
-    /// Create a BitTransformerLayer from an fp32 TransformerLayer by quantizing weights to 1-bit.
+    /// Create a BitTransformerLayer from an fp32 TransformerLayer by quantizing weights to packed ternary.
     pub fn from_fp32_layer(layer: &TransformerLayer) -> Self {
         Self::from_fp32_layer_q(layer, &QuantConfig::ternary())
     }
@@ -370,7 +370,7 @@ impl BitTransformerLayer {
     pub fn from_fp32_layer_q(layer: &TransformerLayer, config: &QuantConfig) -> Self {
         let layer_config = layer.config.clone();
 
-        // Convert fp32 Linear layers to 1-bit BitLinear
+        // Convert fp32 Linear layers to packed ternary BitLinear
         let q_proj = BitLinear::from_linear_with_config(&layer.attention.q_proj, config);
         let k_proj = BitLinear::from_linear_with_config(&layer.attention.k_proj, config);
         let v_proj = BitLinear::from_linear_with_config(&layer.attention.v_proj, config);
@@ -632,7 +632,7 @@ mod tests {
             ..ModelConfig::tiny_test()
         };
         let mut model = Model::new(config.clone());
-        model.quantize_to_bit1();
+        model.quantize_ternary();
 
         let layers = model.bit_layers.as_ref().unwrap();
         assert_eq!(layers.len(), config.num_layers);

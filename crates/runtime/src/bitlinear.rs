@@ -2,25 +2,25 @@ use crate::layers::Linear;
 use bitllm_quantization::QuantConfig;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
-    fused_bit1_int8_matmul, fused_bit1_matmul, quantize_grouped_with_outliers,
+    fused_ternary_int8_matmul, fused_ternary_matmul, quantize_grouped_with_outliers,
     quantize_with_outliers,
 };
 use bitllm_tensor::{DType, Tensor};
 
 /// One-bit (ternary -1/+1) Linear layer.
-/// Weights are stored as packed 1-bit sign values, with per-tensor scale.
+/// Weights are stored as packed ternary (2 bits/weight, sign + zero), with per-tensor scale.
 pub struct BitLinear {
     pub weight_q: QuantizedTensor,
     pub scale: Tensor,
     pub bias: Option<Tensor>,
     /// When true (the default), activations are quantized to int8 (per-token
-    /// absmax) before the fused matmul (`fused_bit1_int8_matmul`). Set to
+    /// absmax) before the fused matmul (`fused_ternary_int8_matmul`). Set to
     /// false to use the exact f32-activation path.
     pub a8: bool,
 }
 
 impl BitLinear {
-    /// Quantize a full-precision weight tensor to 1-bit ternary, honoring the
+    /// Quantize a full-precision weight tensor to packed ternary, honoring the
     /// config's `outlier_frac` (top-fraction of weights kept exact) and
     /// `group_size` (per-group scale if > 0). Activations default to W1A8.
     pub fn quantize(weight: &Tensor, config: &QuantConfig) -> Self {
@@ -91,14 +91,14 @@ impl BitLinear {
         let out_slice = result.as_f32_slice_mut();
 
         if self.a8 {
-            fused_bit1_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+            fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
             if let Some(ref bias) = self.bias {
                 result.add_assign(bias).unwrap();
             }
             return result;
         }
 
-        fused_bit1_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+        fused_ternary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
 
         if let Some(ref bias) = self.bias {
             result.add_assign(bias).unwrap();

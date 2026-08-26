@@ -8,7 +8,7 @@
 //! layers' quantization error does QAT help (see `crates/train/src/qat.rs`).
 //!
 //! This harness reproduces the four deployment formats from the perplexity
-//! suite (BIT1 / BIT1-A8 / BIT1-OL / BIT1-OL-A8) on identical seeded models and
+//! suite (TERNARY / TERNARY-A8 / TERNARY-OL / TERNARY-OL-A8) on identical seeded models and
 //! compares, per format:
 //!
 //! - **naive** — quantize the FP32 model, no training;
@@ -31,7 +31,7 @@ use crate::perplexity::{
     EVAL_CONTEXT, SEED, VOCAB,
 };
 
-/// Outlier fraction for the BIT1-OL modes (matches the perplexity harness).
+/// Outlier fraction for the TERNARY-OL modes (matches the perplexity harness).
 const OUTLIER_FRAC: f64 = 0.01;
 /// Number of disjoint training windows drawn from the corpus.
 const TRAIN_WINDOWS: usize = 4;
@@ -100,14 +100,14 @@ pub fn bench_qat() -> Vec<QatRow> {
     );
 
     let configs: &[(&str, QuantConfig)] = &[
-        ("BIT1", QuantConfig::ternary().without_a8()),
-        ("BIT1-A8", QuantConfig::ternary()),
+        ("TERNARY", QuantConfig::ternary().without_a8()),
+        ("TERNARY-A8", QuantConfig::ternary()),
         (
-            "BIT1-OL",
+            "TERNARY-OL",
             QuantConfig::ternary_with_outliers(OUTLIER_FRAC).without_a8(),
         ),
         (
-            "BIT1-OL-A8",
+            "TERNARY-OL-A8",
             QuantConfig::ternary_with_outliers(OUTLIER_FRAC),
         ),
     ];
@@ -116,7 +116,7 @@ pub fn bench_qat() -> Vec<QatRow> {
     for (name, quant) in configs {
         // Naive baseline: quantize without any training.
         let mut naive = build_synthetic_model(&bigram);
-        naive.quantize_to_bit1_with_config(quant);
+        naive.quantize_ternary_with_config(quant);
         let naive_mse = logit_mse(&mut naive, &teacher_logits, &eval_window);
         let ppl_naive = corpus_ppl(&mut naive, &tokens, EVAL_CONTEXT);
 

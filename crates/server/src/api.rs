@@ -87,7 +87,7 @@ pub struct ModelSwapRequest {
     pub config_json: Option<String>,
     /// Built-in config name: `"tiny"` or `"small"`.
     pub config: Option<String>,
-    /// Optional on-load weight quantization: `"ternary"` (1-bit).
+    /// Optional on-load weight quantization: `"ternary"` (2-bit packed).
     pub quantize: Option<String>,
     /// Optional new model id reported by `/v1/models`.
     pub name: Option<String>,

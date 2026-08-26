@@ -9,7 +9,7 @@ pub enum QuantScheme {
 
 impl QuantScheme {
     pub fn dtype(&self) -> DType {
-        DType::BIT1
+        DType::Ternary
     }
 }
 
@@ -119,7 +119,7 @@ impl QuantConfig {
     }
 
     pub fn target_dtype(&self) -> DType {
-        DType::BIT1
+        DType::Ternary
     }
 
     /// True ternary uses 2 bits per weight, giving 16:1 compression vs f32.

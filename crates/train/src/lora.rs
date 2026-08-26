@@ -2,7 +2,7 @@
 //!
 //! A `TernaryLoRA` parameterizes a low-rank correction `ΔW = scale_a·A · scale_b·B`
 //! where both factors are stored as **packed ternary trits** (the repo's
-//! "1-bit" format, 4 trits per byte — see `bitllm-hip-tern::TernaryQuantizer`
+//! "ternary" format, 4 trits per byte — see `bitllm-hip-tern::TernaryQuantizer`
 //! for the encoding). `A` is `[output_dim, rank]`, `B` is `[rank, input_dim]`,
 //! and the adapter output for input `x: [T, input_dim]` is
 //! `out = (x·Bᵀ)·Aᵀ` with `out: [T, output_dim]`.

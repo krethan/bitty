@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::sync::OnceLock;
 
-use bitllm_quantization::qmatmul::fused_bit1_matmul;
+use bitllm_quantization::qmatmul::fused_ternary_matmul;
 use bitllm_quantization::scheme::QuantizedTensor;
 use bitllm_quantization::ternary::{ternary_dequantize, ternary_quantize};
 use bitllm_tensor::Tensor;
@@ -236,7 +236,7 @@ fn measure_matmul_ternary(w: &Tensor, input: &Tensor) -> f64 {
     let mut out = vec![0.0f32; m * n];
     let input_slice = input.as_f32_slice();
     time_iters(10, || {
-        fused_bit1_matmul(input_slice, q, &mut out, m, k, n);
+        fused_ternary_matmul(input_slice, q, &mut out, m, k, n);
         black_box(&out);
     })
     .mean

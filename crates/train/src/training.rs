@@ -1,6 +1,6 @@
 //! Stochastic-flip training primitives.
 //!
-//! Moved out of `bitllm-hip-tern` (`mercurial.rs`) when the 1-bit training
+//! Moved out of `bitllm-hip-tern` (`mercurial.rs`) when the ternary training
 //! path landed. `TrainingConfig` drives the annealing schedule and
 //! `StochasticFlip` perturbs accumulated gradients with gaussian noise whose
 //! scale anneals to zero; `TernaryLoRA` (see [`crate::lora`]) uses the same

@@ -79,7 +79,7 @@ fn unpack_ternary_byte(byte: u8) -> (u8, u8) {
     (sign_mask, zero_mask)
 }
 
-/// Fused BIT1 (ternary) matmul using subset-sum LUT for the inner loop.
+/// Fused packed-ternary matmul using sign/zero masks + subset-sum LUT for the inner loop.
 ///
 /// Weight is shape [n, k], each byte stores 4 ternary values using 2 bits:
 /// sign (1=positive, 0=negative) and zero (1=zero, 0=non-zero).
@@ -89,7 +89,7 @@ fn unpack_ternary_byte(byte: u8) -> (u8, u8) {
 /// sum. Per output neuron we unpack the ternary byte, build the non-zero and
 /// positive-non-zero masks, look up the LUT, and compute the dot product in
 /// O(1) per group.
-pub fn fused_bit1_matmul(
+pub fn fused_ternary_matmul(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -98,14 +98,14 @@ pub fn fused_bit1_matmul(
     n: usize,
 ) {
     if weight.scales.len() == 1 {
-        fused_bit1_matmul_single_scale(input, weight, out, m, k, n);
+        fused_ternary_matmul_single_scale(input, weight, out, m, k, n);
     } else {
-        fused_bit1_matmul_grouped(input, weight, out, m, k, n);
+        fused_ternary_matmul_grouped(input, weight, out, m, k, n);
     }
 }
 
-/// Single global scale variant of [`fused_bit1_matmul`].
-fn fused_bit1_matmul_single_scale(
+/// Single global scale variant of [`fused_ternary_matmul`].
+fn fused_ternary_matmul_single_scale(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -144,15 +144,15 @@ fn fused_bit1_matmul_single_scale(
     }
 
     if k.is_multiple_of(4) {
-        fused_bit1_matmul_single_scale_aligned(input, weight, out, m, k, n);
+        fused_ternary_matmul_single_scale_aligned(input, weight, out, m, k, n);
     } else {
-        fused_bit1_matmul_single_scale_fallback(input, weight, out, m, k, n);
+        fused_ternary_matmul_single_scale_fallback(input, weight, out, m, k, n);
     }
 }
 
-/// Fast byte-aligned path for [`fused_bit1_matmul_single_scale`].
+/// Fast byte-aligned path for [`fused_ternary_matmul_single_scale`].
 /// Processes 4 weights per byte using a 16-entry subset-sum LUT.
-fn fused_bit1_matmul_single_scale_aligned(
+fn fused_ternary_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -214,9 +214,9 @@ fn fused_bit1_matmul_single_scale_aligned(
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
-/// Reference bit-extraction path for [`fused_bit1_matmul_single_scale`].
+/// Reference bit-extraction path for [`fused_ternary_matmul_single_scale`].
 /// Correct for any k, but slower because it extracts individual weight bits.
-fn fused_bit1_matmul_single_scale_fallback(
+fn fused_ternary_matmul_single_scale_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -348,13 +348,13 @@ fn fused_bit1_matmul_single_scale_fallback(
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
-/// Group-wise scale variant of [`fused_bit1_matmul`].
+/// Group-wise scale variant of [`fused_ternary_matmul`].
 ///
 /// Each 4-element chunk of `k` lies wholly inside one scale group (groups are
 /// byte-aligned, `group_size` is a multiple of 4), so the group's scale is
 /// applied to the chunk's contribution inline. There is no final global
 /// multiply.
-fn fused_bit1_matmul_grouped(
+fn fused_ternary_matmul_grouped(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -399,14 +399,14 @@ fn fused_bit1_matmul_grouped(
     }
 
     if k.is_multiple_of(4) {
-        fused_bit1_matmul_grouped_aligned(input, weight, out, m, k, n);
+        fused_ternary_matmul_grouped_aligned(input, weight, out, m, k, n);
     } else {
-        fused_bit1_matmul_grouped_fallback(input, weight, out, m, k, n);
+        fused_ternary_matmul_grouped_fallback(input, weight, out, m, k, n);
     }
 }
 
-/// Fast byte-aligned path for [`fused_bit1_matmul_grouped`].
-fn fused_bit1_matmul_grouped_aligned(
+/// Fast byte-aligned path for [`fused_ternary_matmul_grouped`].
+fn fused_ternary_matmul_grouped_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -459,8 +459,8 @@ fn fused_bit1_matmul_grouped_aligned(
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
-/// Reference bit-extraction path for [`fused_bit1_matmul_grouped`].
-fn fused_bit1_matmul_grouped_fallback(
+/// Reference bit-extraction path for [`fused_ternary_matmul_grouped`].
+fn fused_ternary_matmul_grouped_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -589,9 +589,9 @@ fn fused_bit1_matmul_grouped_fallback(
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
-/// BIT1 (ternary) matmul with per-token int8 activation quantization.
+/// Packed-ternary matmul with per-token int8 activation quantization.
 ///
-/// Same packed weight layout and LUT inner loop as [`fused_bit1_matmul`],
+/// Same packed weight layout and LUT inner loop as [`fused_ternary_matmul`],
 /// but each input row is first quantized to int8 with per-token absmax scaling:
 ///
 ///   act_scale = max(|input[i, :]|) / 127
@@ -601,10 +601,10 @@ fn fused_bit1_matmul_grouped_fallback(
 /// exact `i32` and are dequantized once per output row by
 /// `act_scale * w_scale` (weight_scale * activation_scale).
 ///
-/// Reference (f32-input) [`fused_bit1_matmul`] remains the default path; this
+/// Reference (f32-input) [`fused_ternary_matmul`] remains the default path; this
 /// variant trades a small logit error (~1-2% relative for Gaussian inputs) for
 /// an integer-only inner loop.
-pub fn fused_bit1_int8_matmul(
+pub fn fused_ternary_int8_matmul(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -614,19 +614,19 @@ pub fn fused_bit1_int8_matmul(
 ) {
     if weight.scales.len() == 1 {
         if k.is_multiple_of(4) {
-            fused_bit1_int8_matmul_single_scale_aligned(input, weight, out, m, k, n);
+            fused_ternary_int8_matmul_single_scale_aligned(input, weight, out, m, k, n);
         } else {
-            fused_bit1_int8_matmul_single_scale_fallback(input, weight, out, m, k, n);
+            fused_ternary_int8_matmul_single_scale_fallback(input, weight, out, m, k, n);
         }
     } else if k.is_multiple_of(4) {
-        fused_bit1_int8_matmul_grouped_aligned(input, weight, out, m, k, n);
+        fused_ternary_int8_matmul_grouped_aligned(input, weight, out, m, k, n);
     } else {
-        fused_bit1_int8_matmul_grouped_fallback(input, weight, out, m, k, n);
+        fused_ternary_int8_matmul_grouped_fallback(input, weight, out, m, k, n);
     }
 }
 
-/// Fast byte-aligned path for [`fused_bit1_int8_matmul_single_scale`].
-fn fused_bit1_int8_matmul_single_scale_aligned(
+/// Fast byte-aligned path for [`fused_ternary_int8_matmul_single_scale`].
+fn fused_ternary_int8_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -704,8 +704,8 @@ fn fused_bit1_int8_matmul_single_scale_aligned(
         });
 }
 
-/// Reference bit-extraction path for [`fused_bit1_int8_matmul_single_scale`].
-fn fused_bit1_int8_matmul_single_scale_fallback(
+/// Reference bit-extraction path for [`fused_ternary_int8_matmul_single_scale`].
+fn fused_ternary_int8_matmul_single_scale_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -859,8 +859,8 @@ fn fused_bit1_int8_matmul_single_scale_fallback(
         });
 }
 
-/// Fast byte-aligned path for [`fused_bit1_int8_matmul_grouped`].
-fn fused_bit1_int8_matmul_grouped_aligned(
+/// Fast byte-aligned path for [`fused_ternary_int8_matmul_grouped`].
+fn fused_ternary_int8_matmul_grouped_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -942,13 +942,13 @@ fn fused_bit1_int8_matmul_grouped_aligned(
         });
 }
 
-/// Reference bit-extraction path for [`fused_bit1_int8_matmul_grouped`].
+/// Reference bit-extraction path for [`fused_ternary_int8_matmul_grouped`].
 ///
 /// The integer dot product accumulates in `i32` per scale group; whenever the
 /// `k`-index crosses into a new group the previous group's accumulator is
 /// flushed into the f32 output row with that group's scale. The activation
 /// scale is applied once at the end of the row.
-fn fused_bit1_int8_matmul_grouped_fallback(
+fn fused_ternary_int8_matmul_grouped_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -1127,8 +1127,8 @@ mod tests {
     };
     use bitllm_tensor::Tensor;
 
-    /// Reference BIT1 matmul using float operations (unpack each 2-bit ternary)
-    fn bit1_matmul_ref(
+    /// Reference ternary matmul using float operations (unpack each 2-bit ternary)
+    fn ternary_matmul_ref(
         input: &[f32],
         weight: &QuantizedTensor,
         out: &mut [f32],
@@ -1224,7 +1224,7 @@ mod tests {
 
         let w_plain = ternary_quantize(&w_tensor);
         let mut plain = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_plain, &mut plain, m, k, n);
+        fused_ternary_matmul(&input_data, &w_plain, &mut plain, m, k, n);
 
         let w_outlier = quantize_with_outliers(&w_tensor, 0.01);
         assert_eq!(
@@ -1232,7 +1232,7 @@ mod tests {
             outlier_count
         );
         let mut outlier = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_outlier, &mut outlier, m, k, n);
+        fused_ternary_matmul(&input_data, &w_outlier, &mut outlier, m, k, n);
 
         let plain_err = rel_rmse(&plain, &exact);
         let outlier_err = rel_rmse(&outlier, &exact);
@@ -1267,7 +1267,7 @@ mod tests {
         let input_data: Vec<f32> = (0..m * k).map(|_| rng.next_gaussian()).collect();
 
         let mut fused = vec![0.0f32; m * n];
-        fused_bit1_int8_matmul(&input_data, &w_q, &mut fused, m, k, n);
+        fused_ternary_int8_matmul(&input_data, &w_q, &mut fused, m, k, n);
 
         // Manual int8 reference that also honors outliers.
         let inv_scale_s = w_q.scales[0];
@@ -1337,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_matmul() {
+    fn test_fused_ternary_matmul() {
         // Weight shape [n=2, k=3], input shape [m=1, k=3]
         let a = Tensor::from_slice(&[1.0, -1.0, 0.5], &[1, 3]);
         let b = Tensor::from_slice(&[1.0, -1.0, 2.0, -2.0, 0.5, -0.5], &[2, 3]);
@@ -1347,7 +1347,7 @@ mod tests {
         let k = b_q.shape[1];
         let m = 1;
         let mut result = vec![0.0f32; m * n];
-        fused_bit1_matmul(a.as_f32_slice(), &b_q, &mut result, m, k, n);
+        fused_ternary_matmul(a.as_f32_slice(), &b_q, &mut result, m, k, n);
 
         assert!(
             (result[0] - 5.0).abs() < 1e-4,
@@ -1362,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_matches_reference_various_sizes() {
+    fn test_fused_ternary_matches_reference_various_sizes() {
         let sizes = vec![
             (1, 1),
             (3, 3),
@@ -1399,10 +1399,10 @@ mod tests {
             let w_q = ternary_quantize(&w_tensor);
 
             let mut xnor_result = vec![0.0f32; m * n];
-            fused_bit1_matmul(&input_data, &w_q, &mut xnor_result, m, k, n);
+            fused_ternary_matmul(&input_data, &w_q, &mut xnor_result, m, k, n);
 
             let mut ref_result = vec![0.0f32; m * n];
-            bit1_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+            ternary_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
             for idx in 0..m * n {
                 let diff = (xnor_result[idx] - ref_result[idx]).abs();
@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_non_byte_aligned() {
+    fn test_fused_ternary_non_byte_aligned() {
         let k = 10;
         let n = 6;
         let m = 2;
@@ -1431,10 +1431,10 @@ mod tests {
         let w_q = ternary_quantize(&w_tensor);
 
         let mut xnor_result = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_q, &mut xnor_result, m, k, n);
+        fused_ternary_matmul(&input_data, &w_q, &mut xnor_result, m, k, n);
 
         let mut ref_result = vec![0.0f32; m * n];
-        bit1_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+        ternary_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
         for idx in 0..m * n {
             let diff = (xnor_result[idx] - ref_result[idx]).abs();
@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_single_activation() {
+    fn test_fused_ternary_single_activation() {
         let k = 64;
         let n = 8;
         let m = 1;
@@ -1463,10 +1463,10 @@ mod tests {
         let w_q = ternary_quantize(&w_tensor);
 
         let mut result = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_q, &mut result, m, k, n);
+        fused_ternary_matmul(&input_data, &w_q, &mut result, m, k, n);
 
         let mut ref_result = vec![0.0f32; m * n];
-        bit1_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+        ternary_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
         for j in 0..n {
             let diff = (result[j] - ref_result[j]).abs();
@@ -1480,9 +1480,9 @@ mod tests {
         }
     }
 
-    /// Reference int8-activation BIT1 matmul: per-token absmax quantization,
+    /// Reference int8-activation ternary matmul: per-token absmax quantization,
     /// then a plain float loop over the quantized values.
-    fn bit1_int8_matmul_ref(
+    fn ternary_int8_matmul_ref(
         input: &[f32],
         weight: &QuantizedTensor,
         out: &mut [f32],
@@ -1524,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_int8_matches_reference() {
+    fn test_fused_ternary_int8_matches_reference() {
         let sizes = vec![
             (1, 1),
             (3, 3),
@@ -1557,10 +1557,10 @@ mod tests {
             let w_q = ternary_quantize(&w_tensor);
 
             let mut fused_result = vec![0.0f32; m * n];
-            fused_bit1_int8_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
+            fused_ternary_int8_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
 
             let mut ref_result = vec![0.0f32; m * n];
-            bit1_int8_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+            ternary_int8_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
             for idx in 0..m * n {
                 let diff = (fused_result[idx] - ref_result[idx]).abs();
@@ -1579,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_int8_single_activation() {
+    fn test_fused_ternary_int8_single_activation() {
         let k = 64;
         let n = 8;
         let m = 1;
@@ -1593,10 +1593,10 @@ mod tests {
         let w_q = ternary_quantize(&w_tensor);
 
         let mut result = vec![0.0f32; m * n];
-        fused_bit1_int8_matmul(&input_data, &w_q, &mut result, m, k, n);
+        fused_ternary_int8_matmul(&input_data, &w_q, &mut result, m, k, n);
 
         let mut ref_result = vec![0.0f32; m * n];
-        bit1_int8_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+        ternary_int8_matmul_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
         for j in 0..n {
             let diff = (result[j] - ref_result[j]).abs();
@@ -1611,7 +1611,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_bit1_int8_close_to_exact() {
+    fn test_fused_ternary_int8_close_to_exact() {
         // Per-token int8 quantization of Gaussian inputs introduces ~1-2%
         // relative logit error vs. the exact f32-input kernel. This pins the
         // approximation quality of the W1A8 path.
@@ -1627,10 +1627,10 @@ mod tests {
         let w_q = ternary_quantize(&w_tensor);
 
         let mut exact = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_q, &mut exact, m, k, n);
+        fused_ternary_matmul(&input_data, &w_q, &mut exact, m, k, n);
 
         let mut int8 = vec![0.0f32; m * n];
-        fused_bit1_int8_matmul(&input_data, &w_q, &mut int8, m, k, n);
+        fused_ternary_int8_matmul(&input_data, &w_q, &mut int8, m, k, n);
 
         let mut num = 0.0f64;
         let mut den = 0.0f64;
@@ -1646,9 +1646,9 @@ mod tests {
         );
     }
 
-    /// Reference grouped BIT1 matmul: unpacks each 2-bit ternary, applies the
+    /// Reference grouped ternary matmul: unpacks each 2-bit ternary, applies the
     /// group's scale, and accumulates the dot product.
-    fn bit1_matmul_grouped_ref(
+    fn ternary_matmul_grouped_ref(
         input: &[f32],
         weight: &QuantizedTensor,
         out: &mut [f32],
@@ -1708,8 +1708,8 @@ mod tests {
         }
     }
 
-    /// Reference grouped int8-activation BIT1 matmul.
-    fn bit1_int8_matmul_grouped_ref(
+    /// Reference grouped int8-activation ternary matmul.
+    fn ternary_int8_matmul_grouped_ref(
         input: &[f32],
         weight: &QuantizedTensor,
         out: &mut [f32],
@@ -1785,7 +1785,7 @@ mod tests {
     }
 
     #[test]
-    fn test_grouped_bit1_matches_reference() {
+    fn test_grouped_ternary_matches_reference() {
         let sizes = vec![
             (32, 8, 8),
             (64, 16, 16),
@@ -1807,10 +1807,10 @@ mod tests {
             assert_eq!(w_q.scales.len(), k.div_ceil(gs));
 
             let mut fused_result = vec![0.0f32; m * n];
-            fused_bit1_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
+            fused_ternary_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
 
             let mut ref_result = vec![0.0f32; m * n];
-            bit1_matmul_grouped_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+            ternary_matmul_grouped_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
             for idx in 0..m * n {
                 let diff = (fused_result[idx] - ref_result[idx]).abs();
@@ -1829,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn test_grouped_bit1_int8_matches_reference() {
+    fn test_grouped_ternary_int8_matches_reference() {
         let sizes = vec![
             (32, 8, 8),
             (64, 16, 16),
@@ -1849,10 +1849,10 @@ mod tests {
             let w_q = quantize_grouped_with_outliers(&w_tensor, 0.0, gs);
 
             let mut fused_result = vec![0.0f32; m * n];
-            fused_bit1_int8_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
+            fused_ternary_int8_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
 
             let mut ref_result = vec![0.0f32; m * n];
-            bit1_int8_matmul_grouped_ref(&input_data, &w_q, &mut ref_result, m, k, n);
+            ternary_int8_matmul_grouped_ref(&input_data, &w_q, &mut ref_result, m, k, n);
 
             for idx in 0..m * n {
                 let diff = (fused_result[idx] - ref_result[idx]).abs();
@@ -1901,12 +1901,12 @@ mod tests {
 
         let w_global = ternary_quantize(&w_tensor);
         let mut global = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_global, &mut global, m, k, n);
+        fused_ternary_matmul(&input_data, &w_global, &mut global, m, k, n);
 
         let w_grouped = quantize_grouped_with_outliers(&w_tensor, 0.0, gs);
         assert_eq!(w_grouped.scales.len(), k / gs);
         let mut grouped = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_grouped, &mut grouped, m, k, n);
+        fused_ternary_matmul(&input_data, &w_grouped, &mut grouped, m, k, n);
 
         let global_err = rel_rmse(&global, &exact);
         let grouped_err = rel_rmse(&grouped, &exact);
@@ -1939,11 +1939,11 @@ mod tests {
 
         let w_global = ternary_quantize(&w_tensor);
         let mut global = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_global, &mut global, m, k, n);
+        fused_ternary_matmul(&input_data, &w_global, &mut global, m, k, n);
 
         let w_grouped = quantize_grouped_with_outliers(&w_tensor, 0.0, gs);
         let mut grouped = vec![0.0f32; m * n];
-        fused_bit1_matmul(&input_data, &w_grouped, &mut grouped, m, k, n);
+        fused_ternary_matmul(&input_data, &w_grouped, &mut grouped, m, k, n);
 
         let global_err = rel_rmse(&global, &exact);
         let grouped_err = rel_rmse(&grouped, &exact);

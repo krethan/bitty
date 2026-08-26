@@ -28,11 +28,11 @@ mod tests {
     #[test]
     fn test_dtype_properties() {
         assert_eq!(DType::F32.bit_width(), 32);
-        assert_eq!(DType::BIT1.bit_width(), 1);
+        assert_eq!(DType::Ternary.bit_width(), 2);
         assert_eq!(DType::F32.elems_per_byte(), 1);
-        assert_eq!(DType::BIT1.elems_per_byte(), 8);
+        assert_eq!(DType::Ternary.elems_per_byte(), 4);
         assert!(DType::F32.is_float());
-        assert!(DType::BIT1.is_quantized());
+        assert!(DType::Ternary.is_quantized());
         assert!(!DType::F32.is_quantized());
     }
 
@@ -47,10 +47,10 @@ mod tests {
     }
 
     #[test]
-    fn test_tensor_creation_bit1() {
-        let t = Tensor::new(&[16], DType::BIT1);
+    fn test_tensor_creation_ternary() {
+        let t = Tensor::new(&[16], DType::Ternary);
         assert_eq!(t.num_elements(), 16);
-        assert_eq!(t.nbytes(), 2);
+        assert_eq!(t.nbytes(), 4);
     }
 
     #[test]
@@ -140,21 +140,21 @@ mod tests {
     }
 
     #[test]
-    fn test_to_bit1_roundtrip() {
+    fn test_to_ternary_roundtrip() {
         let data = [1.0f32, -1.0, 1.0, -1.0];
         let t = Tensor::from_slice(&data, &[4]);
-        let result = t.to_bit1();
-        assert_eq!(result.dtype(), DType::BIT1);
+        let result = t.to_ternary();
+        assert_eq!(result.dtype(), DType::Ternary);
         for (i, &x) in data.iter().enumerate() {
             assert_eq!(result.get_flat_f32(i), x);
         }
     }
 
     #[test]
-    fn test_to_bit1_positive_negative() {
+    fn test_to_ternary_positive_negative() {
         let data = [0.5f32, -0.5, 0.1, -0.9, 0.01, -0.01, 1.0, -1.0];
         let t = Tensor::from_slice(&data, &[8]);
-        let result = t.to_bit1();
+        let result = t.to_ternary();
         for (i, &x) in data.iter().enumerate() {
             let expected = if x > 0.0 { 1.0 } else { -1.0 };
             assert_eq!(result.get_flat_f32(i), expected);
@@ -164,8 +164,8 @@ mod tests {
     #[test]
     fn test_to_dtype_dispatch() {
         let t = Tensor::from_slice(&[1.0f32], &[1]);
-        let b1 = t.to_dtype(DType::BIT1);
-        assert_eq!(b1.dtype(), DType::BIT1);
+        let b1 = t.to_dtype(DType::Ternary);
+        assert_eq!(b1.dtype(), DType::Ternary);
         let f32 = t.to_dtype(DType::F32);
         assert_eq!(f32.dtype(), DType::F32);
     }
@@ -303,10 +303,10 @@ mod tests {
     // === edge case tests ===
 
     #[test]
-    fn test_bit1_roundtrip_odd_elements() {
+    fn test_ternary_roundtrip_odd_elements() {
         let data = [1.0f32, -1.0, 1.0, -1.0, 1.0];
         let t = Tensor::from_slice(&data, &[5]);
-        let result = t.to_bit1();
+        let result = t.to_ternary();
         assert_eq!(result.num_elements(), 5);
         for (i, &x) in data.iter().enumerate() {
             assert_eq!(result.get_flat_f32(i), x);

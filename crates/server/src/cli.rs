@@ -11,7 +11,7 @@ use bitllm_runtime::{Model, ModelConfig};
 #[command(
     name = "bitllm",
     version,
-    about = "BitLLM - Optimized 1-bit LLM inference engine"
+    about = "BitLLM - Optimized packed-ternary LLM inference engine"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -45,7 +45,7 @@ pub enum Commands {
         #[arg(long)]
         config_json: Option<String>,
 
-        /// Optional on-load weight quantization: "ternary" (1-bit)
+        /// Optional on-load weight quantization: "ternary" (2-bit packed ternary)
         #[arg(long)]
         quantize: Option<String>,
 

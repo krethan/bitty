@@ -42,7 +42,7 @@ enum BenchCmd {
     Memory,
     /// Token generation projection only
     Inference,
-    /// Perplexity (FP32 vs bit1) on a synthetic model
+    /// Perplexity (FP32 vs ternary) on a synthetic model
     Perplexity,
     /// Ternary LoRA readout trained on frozen bigram hidden states
     Train,

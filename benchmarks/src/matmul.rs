@@ -1,4 +1,4 @@
-use bitllm_quantization::qmatmul::fused_bit1_matmul;
+use bitllm_quantization::qmatmul::fused_ternary_matmul;
 use bitllm_quantization::scheme::QuantConfig;
 use bitllm_quantization::ternary::ternary_quantize;
 use bitllm_runtime::BitLinear;
@@ -39,7 +39,7 @@ fn bench_ternary_matmul(size: usize, iterations: usize) -> BenchmarkResult {
     let mut out = vec![0.0f32; size * size];
     let input_slice = a.as_f32_slice();
     time_iters(iterations, || {
-        fused_bit1_matmul(input_slice, &b_q, &mut out, size, size, size);
+        fused_ternary_matmul(input_slice, &b_q, &mut out, size, size, size);
     })
 }
 
@@ -53,7 +53,7 @@ fn bench_bitlinear_forward(size: usize, iterations: usize) -> BenchmarkResult {
 }
 
 #[cfg(feature = "rocm")]
-fn bench_gpu_bit1_matmul(size: usize, iterations: usize) -> BenchmarkResult {
+fn bench_gpu_ternary_matmul(size: usize, iterations: usize) -> BenchmarkResult {
     let a = Tensor::random(&[size, size], DType::F32);
     let b = Tensor::random(&[size, size], DType::F32);
     let b_q = ternary_quantize(&b);
@@ -146,7 +146,7 @@ pub fn bench_matmul_suite() {
 
         let avg = bench_ternary_matmul(size, iters).mean;
         print_throughput_raw(
-            &format!("Ternary fused_bit1_matmul ({})", size),
+            &format!("Ternary fused_ternary_matmul ({})", size),
             n / 8 + 4,
             avg,
         );
@@ -160,8 +160,8 @@ pub fn bench_matmul_suite() {
 
         #[cfg(feature = "rocm")]
         {
-            let avg = bench_gpu_bit1_matmul(size, iters).mean;
-            print_throughput_raw(&format!("GPU bit1_matmul ({})", size), n / 8 + 4, avg);
+            let avg = bench_gpu_ternary_matmul(size, iters).mean;
+            print_throughput_raw(&format!("GPU ternary_matmul ({})", size), n / 8 + 4, avg);
         }
 
         println!();
@@ -195,8 +195,8 @@ pub fn bench_matmul_suite() {
 
         #[cfg(feature = "rocm")]
         {
-            let avg = bench_gpu_bit1_matmul(size, iters).mean;
-            print_throughput_raw(&format!("GPU bit1_matmul ({})", size), n / 8 + 4, avg);
+            let avg = bench_gpu_ternary_matmul(size, iters).mean;
+            print_throughput_raw(&format!("GPU ternary_matmul ({})", size), n / 8 + 4, avg);
         }
 
         println!();

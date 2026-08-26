@@ -236,8 +236,14 @@ impl Tensor {
                 let base = idx * 4;
                 f32::from_le_bytes(self.data[base..base + 4].try_into().unwrap())
             }
-            DType::BIT1 => {
-                if (self.data[idx / 8] >> (idx % 8)) & 1 == 1 {
+            DType::Ternary => {
+                let byte = self.data[idx / 4];
+                let pos = idx % 4;
+                let sign = (byte >> (2 * pos)) & 1;
+                let zero = (byte >> (2 * pos + 1)) & 1;
+                if zero == 1 {
+                    0.0
+                } else if sign == 1 {
                     1.0
                 } else {
                     -1.0
@@ -251,13 +257,13 @@ impl Tensor {
             DType::F32 => {
                 self.data[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
             }
-            DType::BIT1 => {
-                let byte = idx / 8;
-                let bit = idx % 8;
-                if val > 0.0 {
-                    self.data[byte] |= 1 << bit;
-                } else {
-                    self.data[byte] &= !(1 << bit);
+            DType::Ternary => {
+                let byte_idx = idx / 4;
+                let pos = idx % 4;
+                if val == 0.0 {
+                    self.data[byte_idx] |= 1 << (2 * pos + 1);
+                } else if val > 0.0 {
+                    self.data[byte_idx] |= 1 << (2 * pos);
                 }
             }
         }
@@ -286,7 +292,7 @@ impl Tensor {
     pub fn to_dtype(&self, target: DType) -> Self {
         match target {
             DType::F32 => self.to_f32(),
-            DType::BIT1 => self.to_bit1(),
+            DType::Ternary => self.to_ternary(),
         }
     }
 
@@ -298,7 +304,7 @@ impl Tensor {
         let mut result = Self::new(&self.shape, DType::F32);
         let out = result.as_f32_slice_mut();
         match self.dtype {
-            DType::BIT1 => {
+            DType::Ternary => {
                 for (i, o) in out.iter_mut().enumerate().take(n) {
                     *o = self.get_flat_f32(i);
                 }
@@ -308,20 +314,25 @@ impl Tensor {
         result
     }
 
-    pub fn to_bit1(&self) -> Self {
+    pub fn to_ternary(&self) -> Self {
         let src = self.to_f32();
         let n = src.num_elements();
-        let packed = n.div_ceil(8);
-        let mut result = Self::new(&self.shape, DType::BIT1);
-        for i in 0..packed {
+        let nquads = n.div_ceil(4);
+        let mut result = Self::new(&self.shape, DType::Ternary);
+        for q in 0..nquads {
             let mut byte = 0u8;
-            for b in 0..8 {
-                let idx = i * 8 + b;
-                if idx < n && src.get_flat_f32(idx) > 0.0 {
-                    byte |= 1 << b;
+            for pos in 0..4 {
+                let idx = q * 4 + pos;
+                if idx < n {
+                    let v = src.get_flat_f32(idx);
+                    if v == 0.0 {
+                        byte |= 1 << (2 * pos + 1);
+                    } else if v > 0.0 {
+                        byte |= 1 << (2 * pos);
+                    }
                 }
             }
-            result.data[i] = byte;
+            result.data[q] = byte;
         }
         result
     }

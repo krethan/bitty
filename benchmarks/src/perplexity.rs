@@ -9,7 +9,7 @@ pub(crate) const SEED: u64 = 42;
 pub(crate) const CORPUS_CHARS: usize = 8_000;
 pub(crate) const EVAL_CONTEXT: usize = 64;
 /// Scale of the random transformer projections. Tuned (0.1) so the FP32 model
-/// scores well below the uniform floor while bit1 quantization produces a
+/// scores well below the uniform floor while ternary quantization produces a
 /// clear, reproducible degradation. The exact gap is deterministic for a
 /// fixed seed; what matters is its stability across runs as later phases
 /// change the matmul/quantization path.
@@ -194,7 +194,7 @@ pub(crate) fn bigram_log_probs(corpus: &str) -> Vec<Vec<f64>> {
 /// One-hot embeddings keep the F32 lm_head readout exact under RMSNorm (the
 /// norm erases embedding magnitude, so any dense row has per-coordinate signal
 /// ~1 and is swamped by the random projections' mixing); attention/FFN
-/// projections are random (scaled down) and get bit1-packed.
+/// projections are random (scaled down) and get ternary-packed.
 pub(crate) fn build_synthetic_model(bigram: &[Vec<f64>]) -> Model {
     let config = synthetic_config();
     let mut model = Model::new(config.clone());
@@ -288,10 +288,10 @@ const OUTLIER_FRAC: f64 = 0.01;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fp32,
-    Bit1,
-    Bit1A8,
-    Bit1Ol,
-    Bit1OlA8,
+    Ternary,
+    TernaryA8,
+    TernaryOl,
+    TernaryOlA8,
 }
 
 /// Builds a fresh deterministic model, optionally quantizes it, and evaluates
@@ -300,23 +300,21 @@ fn run_mode(mode: Mode, bigram: &[Vec<f64>], tokens: &[u32]) -> PerplexityRow {
     let mut model = build_synthetic_model(bigram);
     let name = match mode {
         Mode::Fp32 => "FP32",
-        Mode::Bit1 => "BIT1",
-        Mode::Bit1A8 => "BIT1-A8",
-        Mode::Bit1Ol => "BIT1-OL",
-        Mode::Bit1OlA8 => "BIT1-OL-A8",
+        Mode::Ternary => "TERNARY",
+        Mode::TernaryA8 => "TERNARY-A8",
+        Mode::TernaryOl => "TERNARY-OL",
+        Mode::TernaryOlA8 => "TERNARY-OL-A8",
     };
     match mode {
         Mode::Fp32 => {}
-        // W1A8 is the default quantized path; these two modes explicitly run
-        // the exact f32-activation kernel to keep the A8 comparison meaningful.
-        Mode::Bit1 => model.quantize_to_bit1_with_config(
+        Mode::Ternary => model.quantize_ternary_with_config(
             &bitllm_quantization::QuantConfig::ternary().without_a8(),
         ),
-        Mode::Bit1A8 => model.quantize_to_bit1_a8(),
-        Mode::Bit1Ol => model.quantize_to_bit1_with_config(
+        Mode::TernaryA8 => model.quantize_ternary_a8(),
+        Mode::TernaryOl => model.quantize_ternary_with_config(
             &bitllm_quantization::QuantConfig::ternary_with_outliers(OUTLIER_FRAC).without_a8(),
         ),
-        Mode::Bit1OlA8 => model.quantize_to_bit1_outliers_a8(OUTLIER_FRAC),
+        Mode::TernaryOlA8 => model.quantize_ternary_outliers_a8(OUTLIER_FRAC),
     }
 
     let (sum_nll, n) = evaluate(&mut model, tokens, EVAL_CONTEXT);
@@ -339,7 +337,7 @@ fn run_mode(mode: Mode, bigram: &[Vec<f64>], tokens: &[u32]) -> PerplexityRow {
     }
 }
 
-/// Runs a perplexity comparison across FP32, packed bit1, bit1 with int8
+/// Runs a perplexity comparison across FP32, packed ternary, ternary with int8
 /// activations, and the Phase 2 outlier-channel variants, on a synthetic
 /// deterministic model. Returns one row per mode.
 pub fn bench_perplexity() -> Vec<PerplexityRow> {
@@ -347,7 +345,7 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
 
     println!(
         "  NOTE: no model files in `models/`; using a deterministic synthetic\n\
-        \x20       model + corpus so FP32 vs bit1 results are relative, not absolute.\n"
+        \x20       model + corpus so FP32 vs ternary results are relative, not absolute.\n"
     );
 
     let config = synthetic_config();
@@ -368,23 +366,23 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
     );
 
     let fp32_row = run_mode(Mode::Fp32, &bigram, &tokens);
-    let bit1_row = run_mode(Mode::Bit1, &bigram, &tokens);
-    let bit1_a8_row = run_mode(Mode::Bit1A8, &bigram, &tokens);
-    let bit1_ol_row = run_mode(Mode::Bit1Ol, &bigram, &tokens);
-    let bit1_ol_a8_row = run_mode(Mode::Bit1OlA8, &bigram, &tokens);
+    let ternary_row = run_mode(Mode::Ternary, &bigram, &tokens);
+    let ternary_a8_row = run_mode(Mode::TernaryA8, &bigram, &tokens);
+    let ternary_ol_row = run_mode(Mode::TernaryOl, &bigram, &tokens);
+    let ternary_ol_a8_row = run_mode(Mode::TernaryOlA8, &bigram, &tokens);
 
-    let delta = bit1_row.perplexity / fp32_row.perplexity;
-    let delta_a8 = bit1_a8_row.perplexity / fp32_row.perplexity;
-    let delta_ol = bit1_ol_row.perplexity / fp32_row.perplexity;
-    let delta_ol_a8 = bit1_ol_a8_row.perplexity / fp32_row.perplexity;
-    println!("\n  bit1/FP32 perplexity ratio:     {:.4}x", delta);
-    println!("  bit1-a8/FP32 perplexity ratio:   {:.4}x", delta_a8);
+    let delta = ternary_row.perplexity / fp32_row.perplexity;
+    let delta_a8 = ternary_a8_row.perplexity / fp32_row.perplexity;
+    let delta_ol = ternary_ol_row.perplexity / fp32_row.perplexity;
+    let delta_ol_a8 = ternary_ol_a8_row.perplexity / fp32_row.perplexity;
+    println!("\n  ternary/FP32 perplexity ratio:     {:.4}x", delta);
+    println!("  ternary-a8/FP32 perplexity ratio:   {:.4}x", delta_a8);
     println!(
-        "  bit1-ol/FP32 perplexity ratio:   {:.4}x  (outlier frac {:.0}%)",
+        "  ternary-ol/FP32 perplexity ratio:   {:.4}x  (outlier frac {:.0}%)",
         delta_ol,
         OUTLIER_FRAC * 100.0
     );
-    println!("  bit1-ol-a8/FP32 perplexity ratio: {:.4}x", delta_ol_a8);
+    println!("  ternary-ol-a8/FP32 perplexity ratio: {:.4}x", delta_ol_a8);
     println!();
     println!("  Reference floor: an untrained model scores ppl = vocab_size ({VOCAB}, uniform).");
     println!(
@@ -393,7 +391,7 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
     );
     println!();
 
-    vec![fp32_row, bit1_row, bit1_a8_row, bit1_ol_row, bit1_ol_a8_row]
+    vec![fp32_row, ternary_row, ternary_a8_row, ternary_ol_row, ternary_ol_a8_row]
 }
 
 #[cfg(test)]
