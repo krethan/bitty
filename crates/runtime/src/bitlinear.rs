@@ -120,9 +120,14 @@ mod tests {
         for (j, o) in out.iter_mut().enumerate() {
             let mut sum = 0.0f64;
             for (t, &xt) in x.iter().enumerate() {
-                let c = t / 8;
-                let b = t % 8;
-                let w = if (wq.data[c * n + j] >> b) & 1 == 1 {
+                let q = t / 4;
+                let pos = t % 4;
+                let byte = wq.data[q * n + j];
+                let sign = (byte >> (2 * pos)) & 1;
+                let zero = (byte >> (2 * pos + 1)) & 1;
+                let w = if zero == 1 {
+                    0.0f64
+                } else if sign == 1 {
                     w_scale as f64
                 } else {
                     -w_scale as f64
@@ -201,13 +206,21 @@ mod tests {
         for (j, exp) in expected.iter_mut().enumerate() {
             let mut sum = 0.0f64;
             for t in 0..16 {
-                let c = t / 8;
-                let b = t % 8;
+                let q = t / 4;
+                let pos = t % 4;
                 let g = t / gs;
                 let scale = lin.weight_q.scales[g];
-                let bit = (lin.weight_q.data[c * n + j] >> b) & 1;
-                let w = if bit == 1 { scale } else { -scale };
-                sum += 1.0f64 * w as f64;
+                let byte = lin.weight_q.data[q * n + j];
+                let sign = (byte >> (2 * pos)) & 1;
+                let zero = (byte >> (2 * pos + 1)) & 1;
+                let w = if zero == 1 {
+                    0.0f64
+                } else if sign == 1 {
+                    scale as f64
+                } else {
+                    -scale as f64
+                };
+                sum += 1.0f64 * w;
             }
             *exp = sum as f32;
         }

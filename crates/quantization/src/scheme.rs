@@ -23,7 +23,7 @@ pub struct QuantConfig {
     pub outlier_frac: f64,
     /// Number of consecutive weight columns (along the reduction dim `k`)
     /// that share a single ternary scale. `0` selects a single global scale
-    /// (legacy behavior). Must be a multiple of 8 so groups never split a
+    /// (legacy behavior). Must be a multiple of 4 so groups never split a
     /// packed byte. Scales are shared across output rows, so a matrix with
     /// `k` columns has `ceil(k / group_size)` scales.
     #[serde(default)]
@@ -34,6 +34,12 @@ pub struct QuantConfig {
     /// Set to `false` to keep the exact f32-activation kernel.
     #[serde(default = "default_a8")]
     pub a8: bool,
+    /// Absolute threshold for zero-state quantization, expressed as a fraction
+    /// of the per-group absmax scale.  Weights with |w| < zero_threshold × scale
+    /// are quantized to 0 (the ternary zero state).  `0.0` means only exact
+    /// zero weights become 0; `0.5` is the BitNet b1.58-style default.
+    #[serde(default)]
+    pub zero_threshold: f32,
 }
 
 fn default_a8() -> bool {
@@ -47,6 +53,7 @@ impl QuantConfig {
             outlier_frac: 0.0,
             group_size: 0,
             a8: true,
+            zero_threshold: 0.0,
         }
     }
 
@@ -58,6 +65,7 @@ impl QuantConfig {
             outlier_frac,
             group_size: 0,
             a8: true,
+            zero_threshold: 0.0,
         }
     }
 
@@ -70,6 +78,7 @@ impl QuantConfig {
             outlier_frac: 0.0,
             group_size,
             a8: true,
+            zero_threshold: 0.0,
         }
     }
 
@@ -81,6 +90,20 @@ impl QuantConfig {
             outlier_frac,
             group_size,
             a8: true,
+            zero_threshold: 0.0,
+        }
+    }
+
+    /// Ternary with a custom zero-state threshold.
+    /// Weights with |w| < threshold × scale are quantized to 0.
+    /// Use `0.5` for BitNet b1.58-style ternary.
+    pub fn ternary_with_threshold(zero_threshold: f32) -> Self {
+        Self {
+            scheme: QuantScheme::Ternary,
+            outlier_frac: 0.0,
+            group_size: 0,
+            a8: true,
+            zero_threshold,
         }
     }
 
@@ -99,17 +122,17 @@ impl QuantConfig {
         DType::BIT1
     }
 
+    /// True ternary uses 2 bits per weight, giving 16:1 compression vs f32.
     pub fn compression_ratio(&self) -> f64 {
-        32.0
+        16.0
     }
 }
 
 /// Exact f32 values kept out of the packed ternary representation.
 ///
 /// `indices` are flat offsets into the [n, k] weight tensor. The packed ternary
-/// keeps the sign bit for these positions (there is no zero symbol in 1
-/// bit/weight); the matmul subtracts the ternary contribution and adds the
-/// exact value back, which is mathematically identical to zeroing the position.
+/// still stores a 2-bit entry for each outlier position; the matmul subtracts
+/// the ternary contribution (±scale or 0) and adds the exact value back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlierMap {
     pub indices: Vec<u32>,

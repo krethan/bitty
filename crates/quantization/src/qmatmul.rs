@@ -3,14 +3,14 @@ use rayon::prelude::*;
 
 /// Adds back the exact values of outlier channels (see [`OutlierMap`]).
 ///
-/// The packed ternary still contributes `±w_scale` at these positions, so the
-/// correction subtracts that sign value (the scale of the outlier's group) and
-/// adds the exact f32 value instead. `O(m · |outliers|)` — ~1% of the base
-/// matmul work at the default fraction.
+/// The packed ternary still contributes a value (±w_scale or 0) at these
+/// positions, so the correction subtracts that ternary value and adds the
+/// exact f32 value instead. `O(m · |outliers|)` — ~1% of the base matmul
+/// work at the default fraction.
 ///
 /// For the int8 path (`act_scale`/`inv_scale` set), the activation is the
 /// int8-quantized value `xq`, so the correction is `xq · act_scale · (val −
-/// sign)`, keeping the integer path exact except for this final f32 add.
+/// ternary)`, keeping the integer path exact except for this final f32 add.
 #[allow(clippy::too_many_arguments)]
 fn apply_outlier_correction(
     out: &mut [f32],
@@ -34,10 +34,20 @@ fn apply_outlier_correction(
         let t = idx_usize % k;
         let g = if gs == 0 { 0 } else { t / gs };
         let w_scale = weight.scales[g];
-        // Weight data is chunk-major: byte c of neuron j is at data[c*n + j].
-        let bit = (data[(t / 8) * n + j] >> (t % 8)) & 1;
-        let sign_val = if bit == 1 { w_scale } else { -w_scale };
-        let correction = exact_val - sign_val;
+        // 2-bit packing: byte q of neuron j is at data[q*n + j].
+        let q = t / 4;
+        let pos = t % 4;
+        let byte = data[q * n + j];
+        let sign_bit = (byte >> (2 * pos)) & 1;
+        let zero_bit = (byte >> (2 * pos + 1)) & 1;
+        let ternary_val = if zero_bit == 1 {
+            0.0
+        } else if sign_bit == 1 {
+            w_scale
+        } else {
+            -w_scale
+        };
+        let correction = exact_val - ternary_val;
 
         for row in 0..m {
             let a = match (act_scale, inv_scale) {
@@ -52,15 +62,33 @@ fn apply_outlier_correction(
     }
 }
 
-/// Fused BIT1 (ternary) matmul using XNOR + LUT for the inner loop.
+/// Unpack a 2-bit ternary weight byte into sign and zero masks.
 ///
-/// Weight is shape [n, k], each byte stores 8 ternary values (bit=1 → +1, bit=0 → -1).
+/// Byte layout: [sign0, zero0, sign1, zero1, sign2, zero2, sign3, zero3]
+/// Returns (sign_mask, zero_mask) as 4-bit values.
+#[inline]
+fn unpack_ternary_byte(byte: u8) -> (u8, u8) {
+    let sign_mask = ((byte >> 0) & 1)
+        | (((byte >> 2) & 1) << 1)
+        | (((byte >> 4) & 1) << 2)
+        | (((byte >> 6) & 1) << 3);
+    let zero_mask = ((byte >> 1) & 1)
+        | (((byte >> 3) & 1) << 1)
+        | (((byte >> 5) & 1) << 2)
+        | (((byte >> 7) & 1) << 3);
+    (sign_mask, zero_mask)
+}
+
+/// Fused BIT1 (ternary) matmul using subset-sum LUT for the inner loop.
 ///
-/// For each group of 8 input elements we build a small LUT (256 f32 entries) that
-/// maps every possible 8-bit sign-match mask to the matching-position magnitude sum.
-/// Per output neuron we then XNOR the packed input-sign byte with the packed
-/// weight-sign byte, look up the LUT entry, and compute the exact dot contribution
-/// in O(1) per group (vs. O(8) per group in the naive approach).
+/// Weight is shape [n, k], each byte stores 4 ternary values using 2 bits:
+/// sign (1=positive, 0=negative) and zero (1=zero, 0=non-zero).
+///
+/// For each group of 4 input elements we build a small LUT (16 entries) that
+/// maps every possible 4-bit sign-match mask to the matching-position magnitude
+/// sum. Per output neuron we unpack the ternary byte, build the non-zero and
+/// positive-non-zero masks, look up the LUT, and compute the dot product in
+/// O(1) per group.
 pub fn fused_bit1_matmul(
     input: &[f32],
     weight: &QuantizedTensor,
@@ -88,15 +116,20 @@ fn fused_bit1_matmul_single_scale(
     let data = &weight.data;
 
     // Fast path for tiny matrices (avoids LUT overhead)
-    if k <= 8 && n <= 4 {
+    if k <= 4 && n <= 4 {
         let w_scale = weight.scales[0];
         for i in 0..m {
             for j in 0..n {
                 let mut sum = 0.0f32;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
-                    let w = if (data[c * n + j] >> b) & 1 == 1 {
+                    let q = t / 4;
+                    let pos = t % 4;
+                    let byte = data[q * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
                         w_scale
                     } else {
                         -w_scale
@@ -110,11 +143,7 @@ fn fused_bit1_matmul_single_scale(
         return;
     }
 
-    // When k is a multiple of 8 the packed weights for each 8-element chunk are
-    // byte-aligned per output neuron, so we can load whole bytes directly.
-    // Otherwise fall back to the bit-extraction path (used only for tests / odd
-    // sizes; transformer dims are always multiples of 8).
-    if k.is_multiple_of(8) {
+    if k.is_multiple_of(4) {
         fused_bit1_matmul_single_scale_aligned(input, weight, out, m, k, n);
     } else {
         fused_bit1_matmul_single_scale_fallback(input, weight, out, m, k, n);
@@ -122,6 +151,7 @@ fn fused_bit1_matmul_single_scale(
 }
 
 /// Fast byte-aligned path for [`fused_bit1_matmul_single_scale`].
+/// Processes 4 weights per byte using a 16-entry subset-sum LUT.
 fn fused_bit1_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
@@ -132,20 +162,20 @@ fn fused_bit1_matmul_single_scale_aligned(
 ) {
     let data = &weight.data;
     let w_scale = weight.scales[0];
-    let k_bytes = k / 8;
+    let k_quads = k / 4;
     out.fill(0.0);
 
     input
         .par_chunks(k)
         .zip(out.par_chunks_mut(n))
         .for_each(|(in_row, out_row)| {
-            for c in 0..k_bytes {
-                let chunk_start = c * 8;
+            for q in 0..k_quads {
+                let chunk_start = q * 4;
 
-                // Pack input signs and collect magnitudes for this chunk.
+                // Pack input signs and collect magnitudes for this 4-element chunk.
                 let mut in_byte = 0u8;
-                let mut mag = [0.0f32; 8];
-                for off in 0..8 {
+                let mut mag = [0.0f32; 4];
+                for off in 0..4 {
                     let val = in_row[chunk_start + off];
                     if val > 0.0 {
                         in_byte |= 1 << off;
@@ -153,24 +183,24 @@ fn fused_bit1_matmul_single_scale_aligned(
                     mag[off] = val.abs();
                 }
 
-                // Build subset-sum LUT for this 8-element chunk.
-                let mut lut = [0.0f32; 256];
-                for off in 0..8 {
+                // Build subset-sum LUT for this 4-element chunk (16 entries).
+                let mut lut = [0.0f32; 16];
+                for off in 0..4 {
                     let step = 1 << off;
-                    for mask in (step..256).rev() {
+                    for mask in (step..16).rev() {
                         if (mask & step) != 0 {
                             lut[mask] = lut[mask ^ step] + mag[off];
                         }
                     }
                 }
-                let mag_total = lut[255];
 
-                // Weight data is chunk-major: byte c of neuron j is at data[c*n + j].
-                let w_row = &data[c * n..];
+                // Weight data is chunk-major: byte q of neuron j is at data[q*n + j].
+                let w_row = &data[q * n..];
                 for j in 0..n {
-                    let w_byte = w_row[j];
-                    let match_mask = !(in_byte ^ w_byte);
-                    out_row[j] += 2.0 * lut[match_mask as usize] - mag_total;
+                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row[j]);
+                    let nz = !zero_mask & 0x0F;
+                    let match_mask = !(in_byte ^ sign_mask) & nz;
+                    out_row[j] += 2.0 * lut[match_mask as usize] - lut[nz as usize];
                 }
             }
 
@@ -194,7 +224,6 @@ fn fused_bit1_matmul_single_scale_fallback(
     k: usize,
     n: usize,
 ) {
-    const KB: usize = 128;
     let data = &weight.data;
     let w_scale = weight.scales[0];
     out.fill(0.0);
@@ -203,98 +232,110 @@ fn fused_bit1_matmul_single_scale_fallback(
         .par_chunks(k)
         .zip(out.par_chunks_mut(n))
         .for_each(|(in_row, out_row)| {
-            let mut kk = 0;
-            while kk < k {
-                let kk_end = (kk + KB).min(k);
-                let kk_len = kk_end - kk;
+            for t in (0..k).step_by(4) {
+                let nweights = (k - t).min(4);
 
-                for chunk_start in (0..kk_len).step_by(8) {
-                    let chunk_end = (chunk_start + 8).min(kk_len);
-                    let nbits = chunk_end - chunk_start;
-
-                    let mut in_byte = 0u8;
-                    let mut mag = [0.0f32; 8];
-                    let mut mag_total = 0.0f32;
-                    for off in 0..nbits {
-                        let val = in_row[kk + chunk_start + off];
-                        if val > 0.0 {
-                            in_byte |= 1 << off;
-                        }
-                        let abs_val = if val >= 0.0 { val } else { -val };
-                        mag[off] = abs_val;
-                        mag_total += abs_val;
+                let mut in_byte = 0u8;
+                let mut mag = [0.0f32; 4];
+                for off in 0..nweights {
+                    let val = in_row[t + off];
+                    if val > 0.0 {
+                        in_byte |= 1 << off;
                     }
+                    mag[off] = val.abs();
+                }
 
-                    let nlut = 1usize << nbits;
-                    let mut lut = [0.0f32; 256];
-                    for (off, m) in mag.iter().enumerate().take(nbits) {
-                        let step = 1 << off;
-                        for mask in (step..nlut).rev() {
-                            if (mask & step) != 0 {
-                                lut[mask] = lut[mask ^ step] + *m;
-                            }
+                let nlut = 1usize << nweights;
+                let mut lut = [0.0f32; 16];
+                for (off, m) in mag.iter().enumerate().take(nweights) {
+                    let step = 1 << off;
+                    for mask in (step..nlut).rev() {
+                        if (mask & step) != 0 {
+                            lut[mask] = lut[mask ^ step] + *m;
                         }
-                    }
-
-                    let mut j = 0;
-                    while j < n {
-                        let rem = n - j;
-                        let ncols = rem.min(4);
-
-                        let mut w0 = 0u8;
-                        let mut w1 = 0u8;
-                        let mut w2 = 0u8;
-                        let mut w3 = 0u8;
-                        for off in 0..nbits {
-                            let bit_pos = kk + chunk_start + off;
-                            let c = bit_pos / 8;
-                            let b = bit_pos % 8;
-                            let byte0 = c * n + j;
-                            if (data[byte0] >> b) & 1 == 1 {
-                                w0 |= 1 << off;
-                            }
-                            if rem > 1 {
-                                let byte1 = c * n + (j + 1);
-                                if (data[byte1] >> b) & 1 == 1 {
-                                    w1 |= 1 << off;
-                                }
-                            }
-                            if rem > 2 {
-                                let byte2 = c * n + (j + 2);
-                                if (data[byte2] >> b) & 1 == 1 {
-                                    w2 |= 1 << off;
-                                }
-                            }
-                            if rem > 3 {
-                                let byte3 = c * n + (j + 3);
-                                if (data[byte3] >> b) & 1 == 1 {
-                                    w3 |= 1 << off;
-                                }
-                            }
-                        }
-
-                        let chunk_mask = !0u8 >> (8 - nbits);
-                        let match_mask0 = !(in_byte ^ w0) & chunk_mask;
-                        out_row[j] += 2.0 * lut[match_mask0 as usize] - mag_total;
-
-                        if rem > 1 {
-                            let match_mask1 = !(in_byte ^ w1) & chunk_mask;
-                            out_row[j + 1] += 2.0 * lut[match_mask1 as usize] - mag_total;
-                        }
-                        if rem > 2 {
-                            let match_mask2 = !(in_byte ^ w2) & chunk_mask;
-                            out_row[j + 2] += 2.0 * lut[match_mask2 as usize] - mag_total;
-                        }
-                        if rem > 3 {
-                            let match_mask3 = !(in_byte ^ w3) & chunk_mask;
-                            out_row[j + 3] += 2.0 * lut[match_mask3 as usize] - mag_total;
-                        }
-
-                        j += ncols;
                     }
                 }
 
-                kk = kk_end;
+                let mut j = 0;
+                while j < n {
+                    let rem = n - j;
+                    let ncols = rem.min(4);
+
+                    let mut sign0 = 0u8;
+                    let mut zero0 = 0u8;
+                    let mut sign1 = 0u8;
+                    let mut zero1 = 0u8;
+                    let mut sign2 = 0u8;
+                    let mut zero2 = 0u8;
+                    let mut sign3 = 0u8;
+                    let mut zero3 = 0u8;
+                    for off in 0..nweights {
+                        let bit_pos = t + off;
+                        let q = bit_pos / 4;
+                        let pos = bit_pos % 4;
+                        let byte0 = q * n + j;
+                        let b0 = data[byte0];
+                        if ((b0 >> (2 * pos)) & 1) == 1 {
+                            sign0 |= 1 << off;
+                        }
+                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                            zero0 |= 1 << off;
+                        }
+                        if rem > 1 {
+                            let byte1 = q * n + (j + 1);
+                            let b1 = data[byte1];
+                            if ((b1 >> (2 * pos)) & 1) == 1 {
+                                sign1 |= 1 << off;
+                            }
+                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                                zero1 |= 1 << off;
+                            }
+                        }
+                        if rem > 2 {
+                            let byte2 = q * n + (j + 2);
+                            let b2 = data[byte2];
+                            if ((b2 >> (2 * pos)) & 1) == 1 {
+                                sign2 |= 1 << off;
+                            }
+                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                                zero2 |= 1 << off;
+                            }
+                        }
+                        if rem > 3 {
+                            let byte3 = q * n + (j + 3);
+                            let b3 = data[byte3];
+                            if ((b3 >> (2 * pos)) & 1) == 1 {
+                                sign3 |= 1 << off;
+                            }
+                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                                zero3 |= 1 << off;
+                            }
+                        }
+                    }
+
+                    let chunk_mask = !0u8 >> (8 - nweights);
+                    let nz0 = !zero0 & chunk_mask;
+                    let match0 = !(in_byte ^ sign0) & nz0;
+                    out_row[j] += 2.0 * lut[match0 as usize] - lut[nz0 as usize];
+
+                    if rem > 1 {
+                        let nz1 = !zero1 & chunk_mask;
+                        let match1 = !(in_byte ^ sign1) & nz1;
+                        out_row[j + 1] += 2.0 * lut[match1 as usize] - lut[nz1 as usize];
+                    }
+                    if rem > 2 {
+                        let nz2 = !zero2 & chunk_mask;
+                        let match2 = !(in_byte ^ sign2) & nz2;
+                        out_row[j + 2] += 2.0 * lut[match2 as usize] - lut[nz2 as usize];
+                    }
+                    if rem > 3 {
+                        let nz3 = !zero3 & chunk_mask;
+                        let match3 = !(in_byte ^ sign3) & nz3;
+                        out_row[j + 3] += 2.0 * lut[match3 as usize] - lut[nz3 as usize];
+                    }
+
+                    j += ncols;
+                }
             }
 
             if w_scale != 1.0 {
@@ -309,8 +350,8 @@ fn fused_bit1_matmul_single_scale_fallback(
 
 /// Group-wise scale variant of [`fused_bit1_matmul`].
 ///
-/// Each 8-element chunk of `k` lies wholly inside one scale group (groups are
-/// byte-aligned, `group_size` is a multiple of 8), so the group's scale is
+/// Each 4-element chunk of `k` lies wholly inside one scale group (groups are
+/// byte-aligned, `group_size` is a multiple of 4), so the group's scale is
 /// applied to the chunk's contribution inline. There is no final global
 /// multiply.
 fn fused_bit1_matmul_grouped(
@@ -324,21 +365,26 @@ fn fused_bit1_matmul_grouped(
     let data = &weight.data;
     let gs = weight.config.group_size;
     assert!(
-        gs > 0 && gs.is_multiple_of(8),
-        "grouped kernels require a multiple-of-8 group_size"
+        gs > 0 && gs.is_multiple_of(4),
+        "grouped kernels require a multiple-of-4 group_size"
     );
 
     out.fill(0.0);
 
-    if k <= 8 && n <= 4 {
+    if k <= 4 && n <= 4 {
         for i in 0..m {
             for j in 0..n {
                 let mut sum = 0.0f32;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
+                    let q = t / 4;
+                    let pos = t % 4;
                     let w_scale = weight.scales[t / gs];
-                    let w = if (data[c * n + j] >> b) & 1 == 1 {
+                    let byte = data[q * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
                         w_scale
                     } else {
                         -w_scale
@@ -352,7 +398,7 @@ fn fused_bit1_matmul_grouped(
         return;
     }
 
-    if k.is_multiple_of(8) {
+    if k.is_multiple_of(4) {
         fused_bit1_matmul_grouped_aligned(input, weight, out, m, k, n);
     } else {
         fused_bit1_matmul_grouped_fallback(input, weight, out, m, k, n);
@@ -370,19 +416,19 @@ fn fused_bit1_matmul_grouped_aligned(
 ) {
     let data = &weight.data;
     let gs = weight.config.group_size;
-    let k_bytes = k / 8;
+    let k_quads = k / 4;
 
     input
         .par_chunks(k)
         .zip(out.par_chunks_mut(n))
         .for_each(|(in_row, out_row)| {
-            for c in 0..k_bytes {
-                let chunk_start = c * 8;
+            for q in 0..k_quads {
+                let chunk_start = q * 4;
                 let w_scale = weight.scales[chunk_start / gs];
 
                 let mut in_byte = 0u8;
-                let mut mag = [0.0f32; 8];
-                for off in 0..8 {
+                let mut mag = [0.0f32; 4];
+                for off in 0..4 {
                     let val = in_row[chunk_start + off];
                     if val > 0.0 {
                         in_byte |= 1 << off;
@@ -390,23 +436,22 @@ fn fused_bit1_matmul_grouped_aligned(
                     mag[off] = val.abs();
                 }
 
-                let mut lut = [0.0f32; 256];
-                for off in 0..8 {
+                let mut lut = [0.0f32; 16];
+                for off in 0..4 {
                     let step = 1 << off;
-                    for mask in (step..256).rev() {
+                    for mask in (step..16).rev() {
                         if (mask & step) != 0 {
                             lut[mask] = lut[mask ^ step] + mag[off];
                         }
                     }
                 }
-                let mag_total = lut[255];
 
-                // Weight data is chunk-major: byte c of neuron j is at data[c*n + j].
-                let w_row = &data[c * n..];
+                let w_row = &data[q * n..];
                 for j in 0..n {
-                    let w_byte = w_row[j];
-                    let match_mask = !(in_byte ^ w_byte);
-                    out_row[j] += w_scale * (2.0 * lut[match_mask as usize] - mag_total);
+                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row[j]);
+                    let nz = !zero_mask & 0x0F;
+                    let match_mask = !(in_byte ^ sign_mask) & nz;
+                    out_row[j] += w_scale * (2.0 * lut[match_mask as usize] - lut[nz as usize]);
                 }
             }
         });
@@ -423,7 +468,6 @@ fn fused_bit1_matmul_grouped_fallback(
     k: usize,
     n: usize,
 ) {
-    const KB: usize = 128;
     let data = &weight.data;
     let gs = weight.config.group_size;
 
@@ -431,102 +475,114 @@ fn fused_bit1_matmul_grouped_fallback(
         .par_chunks(k)
         .zip(out.par_chunks_mut(n))
         .for_each(|(in_row, out_row)| {
-            let mut kk = 0;
-            while kk < k {
-                let kk_end = (kk + KB).min(k);
-                let kk_len = kk_end - kk;
+            for t in (0..k).step_by(4) {
+                let nweights = (k - t).min(4);
+                let w_scale = weight.scales[t / gs];
 
-                for chunk_start in (0..kk_len).step_by(8) {
-                    let chunk_end = (chunk_start + 8).min(kk_len);
-                    let nbits = chunk_end - chunk_start;
-                    let w_scale = weight.scales[(kk + chunk_start) / gs];
-
-                    let mut in_byte = 0u8;
-                    let mut mag = [0.0f32; 8];
-                    let mut mag_total = 0.0f32;
-                    for off in 0..nbits {
-                        let val = in_row[kk + chunk_start + off];
-                        if val > 0.0 {
-                            in_byte |= 1 << off;
-                        }
-                        let abs_val = if val >= 0.0 { val } else { -val };
-                        mag[off] = abs_val;
-                        mag_total += abs_val;
+                let mut in_byte = 0u8;
+                let mut mag = [0.0f32; 4];
+                for off in 0..nweights {
+                    let val = in_row[t + off];
+                    if val > 0.0 {
+                        in_byte |= 1 << off;
                     }
+                    mag[off] = val.abs();
+                }
 
-                    let nlut = 1usize << nbits;
-                    let mut lut = [0.0f32; 256];
-                    for (off, m) in mag.iter().enumerate().take(nbits) {
-                        let step = 1 << off;
-                        for mask in (step..nlut).rev() {
-                            if (mask & step) != 0 {
-                                lut[mask] = lut[mask ^ step] + *m;
-                            }
+                let nlut = 1usize << nweights;
+                let mut lut = [0.0f32; 16];
+                for (off, m) in mag.iter().enumerate().take(nweights) {
+                    let step = 1 << off;
+                    for mask in (step..nlut).rev() {
+                        if (mask & step) != 0 {
+                            lut[mask] = lut[mask ^ step] + *m;
                         }
-                    }
-
-                    let mut j = 0;
-                    while j < n {
-                        let rem = n - j;
-                        let ncols = rem.min(4);
-
-                        let mut w0 = 0u8;
-                        let mut w1 = 0u8;
-                        let mut w2 = 0u8;
-                        let mut w3 = 0u8;
-                        for off in 0..nbits {
-                            let bit_pos = kk + chunk_start + off;
-                            let c = bit_pos / 8;
-                            let b = bit_pos % 8;
-                            let byte0 = c * n + j;
-                            if (data[byte0] >> b) & 1 == 1 {
-                                w0 |= 1 << off;
-                            }
-                            if rem > 1 {
-                                let byte1 = c * n + (j + 1);
-                                if (data[byte1] >> b) & 1 == 1 {
-                                    w1 |= 1 << off;
-                                }
-                            }
-                            if rem > 2 {
-                                let byte2 = c * n + (j + 2);
-                                if (data[byte2] >> b) & 1 == 1 {
-                                    w2 |= 1 << off;
-                                }
-                            }
-                            if rem > 3 {
-                                let byte3 = c * n + (j + 3);
-                                if (data[byte3] >> b) & 1 == 1 {
-                                    w3 |= 1 << off;
-                                }
-                            }
-                        }
-
-                        let chunk_mask = !0u8 >> (8 - nbits);
-                        let match_mask0 = !(in_byte ^ w0) & chunk_mask;
-                        out_row[j] += w_scale * (2.0 * lut[match_mask0 as usize] - mag_total);
-
-                        if rem > 1 {
-                            let match_mask1 = !(in_byte ^ w1) & chunk_mask;
-                            out_row[j + 1] +=
-                                w_scale * (2.0 * lut[match_mask1 as usize] - mag_total);
-                        }
-                        if rem > 2 {
-                            let match_mask2 = !(in_byte ^ w2) & chunk_mask;
-                            out_row[j + 2] +=
-                                w_scale * (2.0 * lut[match_mask2 as usize] - mag_total);
-                        }
-                        if rem > 3 {
-                            let match_mask3 = !(in_byte ^ w3) & chunk_mask;
-                            out_row[j + 3] +=
-                                w_scale * (2.0 * lut[match_mask3 as usize] - mag_total);
-                        }
-
-                        j += ncols;
                     }
                 }
 
-                kk = kk_end;
+                let chunk_mask = !0u8 >> (8 - nweights);
+                let mut j = 0;
+                while j < n {
+                    let rem = n - j;
+                    let ncols = rem.min(4);
+
+                    let mut sign0 = 0u8;
+                    let mut zero0 = 0u8;
+                    let mut sign1 = 0u8;
+                    let mut zero1 = 0u8;
+                    let mut sign2 = 0u8;
+                    let mut zero2 = 0u8;
+                    let mut sign3 = 0u8;
+                    let mut zero3 = 0u8;
+                    for off in 0..nweights {
+                        let bit_pos = t + off;
+                        let q = bit_pos / 4;
+                        let pos = bit_pos % 4;
+                        let byte0 = q * n + j;
+                        let b0 = data[byte0];
+                        if ((b0 >> (2 * pos)) & 1) == 1 {
+                            sign0 |= 1 << off;
+                        }
+                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                            zero0 |= 1 << off;
+                        }
+                        if rem > 1 {
+                            let byte1 = q * n + (j + 1);
+                            let b1 = data[byte1];
+                            if ((b1 >> (2 * pos)) & 1) == 1 {
+                                sign1 |= 1 << off;
+                            }
+                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                                zero1 |= 1 << off;
+                            }
+                        }
+                        if rem > 2 {
+                            let byte2 = q * n + (j + 2);
+                            let b2 = data[byte2];
+                            if ((b2 >> (2 * pos)) & 1) == 1 {
+                                sign2 |= 1 << off;
+                            }
+                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                                zero2 |= 1 << off;
+                            }
+                        }
+                        if rem > 3 {
+                            let byte3 = q * n + (j + 3);
+                            let b3 = data[byte3];
+                            if ((b3 >> (2 * pos)) & 1) == 1 {
+                                sign3 |= 1 << off;
+                            }
+                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                                zero3 |= 1 << off;
+                            }
+                        }
+                    }
+
+                    let nz0 = !zero0 & chunk_mask;
+                    let match0 = !(in_byte ^ sign0) & nz0;
+                    out_row[j] += w_scale * (2.0 * lut[match0 as usize] - lut[nz0 as usize]);
+
+                    if rem > 1 {
+                        let nz1 = !zero1 & chunk_mask;
+                        let match1 = !(in_byte ^ sign1) & nz1;
+                        out_row[j + 1] +=
+                            w_scale * (2.0 * lut[match1 as usize] - lut[nz1 as usize]);
+                    }
+                    if rem > 2 {
+                        let nz2 = !zero2 & chunk_mask;
+                        let match2 = !(in_byte ^ sign2) & nz2;
+                        out_row[j + 2] +=
+                            w_scale * (2.0 * lut[match2 as usize] - lut[nz2 as usize]);
+                    }
+                    if rem > 3 {
+                        let nz3 = !zero3 & chunk_mask;
+                        let match3 = !(in_byte ^ sign3) & nz3;
+                        out_row[j + 3] +=
+                            w_scale * (2.0 * lut[match3 as usize] - lut[nz3 as usize]);
+                    }
+
+                    j += ncols;
+                }
             }
         });
 
@@ -535,7 +591,7 @@ fn fused_bit1_matmul_grouped_fallback(
 
 /// BIT1 (ternary) matmul with per-token int8 activation quantization.
 ///
-/// Same packed weight layout and XNOR+LUT inner loop as [`fused_bit1_matmul`],
+/// Same packed weight layout and LUT inner loop as [`fused_bit1_matmul`],
 /// but each input row is first quantized to int8 with per-token absmax scaling:
 ///
 ///   act_scale = max(|input[i, :]|) / 127
@@ -557,12 +613,12 @@ pub fn fused_bit1_int8_matmul(
     n: usize,
 ) {
     if weight.scales.len() == 1 {
-        if k.is_multiple_of(8) {
+        if k.is_multiple_of(4) {
             fused_bit1_int8_matmul_single_scale_aligned(input, weight, out, m, k, n);
         } else {
             fused_bit1_int8_matmul_single_scale_fallback(input, weight, out, m, k, n);
         }
-    } else if k.is_multiple_of(8) {
+    } else if k.is_multiple_of(4) {
         fused_bit1_int8_matmul_grouped_aligned(input, weight, out, m, k, n);
     } else {
         fused_bit1_int8_matmul_grouped_fallback(input, weight, out, m, k, n);
@@ -580,7 +636,7 @@ fn fused_bit1_int8_matmul_single_scale_aligned(
 ) {
     let data = &weight.data;
     let w_scale = weight.scales[0];
-    let k_bytes = k / 8;
+    let k_quads = k / 4;
 
     input
         .par_chunks(k)
@@ -597,35 +653,36 @@ fn fused_bit1_int8_matmul_single_scale_aligned(
 
             let mut acc = vec![0i32; n];
 
-            for c in 0..k_bytes {
-                let chunk_start = c * 8;
+            for q in 0..k_quads {
+                let chunk_start = q * 4;
 
                 let mut in_byte = 0u8;
-                let mut mag = [0i32; 8];
-                for off in 0..8 {
+                let mut mag = [0i32; 4];
+                for off in 0..4 {
                     let v = in_row[chunk_start + off] * inv_scale;
-                    let q = (v.round() as i32).clamp(-127, 127);
-                    if q > 0 {
+                    let val = (v.round() as i32).clamp(-127, 127);
+                    if val > 0 {
                         in_byte |= 1 << off;
                     }
-                    mag[off] = q.abs();
+                    mag[off] = val.abs();
                 }
 
-                let mut lut = [0i32; 256];
-                for off in 0..8 {
+                let mut lut = [0i32; 16];
+                for off in 0..4 {
                     let step = 1 << off;
-                    for mask in (step..256).rev() {
+                    for mask in (step..16).rev() {
                         if (mask & step) != 0 {
                             lut[mask] = lut[mask ^ step] + mag[off];
                         }
                     }
                 }
-                let mag_total = lut[255];
 
-                let w_row = &data[c * n..];
+                let w_row = &data[q * n..];
                 for j in 0..n {
-                    let match_mask = !(in_byte ^ w_row[j]);
-                    acc[j] += 2 * lut[match_mask as usize] - mag_total;
+                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row[j]);
+                    let nz = !zero_mask & 0x0F;
+                    let match_mask = !(in_byte ^ sign_mask) & nz;
+                    acc[j] += 2 * lut[match_mask as usize] - lut[nz as usize];
                 }
             }
 
@@ -656,7 +713,6 @@ fn fused_bit1_int8_matmul_single_scale_fallback(
     k: usize,
     n: usize,
 ) {
-    const KB: usize = 128;
     let data = &weight.data;
     let w_scale = weight.scales[0];
 
@@ -676,101 +732,113 @@ fn fused_bit1_int8_matmul_single_scale_fallback(
             let inv_scale = 1.0 / act_scale;
 
             let mut acc = vec![0i32; n];
-            let mut lut = [0i32; 256];
+            let mut lut = [0i32; 16];
 
-            let mut kk = 0;
-            while kk < k {
-                let kk_end = (kk + KB).min(k);
-                let kk_len = kk_end - kk;
+            for t in (0..k).step_by(4) {
+                let nweights = (k - t).min(4);
 
-                for chunk_start in (0..kk_len).step_by(8) {
-                    let chunk_end = (chunk_start + 8).min(kk_len);
-                    let nbits = chunk_end - chunk_start;
-
-                    // Quantize this group of inputs to int8, pack signs, collect
-                    // integer magnitudes for the LUT.
-                    let mut in_byte = 0u8;
-                    let mut mag = [0i32; 8];
-                    let mut mag_total = 0i32;
-                    for off in 0..nbits {
-                        let v = in_row[kk + chunk_start + off] * inv_scale;
-                        let q = (v.round() as i32).clamp(-127, 127);
-                        if q > 0 {
-                            in_byte |= 1 << off;
-                        }
-                        let m_abs = if q >= 0 { q } else { -q };
-                        mag[off] = m_abs;
-                        mag_total += m_abs;
+                let mut in_byte = 0u8;
+                let mut mag = [0i32; 4];
+                for off in 0..nweights {
+                    let v = in_row[t + off] * inv_scale;
+                    let q = (v.round() as i32).clamp(-127, 127);
+                    if q > 0 {
+                        in_byte |= 1 << off;
                     }
+                    let m_abs = if q >= 0 { q } else { -q };
+                    mag[off] = m_abs;
+                }
 
-                    let nlut = 1usize << nbits;
-                    lut[0] = 0;
-                    for (off, m) in mag.iter().enumerate().take(nbits) {
-                        let step = 1 << off;
-                        for mask in (step..nlut).rev() {
-                            if (mask & step) != 0 {
-                                lut[mask] = lut[mask ^ step] + *m;
-                            }
+                let nlut = 1usize << nweights;
+                lut[0] = 0;
+                for (off, m) in mag.iter().enumerate().take(nweights) {
+                    let step = 1 << off;
+                    for mask in (step..nlut).rev() {
+                        if (mask & step) != 0 {
+                            lut[mask] = lut[mask ^ step] + *m;
                         }
-                    }
-
-                    let chunk_mask = !0u8 >> (8 - nbits);
-                    let mut j = 0;
-                    while j < n {
-                        let rem = n - j;
-                        let ncols = rem.min(4);
-
-                        let mut w0 = 0u8;
-                        let mut w1 = 0u8;
-                        let mut w2 = 0u8;
-                        let mut w3 = 0u8;
-                        for off in 0..nbits {
-                            let bit_pos = kk + chunk_start + off;
-                            let c = bit_pos / 8;
-                            let b = bit_pos % 8;
-                            let byte0 = c * n + j;
-                            if (data[byte0] >> b) & 1 == 1 {
-                                w0 |= 1 << off;
-                            }
-                            if rem > 1 {
-                                let byte1 = c * n + (j + 1);
-                                if (data[byte1] >> b) & 1 == 1 {
-                                    w1 |= 1 << off;
-                                }
-                            }
-                            if rem > 2 {
-                                let byte2 = c * n + (j + 2);
-                                if (data[byte2] >> b) & 1 == 1 {
-                                    w2 |= 1 << off;
-                                }
-                            }
-                            if rem > 3 {
-                                let byte3 = c * n + (j + 3);
-                                if (data[byte3] >> b) & 1 == 1 {
-                                    w3 |= 1 << off;
-                                }
-                            }
-                        }
-
-                        acc[j] += 2 * lut[(!(in_byte ^ w0) & chunk_mask) as usize] - mag_total;
-                        if rem > 1 {
-                            acc[j + 1] +=
-                                2 * lut[(!(in_byte ^ w1) & chunk_mask) as usize] - mag_total;
-                        }
-                        if rem > 2 {
-                            acc[j + 2] +=
-                                2 * lut[(!(in_byte ^ w2) & chunk_mask) as usize] - mag_total;
-                        }
-                        if rem > 3 {
-                            acc[j + 3] +=
-                                2 * lut[(!(in_byte ^ w3) & chunk_mask) as usize] - mag_total;
-                        }
-
-                        j += ncols;
                     }
                 }
 
-                kk = kk_end;
+                let chunk_mask = !0u8 >> (8 - nweights);
+                let mut j = 0;
+                while j < n {
+                    let rem = n - j;
+                    let ncols = rem.min(4);
+
+                    let mut sign0 = 0u8;
+                    let mut zero0 = 0u8;
+                    let mut sign1 = 0u8;
+                    let mut zero1 = 0u8;
+                    let mut sign2 = 0u8;
+                    let mut zero2 = 0u8;
+                    let mut sign3 = 0u8;
+                    let mut zero3 = 0u8;
+                    for off in 0..nweights {
+                        let bit_pos = t + off;
+                        let q = bit_pos / 4;
+                        let pos = bit_pos % 4;
+                        let byte0 = q * n + j;
+                        let b0 = data[byte0];
+                        if ((b0 >> (2 * pos)) & 1) == 1 {
+                            sign0 |= 1 << off;
+                        }
+                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                            zero0 |= 1 << off;
+                        }
+                        if rem > 1 {
+                            let byte1 = q * n + (j + 1);
+                            let b1 = data[byte1];
+                            if ((b1 >> (2 * pos)) & 1) == 1 {
+                                sign1 |= 1 << off;
+                            }
+                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                                zero1 |= 1 << off;
+                            }
+                        }
+                        if rem > 2 {
+                            let byte2 = q * n + (j + 2);
+                            let b2 = data[byte2];
+                            if ((b2 >> (2 * pos)) & 1) == 1 {
+                                sign2 |= 1 << off;
+                            }
+                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                                zero2 |= 1 << off;
+                            }
+                        }
+                        if rem > 3 {
+                            let byte3 = q * n + (j + 3);
+                            let b3 = data[byte3];
+                            if ((b3 >> (2 * pos)) & 1) == 1 {
+                                sign3 |= 1 << off;
+                            }
+                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                                zero3 |= 1 << off;
+                            }
+                        }
+                    }
+
+                    let nz0 = !zero0 & chunk_mask;
+                    let match0 = !(in_byte ^ sign0) & nz0;
+                    acc[j] += 2 * lut[match0 as usize] - lut[nz0 as usize];
+                    if rem > 1 {
+                        let nz1 = !zero1 & chunk_mask;
+                        let match1 = !(in_byte ^ sign1) & nz1;
+                        acc[j + 1] += 2 * lut[match1 as usize] - lut[nz1 as usize];
+                    }
+                    if rem > 2 {
+                        let nz2 = !zero2 & chunk_mask;
+                        let match2 = !(in_byte ^ sign2) & nz2;
+                        acc[j + 2] += 2 * lut[match2 as usize] - lut[nz2 as usize];
+                    }
+                    if rem > 3 {
+                        let nz3 = !zero3 & chunk_mask;
+                        let match3 = !(in_byte ^ sign3) & nz3;
+                        acc[j + 3] += 2 * lut[match3 as usize] - lut[nz3 as usize];
+                    }
+
+                    j += ncols;
+                }
             }
 
             let scale = act_scale * w_scale;
@@ -803,10 +871,10 @@ fn fused_bit1_int8_matmul_grouped_aligned(
     let data = &weight.data;
     let gs = weight.config.group_size;
     assert!(
-        gs > 0 && gs.is_multiple_of(8),
-        "grouped kernels require a multiple-of-8 group_size"
+        gs > 0 && gs.is_multiple_of(4),
+        "grouped kernels require a multiple-of-4 group_size"
     );
-    let k_bytes = k / 8;
+    let k_quads = k / 4;
 
     out.fill(0.0);
 
@@ -823,36 +891,37 @@ fn fused_bit1_int8_matmul_grouped_aligned(
             let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
             let inv_scale = 1.0 / act_scale;
 
-            for c in 0..k_bytes {
-                let chunk_start = c * 8;
+            for q in 0..k_quads {
+                let chunk_start = q * 4;
                 let w_scale = weight.scales[chunk_start / gs];
 
                 let mut in_byte = 0u8;
-                let mut mag = [0i32; 8];
-                for off in 0..8 {
+                let mut mag = [0i32; 4];
+                for off in 0..4 {
                     let v = in_row[chunk_start + off] * inv_scale;
-                    let q = (v.round() as i32).clamp(-127, 127);
-                    if q > 0 {
+                    let val = (v.round() as i32).clamp(-127, 127);
+                    if val > 0 {
                         in_byte |= 1 << off;
                     }
-                    mag[off] = q.abs();
+                    mag[off] = val.abs();
                 }
 
-                let mut lut = [0i32; 256];
-                for off in 0..8 {
+                let mut lut = [0i32; 16];
+                for off in 0..4 {
                     let step = 1 << off;
-                    for mask in (step..256).rev() {
+                    for mask in (step..16).rev() {
                         if (mask & step) != 0 {
                             lut[mask] = lut[mask ^ step] + mag[off];
                         }
                     }
                 }
-                let mag_total = lut[255];
 
-                let w_row = &data[c * n..];
+                let w_row = &data[q * n..];
                 for j in 0..n {
-                    let match_mask = !(in_byte ^ w_row[j]);
-                    out_row[j] += w_scale * (2 * lut[match_mask as usize] - mag_total) as f32;
+                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row[j]);
+                    let nz = !zero_mask & 0x0F;
+                    let match_mask = !(in_byte ^ sign_mask) & nz;
+                    out_row[j] += w_scale * (2 * lut[match_mask as usize] - lut[nz as usize]) as f32;
                 }
             }
 
@@ -887,12 +956,11 @@ fn fused_bit1_int8_matmul_grouped_fallback(
     k: usize,
     n: usize,
 ) {
-    const KB: usize = 128;
     let data = &weight.data;
     let gs = weight.config.group_size;
     assert!(
-        gs > 0 && gs.is_multiple_of(8),
-        "grouped kernels require a multiple-of-8 group_size"
+        gs > 0 && gs.is_multiple_of(4),
+        "grouped kernels require a multiple-of-4 group_size"
     );
 
     out.fill(0.0);
@@ -912,109 +980,123 @@ fn fused_bit1_int8_matmul_grouped_fallback(
             let inv_scale = 1.0 / act_scale;
 
             let mut acc = vec![0i32; n];
-            let mut lut = [0i32; 256];
+            let mut lut = [0i32; 16];
             let mut cur_g = 0;
 
-            let mut kk = 0;
-            while kk < k {
-                let kk_end = (kk + KB).min(k);
-                let kk_len = kk_end - kk;
-
-                for chunk_start in (0..kk_len).step_by(8) {
-                    let g = (kk + chunk_start) / gs;
-                    if g != cur_g {
-                        for j in 0..n {
-                            out_row[j] += acc[j] as f32 * weight.scales[cur_g];
-                        }
-                        acc.fill(0);
-                        cur_g = g;
+            for t in (0..k).step_by(4) {
+                let g = t / gs;
+                if g != cur_g {
+                    for j in 0..n {
+                        out_row[j] += acc[j] as f32 * weight.scales[cur_g];
                     }
+                    acc.fill(0);
+                    cur_g = g;
+                }
 
-                    let chunk_end = (chunk_start + 8).min(kk_len);
-                    let nbits = chunk_end - chunk_start;
+                let nweights = (k - t).min(4);
 
-                    let mut in_byte = 0u8;
-                    let mut mag = [0i32; 8];
-                    let mut mag_total = 0i32;
-                    for off in 0..nbits {
-                        let v = in_row[kk + chunk_start + off] * inv_scale;
-                        let q = (v.round() as i32).clamp(-127, 127);
-                        if q > 0 {
-                            in_byte |= 1 << off;
-                        }
-                        let m_abs = if q >= 0 { q } else { -q };
-                        mag[off] = m_abs;
-                        mag_total += m_abs;
+                let mut in_byte = 0u8;
+                let mut mag = [0i32; 4];
+                for off in 0..nweights {
+                    let v = in_row[t + off] * inv_scale;
+                    let q = (v.round() as i32).clamp(-127, 127);
+                    if q > 0 {
+                        in_byte |= 1 << off;
                     }
+                    let m_abs = if q >= 0 { q } else { -q };
+                    mag[off] = m_abs;
+                }
 
-                    let nlut = 1usize << nbits;
-                    lut[0] = 0;
-                    for (off, m) in mag.iter().enumerate().take(nbits) {
-                        let step = 1 << off;
-                        for mask in (step..nlut).rev() {
-                            if (mask & step) != 0 {
-                                lut[mask] = lut[mask ^ step] + *m;
-                            }
+                let nlut = 1usize << nweights;
+                lut[0] = 0;
+                for (off, m) in mag.iter().enumerate().take(nweights) {
+                    let step = 1 << off;
+                    for mask in (step..nlut).rev() {
+                        if (mask & step) != 0 {
+                            lut[mask] = lut[mask ^ step] + *m;
                         }
-                    }
-
-                    let chunk_mask = !0u8 >> (8 - nbits);
-                    let mut j = 0;
-                    while j < n {
-                        let rem = n - j;
-                        let ncols = rem.min(4);
-
-                        let mut w0 = 0u8;
-                        let mut w1 = 0u8;
-                        let mut w2 = 0u8;
-                        let mut w3 = 0u8;
-                        for off in 0..nbits {
-                            let bit_pos = kk + chunk_start + off;
-                            let c = bit_pos / 8;
-                            let b = bit_pos % 8;
-                            let byte0 = c * n + j;
-                            if (data[byte0] >> b) & 1 == 1 {
-                                w0 |= 1 << off;
-                            }
-                            if rem > 1 {
-                                let byte1 = c * n + (j + 1);
-                                if (data[byte1] >> b) & 1 == 1 {
-                                    w1 |= 1 << off;
-                                }
-                            }
-                            if rem > 2 {
-                                let byte2 = c * n + (j + 2);
-                                if (data[byte2] >> b) & 1 == 1 {
-                                    w2 |= 1 << off;
-                                }
-                            }
-                            if rem > 3 {
-                                let byte3 = c * n + (j + 3);
-                                if (data[byte3] >> b) & 1 == 1 {
-                                    w3 |= 1 << off;
-                                }
-                            }
-                        }
-
-                        acc[j] += 2 * lut[(!(in_byte ^ w0) & chunk_mask) as usize] - mag_total;
-                        if rem > 1 {
-                            acc[j + 1] +=
-                                2 * lut[(!(in_byte ^ w1) & chunk_mask) as usize] - mag_total;
-                        }
-                        if rem > 2 {
-                            acc[j + 2] +=
-                                2 * lut[(!(in_byte ^ w2) & chunk_mask) as usize] - mag_total;
-                        }
-                        if rem > 3 {
-                            acc[j + 3] +=
-                                2 * lut[(!(in_byte ^ w3) & chunk_mask) as usize] - mag_total;
-                        }
-
-                        j += ncols;
                     }
                 }
 
-                kk = kk_end;
+                let chunk_mask = !0u8 >> (8 - nweights);
+                let mut j = 0;
+                while j < n {
+                    let rem = n - j;
+                    let ncols = rem.min(4);
+
+                    let mut sign0 = 0u8;
+                    let mut zero0 = 0u8;
+                    let mut sign1 = 0u8;
+                    let mut zero1 = 0u8;
+                    let mut sign2 = 0u8;
+                    let mut zero2 = 0u8;
+                    let mut sign3 = 0u8;
+                    let mut zero3 = 0u8;
+                    for off in 0..nweights {
+                        let bit_pos = t + off;
+                        let q = bit_pos / 4;
+                        let pos = bit_pos % 4;
+                        let byte0 = q * n + j;
+                        let b0 = data[byte0];
+                        if ((b0 >> (2 * pos)) & 1) == 1 {
+                            sign0 |= 1 << off;
+                        }
+                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                            zero0 |= 1 << off;
+                        }
+                        if rem > 1 {
+                            let byte1 = q * n + (j + 1);
+                            let b1 = data[byte1];
+                            if ((b1 >> (2 * pos)) & 1) == 1 {
+                                sign1 |= 1 << off;
+                            }
+                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                                zero1 |= 1 << off;
+                            }
+                        }
+                        if rem > 2 {
+                            let byte2 = q * n + (j + 2);
+                            let b2 = data[byte2];
+                            if ((b2 >> (2 * pos)) & 1) == 1 {
+                                sign2 |= 1 << off;
+                            }
+                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                                zero2 |= 1 << off;
+                            }
+                        }
+                        if rem > 3 {
+                            let byte3 = q * n + (j + 3);
+                            let b3 = data[byte3];
+                            if ((b3 >> (2 * pos)) & 1) == 1 {
+                                sign3 |= 1 << off;
+                            }
+                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                                zero3 |= 1 << off;
+                            }
+                        }
+                    }
+
+                    let nz0 = !zero0 & chunk_mask;
+                    let match0 = !(in_byte ^ sign0) & nz0;
+                    acc[j] += 2 * lut[match0 as usize] - lut[nz0 as usize];
+                    if rem > 1 {
+                        let nz1 = !zero1 & chunk_mask;
+                        let match1 = !(in_byte ^ sign1) & nz1;
+                        acc[j + 1] += 2 * lut[match1 as usize] - lut[nz1 as usize];
+                    }
+                    if rem > 2 {
+                        let nz2 = !zero2 & chunk_mask;
+                        let match2 = !(in_byte ^ sign2) & nz2;
+                        acc[j + 2] += 2 * lut[match2 as usize] - lut[nz2 as usize];
+                    }
+                    if rem > 3 {
+                        let nz3 = !zero3 & chunk_mask;
+                        let match3 = !(in_byte ^ sign3) & nz3;
+                        acc[j + 3] += 2 * lut[match3 as usize] - lut[nz3 as usize];
+                    }
+
+                    j += ncols;
+                }
             }
 
             for j in 0..n {
@@ -1045,7 +1127,7 @@ mod tests {
     };
     use bitllm_tensor::Tensor;
 
-    /// Reference BIT1 matmul using float operations (unpack each bit)
+    /// Reference BIT1 matmul using float operations (unpack each 2-bit ternary)
     fn bit1_matmul_ref(
         input: &[f32],
         weight: &QuantizedTensor,
@@ -1060,9 +1142,14 @@ mod tests {
             for j in 0..n {
                 let mut sum = 0.0f32;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
-                    let w = if (data[c * n + j] >> b) & 1 == 1 {
+                    let q = t / 4;
+                    let pos = t % 4;
+                    let byte = data[q * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
                         scale
                     } else {
                         -scale
@@ -1194,27 +1281,44 @@ mod tests {
             for j in 0..n {
                 let mut sum = 0.0f64;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
-                    let bit = (w_q.data[c * n + j] >> b) & 1;
-                    let w = if bit == 1 { inv_scale_s } else { -inv_scale_s };
+                    let q_idx = t / 4;
+                    let pos = t % 4;
+                    let byte = w_q.data[q_idx * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
+                        inv_scale_s
+                    } else {
+                        -inv_scale_s
+                    };
                     let q = (input_data[i * k + t] * inv_scale).round() as i32;
                     let q = q.clamp(-127, 127);
                     sum += q as f64 * w as f64;
                 }
                 sum *= act_scale as f64;
-                // Outlier correction: exact value minus ternary sign value.
+                // Outlier correction: exact value minus ternary value.
                 if let Some(ref o) = w_q.outliers {
                     for (idx, val) in o.indices.iter().zip(o.values.iter()) {
                         let jj = (*idx as usize) / k;
                         if jj == j {
                             let t = (*idx as usize) % k;
-                            let c = t / 8;
-                            let bit = (w_q.data[c * n + jj] >> (t % 8)) & 1;
-                            let sign = if bit == 1 { inv_scale_s } else { -inv_scale_s };
+                            let q_idx = t / 4;
+                            let pos = t % 4;
+                            let byte = w_q.data[q_idx * n + jj];
+                            let sign_bit = (byte >> (2 * pos)) & 1;
+                            let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                            let ternary_val = if zero_bit == 1 {
+                                0.0
+                            } else if sign_bit == 1 {
+                                inv_scale_s
+                            } else {
+                                -inv_scale_s
+                            };
                             let q = (input_data[i * k + t] * inv_scale).round() as i32;
                             let q = q.clamp(-127, 127);
-                            sum += q as f64 * (*val as f64 - sign as f64) * act_scale as f64;
+                            sum += q as f64 * (*val as f64 - ternary_val as f64) * act_scale as f64;
                         }
                     }
                 }
@@ -1398,9 +1502,14 @@ mod tests {
             for j in 0..n {
                 let mut sum = 0.0f64;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
-                    let w = if (data[c * n + j] >> b) & 1 == 1 {
+                    let q_idx = t / 4;
+                    let pos = t % 4;
+                    let byte = data[q_idx * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
                         w_scale
                     } else {
                         -w_scale
@@ -1537,8 +1646,8 @@ mod tests {
         );
     }
 
-    /// Reference grouped BIT1 matmul: unpacks each bit, applies the group's
-    /// scale, and accumulates the dot product.
+    /// Reference grouped BIT1 matmul: unpacks each 2-bit ternary, applies the
+    /// group's scale, and accumulates the dot product.
     fn bit1_matmul_grouped_ref(
         input: &[f32],
         weight: &QuantizedTensor,
@@ -1553,11 +1662,16 @@ mod tests {
             for j in 0..n {
                 let mut sum = 0.0f64;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
+                    let q_idx = t / 4;
+                    let pos = t % 4;
                     let g = t / gs;
                     let scale = weight.scales[g];
-                    let w = if (data[c * n + j] >> b) & 1 == 1 {
+                    let byte = data[q_idx * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
                         scale
                     } else {
                         -scale
@@ -1574,10 +1688,19 @@ mod tests {
                 let t = (*idx as usize) % k;
                 let g = t / gs;
                 let scale = weight.scales[g];
-                let c = t / 8;
-                let bit = (data[c * n + j] >> (t % 8)) & 1;
-                let sign_val = if bit == 1 { scale } else { -scale };
-                let correction = exact_val - sign_val;
+                let q_idx = t / 4;
+                let pos = t % 4;
+                let byte = data[q_idx * n + j];
+                let sign_bit = (byte >> (2 * pos)) & 1;
+                let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                let ternary_val = if zero_bit == 1 {
+                    0.0
+                } else if sign_bit == 1 {
+                    scale
+                } else {
+                    -scale
+                };
+                let correction = exact_val - ternary_val;
                 for row in 0..m {
                     out[row * n + j] += input[row * k + t] * correction;
                 }
@@ -1606,11 +1729,16 @@ mod tests {
             for j in 0..n {
                 let mut sum = 0.0f64;
                 for t in 0..k {
-                    let c = t / 8;
-                    let b = t % 8;
+                    let q_idx = t / 4;
+                    let pos = t % 4;
                     let g = t / gs;
                     let scale = weight.scales[g];
-                    let w = if (data[c * n + j] >> b) & 1 == 1 {
+                    let byte = data[q_idx * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
                         scale
                     } else {
                         -scale
@@ -1628,10 +1756,19 @@ mod tests {
                 let t = (*idx as usize) % k;
                 let g = t / gs;
                 let scale = weight.scales[g];
-                let c = t / 8;
-                let bit = (data[c * n + j] >> (t % 8)) & 1;
-                let sign_val = if bit == 1 { scale } else { -scale };
-                let correction = exact_val - sign_val;
+                let q_idx = t / 4;
+                let pos = t % 4;
+                let byte = data[q_idx * n + j];
+                let sign_bit = (byte >> (2 * pos)) & 1;
+                let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                let ternary_val = if zero_bit == 1 {
+                    0.0
+                } else if sign_bit == 1 {
+                    scale
+                } else {
+                    -scale
+                };
+                let correction = exact_val - ternary_val;
                 for row in 0..m {
                     let mut max_abs = 0.0f32;
                     for tt in 0..k {

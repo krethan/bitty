@@ -4,13 +4,25 @@ use wide::f32x8;
 
 /// Quantize to packed ternary, keeping the top `outlier_frac` fraction of
 /// weights (ranked by |w|) exact. Outlier positions stay in the packed data
-/// (sign bit kept) and are corrected at matmul time; see [`OutlierMap`].
+/// and are corrected at matmul time; see [`OutlierMap`].
 ///
 /// The ternary scale is computed over the **non-outlier** weights: if the
 /// outliers defined the scale, a single huge weight would collapse the entire
 /// bulk to `±scale` and outlier channels would buy nothing.
 pub fn quantize_with_outliers(tensor: &Tensor, outlier_frac: f64) -> QuantizedTensor {
     quantize_grouped_with_outliers(tensor, outlier_frac, 0)
+}
+
+/// Quantize to packed ternary with a custom zero-state threshold.
+///
+/// Weights with `|w| < threshold × scale` are quantized to the ternary zero
+/// state.  Use `0.5` for BitNet b1.58-style ternary.
+pub fn quantize_with_outliers_and_threshold(
+    tensor: &Tensor,
+    outlier_frac: f64,
+    zero_threshold: f32,
+) -> QuantizedTensor {
+    quantize_grouped_with_outliers_and_threshold(tensor, outlier_frac, 0, zero_threshold)
 }
 
 /// Group-wise ternary with optional outlier channels.
@@ -25,9 +37,25 @@ pub fn quantize_grouped_with_outliers(
     outlier_frac: f64,
     group_size: usize,
 ) -> QuantizedTensor {
+    quantize_grouped_with_outliers_and_threshold(tensor, outlier_frac, group_size, 0.0)
+}
+
+/// Group-wise ternary with optional outlier channels and a zero-state threshold.
+///
+/// With `group_size = 0` this uses a single global scale.
+/// With `group_size > 0`, every block of `group_size` consecutive columns
+/// along the reduction dim `k` is scaled by its own absmax (outliers excluded).
+///
+/// Weights with `|w| < zero_threshold × scale` are quantized to 0.
+pub fn quantize_grouped_with_outliers_and_threshold(
+    tensor: &Tensor,
+    outlier_frac: f64,
+    group_size: usize,
+    zero_threshold: f32,
+) -> QuantizedTensor {
     assert!(
-        group_size == 0 || group_size.is_multiple_of(8),
-        "group_size must be 0 or a multiple of 8 (got {group_size})"
+        group_size == 0 || group_size.is_multiple_of(4),
+        "group_size must be 0 or a multiple of 4 (got {group_size})"
     );
 
     let src = tensor.to_f32();
@@ -58,34 +86,36 @@ pub fn quantize_grouped_with_outliers(
         scales.push(scale);
     }
 
-    // We use chunk-major packing for 2D+ weight matrices (better matmul
-    // locality) and the original flat bit packing for 1D tensors.
+    // True ternary: 2 bits per weight, 4 weights per byte.
+    // Bit layout per weight: bit 0 = sign (1=positive, 0=negative),
+    //                        bit 1 = zero  (1=zero, 0=non-zero).
     let use_chunk_major = tensor.shape().len() >= 2;
     let num_neurons = n / k;
-    let k_bytes = k.div_ceil(8);
+    let k_quads = k.div_ceil(4);
     let data_len = if use_chunk_major {
-        num_neurons * k_bytes
+        num_neurons * k_quads
     } else {
-        n.div_ceil(8)
+        n.div_ceil(4)
     };
     let mut data = vec![0u8; data_len];
 
-    // Fast path: direct slice access avoids per-element dispatch in
-    // get_flat_f32 (dtype match + byte-by-byte read).
     let src_slice = src.as_f32_slice();
     if use_chunk_major {
-        // Chunk-major: for chunk c, bytes [c*num_neurons .. (c+1)*num_neurons]
-        // hold the packed byte c of every output neuron.
         if group_size == 0 {
             let scale = scales[0];
             let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
+            let thresh = zero_threshold;
             for (i, &v) in src_slice.iter().enumerate() {
-                if v * inv_scale > 0.0 {
-                    let j = i / k;
-                    let t = i % k;
-                    let c = t / 8;
-                    let b = t % 8;
-                    data[c * num_neurons + j] |= 1 << b;
+                let j = i / k;
+                let t = i % k;
+                let q = t / 4;
+                let pos = t % 4;
+                let byte_idx = q * num_neurons + j;
+                let normalized = v * inv_scale;
+                if normalized.abs() < thresh {
+                    data[byte_idx] |= 1 << (2 * pos + 1);
+                } else if normalized > 0.0 {
+                    data[byte_idx] |= 1 << (2 * pos);
                 }
             }
         } else {
@@ -94,22 +124,30 @@ pub fn quantize_grouped_with_outliers(
                 let g = col / group_size;
                 let scale = scales[g];
                 let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
-                if src_slice[i] * inv_scale > 0.0 {
-                    let j = i / k;
-                    let c = col / 8;
-                    let b = col % 8;
-                    data[c * num_neurons + j] |= 1 << b;
+                let j = i / k;
+                let q = col / 4;
+                let pos = col % 4;
+                let byte_idx = q * num_neurons + j;
+                let normalized = src_slice[i] * inv_scale;
+                if normalized.abs() < zero_threshold {
+                    data[byte_idx] |= 1 << (2 * pos + 1);
+                } else if normalized > 0.0 {
+                    data[byte_idx] |= 1 << (2 * pos);
                 }
             }
         }
     } else {
-        // 1D tensor: flat bit packing.
         if group_size == 0 {
             let scale = scales[0];
             let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
             for (i, &v) in src_slice.iter().enumerate() {
-                if v * inv_scale > 0.0 {
-                    data[i / 8] |= 1 << (i % 8);
+                let q = i / 4;
+                let pos = i % 4;
+                let normalized = v * inv_scale;
+                if normalized.abs() < zero_threshold {
+                    data[q] |= 1 << (2 * pos + 1);
+                } else if normalized > 0.0 {
+                    data[q] |= 1 << (2 * pos);
                 }
             }
         } else {
@@ -118,17 +156,26 @@ pub fn quantize_grouped_with_outliers(
                 let g = col / group_size;
                 let scale = scales[g];
                 let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
-                if src_slice[i] * inv_scale > 0.0 {
-                    data[i / 8] |= 1 << (i % 8);
+                let q = i / 4;
+                let pos = i % 4;
+                let normalized = src_slice[i] * inv_scale;
+                if normalized.abs() < zero_threshold {
+                    data[q] |= 1 << (2 * pos + 1);
+                } else if normalized > 0.0 {
+                    data[q] |= 1 << (2 * pos);
                 }
             }
         }
     }
 
     let config = if group_size == 0 {
-        QuantConfig::ternary_with_outliers(outlier_frac)
+        let mut c = QuantConfig::ternary_with_outliers(outlier_frac);
+        c.zero_threshold = zero_threshold;
+        c
     } else {
-        QuantConfig::ternary_grouped_with_outliers(outlier_frac, group_size)
+        let mut c = QuantConfig::ternary_grouped_with_outliers(outlier_frac, group_size);
+        c.zero_threshold = zero_threshold;
+        c
     };
 
     QuantizedTensor {
@@ -183,25 +230,39 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     let mut result = Tensor::new(&qtensor.shape, bitllm_tensor::DType::F32);
     let out_slice = result.as_f32_slice_mut();
 
-    // Fast path: write directly to the f32 output slice. Per-element dispatch
-    // through set_flat_f32 was a major bottleneck (dtype match + byte-by-byte
-    // write); with the F32 dtype pinned, the direct slice avoids both.
     if qtensor.config.group_size == 0 {
         let scale = qtensor.scales[0];
-        let neg_scale = -scale;
         if use_chunk_major {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let j = i / k;
                 let t = i % k;
-                let c = t / 8;
-                let b = t % 8;
-                let bit = (qtensor.data[c * num_neurons + j] >> b) & 1;
-                *slot = if bit == 1 { scale } else { neg_scale };
+                let q = t / 4;
+                let pos = t % 4;
+                let byte = qtensor.data[q * num_neurons + j];
+                let sign_bit = (byte >> (2 * pos)) & 1;
+                let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                *slot = if zero_bit == 1 {
+                    0.0
+                } else if sign_bit == 1 {
+                    scale
+                } else {
+                    -scale
+                };
             }
         } else {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
-                let bit = (qtensor.data[i / 8] >> (i % 8)) & 1;
-                *slot = if bit == 1 { scale } else { neg_scale };
+                let q = i / 4;
+                let pos = i % 4;
+                let byte = qtensor.data[q];
+                let sign_bit = (byte >> (2 * pos)) & 1;
+                let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                *slot = if zero_bit == 1 {
+                    0.0
+                } else if sign_bit == 1 {
+                    scale
+                } else {
+                    -scale
+                };
             }
         }
     } else {
@@ -212,18 +273,36 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
                 let col = i % k;
                 let g = col / group_size;
                 let scale = qtensor.scales[g];
-                let c = col / 8;
-                let b = col % 8;
-                let bit = (qtensor.data[c * num_neurons + j] >> b) & 1;
-                *slot = if bit == 1 { scale } else { -scale };
+                let q = col / 4;
+                let pos = col % 4;
+                let byte = qtensor.data[q * num_neurons + j];
+                let sign_bit = (byte >> (2 * pos)) & 1;
+                let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                *slot = if zero_bit == 1 {
+                    0.0
+                } else if sign_bit == 1 {
+                    scale
+                } else {
+                    -scale
+                };
             }
         } else {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let col = i % k;
                 let g = col / group_size;
                 let scale = qtensor.scales[g];
-                let bit = (qtensor.data[i / 8] >> (i % 8)) & 1;
-                *slot = if bit == 1 { scale } else { -scale };
+                let q = i / 4;
+                let pos = i % 4;
+                let byte = qtensor.data[q];
+                let sign_bit = (byte >> (2 * pos)) & 1;
+                let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                *slot = if zero_bit == 1 {
+                    0.0
+                } else if sign_bit == 1 {
+                    scale
+                } else {
+                    -scale
+                };
             }
         }
     }
@@ -368,8 +447,8 @@ mod tests {
         let t = Tensor::from_slice(&data, &[1024]);
         let qt = ternary_quantize(&t);
         assert!(
-            qt.compression_ratio() > 8.0,
-            "ternary should compress > 8x, got {}",
+            qt.compression_ratio() > 4.0,
+            "ternary should compress > 4x, got {}",
             qt.compression_ratio()
         );
     }
@@ -397,13 +476,69 @@ mod tests {
     }
 
     #[test]
-    fn test_ternary_zero_value() {
-        let data = [0.001f32, -0.001];
-        let t = Tensor::from_slice(&data, &[2]);
-        let qt = ternary_quantize(&t);
+    fn test_ternary_zero_state_with_threshold() {
+        // With threshold=0.5, small weights become zero.
+        let data = [1.0f32, 0.1, -0.1, -1.0];
+        let t = Tensor::from_slice(&data, &[4]);
+        let qt = quantize_with_outliers_and_threshold(&t, 0.0, 0.5);
         let reconstructed = ternary_dequantize(&qt);
-        assert!(reconstructed.get_flat_f32(0) > 0.0);
-        assert!(reconstructed.get_flat_f32(1) < 0.0);
+
+        // scale = max(|w|) = 1.0
+        // |0.1| < 0.5 * 1.0 → 0
+        // |-0.1| < 0.5 * 1.0 → 0
+        assert_eq!(reconstructed.get_flat_f32(0), 1.0);
+        assert_eq!(reconstructed.get_flat_f32(1), 0.0);
+        assert_eq!(reconstructed.get_flat_f32(2), 0.0);
+        assert_eq!(reconstructed.get_flat_f32(3), -1.0);
+    }
+
+    #[test]
+    fn test_ternary_zero_state_sparse() {
+        // Verify that threshold=0.5 produces genuine zeros.
+        let data = [0.5f32, 0.3, 0.1, -0.1, -0.3, -0.5];
+        let t = Tensor::from_slice(&data, &[6]);
+        let qt = quantize_with_outliers_and_threshold(&t, 0.0, 0.5);
+        let reconstructed = ternary_dequantize(&qt);
+
+        let zeros: Vec<bool> = (0..6)
+            .map(|i| reconstructed.get_flat_f32(i).abs() < 1e-6)
+            .collect();
+        // |0.3| < 0.5 * 0.5 = 0.25? No (0.3 > 0.25).
+        // |0.1| < 0.25? Yes.
+        assert_eq!(zeros, vec![false, false, true, true, false, false]);
+    }
+
+    #[test]
+    fn test_ternary_2bit_packing_layout() {
+        // Verify the 2-bit packing layout directly.
+        let data = [1.0f32, -1.0, 0.0, 0.5];
+        let t = Tensor::from_slice(&data, &[4]);
+        let qt = quantize_with_outliers_and_threshold(&t, 0.0, 0.5);
+
+        // scale = max(|w|) = 1.0
+        // 0.0 → zero state (zero_bit=1)
+        // 0.5 → positive (sign_bit=1, zero_bit=0)
+        // Expected byte: [sign0=1, zero0=0, sign1=0, zero1=0, sign2=0, zero2=1, sign3=1, zero3=0]
+        //              = bit pattern: 0b01_00_00_01 = 0x41
+        let byte = qt.data[0];
+        // bit 0 (sign0) = 1, bit 1 (zero0) = 0 → positive
+        assert_eq!(byte & 1, 1);
+        assert_eq!((byte >> 1) & 1, 0);
+        // bit 2 (sign1) = 0, bit 3 (zero1) = 0 → negative
+        assert_eq!((byte >> 2) & 1, 0);
+        assert_eq!((byte >> 3) & 1, 0);
+        // bit 4 (sign2) = 0, bit 5 (zero2) = 1 → zero
+        assert_eq!((byte >> 4) & 1, 0);
+        assert_eq!((byte >> 5) & 1, 1);
+        // bit 6 (sign3) = 1, bit 7 (zero3) = 0 → positive
+        assert_eq!((byte >> 6) & 1, 1);
+        assert_eq!((byte >> 7) & 1, 0);
+
+        let reconstructed = ternary_dequantize(&qt);
+        assert_eq!(reconstructed.get_flat_f32(0), 1.0);
+        assert_eq!(reconstructed.get_flat_f32(1), -1.0);
+        assert_eq!(reconstructed.get_flat_f32(2), 0.0);
+        assert_eq!(reconstructed.get_flat_f32(3), 1.0);
     }
 
     #[test]
@@ -447,15 +582,15 @@ mod tests {
 
     #[test]
     fn test_outlier_compression_ratio_stays_high() {
-        // Asymptotically, 1% outliers add 8 bytes each: packed data n/8 bytes
-        // plus 0.08n bytes of outliers → ~19.5x. A large matrix avoids the
+        // Asymptotically, 1% outliers add 8 bytes each: packed data n/4 bytes
+        // plus 0.08n bytes of outliers → ~7.7x. A large matrix avoids the
         // per-tensor scale dominating the ratio.
         let data: Vec<f32> = (0..8192).map(|i| (i as f32 - 4096.0) / 4096.0).collect();
         let t = Tensor::from_slice(&data, &[8192]);
         let qt = quantize_with_outliers(&t, 0.01);
         assert!(
-            qt.compression_ratio() > 15.0,
-            "1% outliers should keep >15x compression, got {}",
+            qt.compression_ratio() > 5.0,
+            "1% outliers should keep >5x compression, got {}",
             qt.compression_ratio()
         );
     }
@@ -506,5 +641,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_zero_threshold_zero_produces_no_zeros() {
+        // With zero_threshold=0.0 (default), no weight should be quantized to zero.
+        let data = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6];
+        let t = Tensor::from_slice(&data, &[6]);
+        let qt = quantize_with_outliers_and_threshold(&t, 0.0, 0.0);
+        let reconstructed = ternary_dequantize(&qt);
+        for i in 0..6 {
+            let v = reconstructed.get_flat_f32(i);
+            assert!(v.abs() > 0.5, "threshold=0: index {} should be ±scale, got {}", i, v);
+        }
+    }
+
+    #[test]
+    fn test_zero_threshold_boundary_values() {
+        // Weights exactly at threshold×scale should NOT be zero (strict <).
+        // Weights just below should be zero.
+        let data = [1.0f32, 0.5, 0.49, 0.0]; // scale = 1.0
+        let t = Tensor::from_slice(&data, &[4]);
+        let qt = quantize_with_outliers_and_threshold(&t, 0.0, 0.5);
+        let reconstructed = ternary_dequantize(&qt);
+
+        // 1.0: |1.0/1.0| = 1.0 >= 0.5 → positive
+        assert!(reconstructed.get_flat_f32(0) > 0.0);
+        // 0.5: |0.5/1.0| = 0.5 >= 0.5 → positive (strict < test)
+        assert!(reconstructed.get_flat_f32(1) > 0.0);
+        // 0.49: |0.49/1.0| = 0.49 < 0.5 → zero
+        assert!(reconstructed.get_flat_f32(2).abs() < 1e-6);
+        // 0.0: always zero
+        assert!(reconstructed.get_flat_f32(3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_zero_threshold_sparsity_increases_with_threshold() {
+        // Higher threshold should produce more zeros.
+        let data = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let t = Tensor::from_slice(&data, &[8]);
+
+        let count_zeros = |thresh: f32| -> usize {
+            let qt = quantize_with_outliers_and_threshold(&t, 0.0, thresh);
+            let r = ternary_dequantize(&qt);
+            (0..8).filter(|&i| r.get_flat_f32(i).abs() < 1e-6).count()
+        };
+
+        let zeros_0 = count_zeros(0.0);
+        let zeros_25 = count_zeros(0.25);
+        let zeros_50 = count_zeros(0.5);
+        let zeros_75 = count_zeros(0.75);
+
+        assert_eq!(zeros_0, 0, "threshold=0: no zeros");
+        assert!(
+            zeros_25 < zeros_50,
+            "threshold=0.25 ({}) should have fewer zeros than 0.5 ({})",
+            zeros_25,
+            zeros_50
+        );
+        assert!(
+            zeros_50 < zeros_75,
+            "threshold=0.5 ({}) should have fewer zeros than 0.75 ({})",
+            zeros_50,
+            zeros_75
+        );
+    }
+
+    #[test]
+    fn test_zero_threshold_config_stores_value() {
+        let cfg = QuantConfig::ternary_with_threshold(0.5);
+        assert_eq!(cfg.zero_threshold, 0.5);
+
+        let cfg2 = QuantConfig::ternary();
+        assert_eq!(cfg2.zero_threshold, 0.0);
+    }
+
+    #[test]
+    fn test_zero_threshold_grouped_respects_groups() {
+        // Two groups with different scales. Threshold should apply per-group
+        // relative to each group's own scale.
+        let mut data = Vec::with_capacity(16);
+        // Group 0: values around 10.0 (scale ~10)
+        for i in 0..4 {
+            data.push(i as f32 + 1.0); // 1, 2, 3, 4
+        }
+        // Group 1: values around 0.1 (scale ~0.1)
+        for i in 0..4 {
+            data.push((i as f32 + 1.0) * 0.01); // 0.01, 0.02, 0.03, 0.04
+        }
+        // Second row same pattern
+        for i in 0..4 {
+            data.push(i as f32 + 1.0);
+        }
+        for i in 0..4 {
+            data.push((i as f32 + 1.0) * 0.01);
+        }
+
+        let t = Tensor::from_slice(&data, &[2, 8]);
+        let qt = quantize_grouped_with_outliers_and_threshold(&t, 0.0, 4, 0.5);
+        let reconstructed = ternary_dequantize(&qt);
+
+        // Group 0 scale ≈ 4.0 (max of [1,2,3,4]).
+        // 1.0/4.0 = 0.25 < 0.5 → zero
+        // 2.0/4.0 = 0.50 ≥ 0.5 → positive
+        // 3.0/4.0 = 0.75 ≥ 0.5 → positive
+        // 4.0/4.0 = 1.00 ≥ 0.5 → positive
+        assert!(reconstructed.get_flat_f32(0).abs() < 1e-6, "1.0 should be zero in group 0");
+        assert!(reconstructed.get_flat_f32(1) > 0.0, "2.0 should be positive in group 0");
+        assert!(reconstructed.get_flat_f32(2) > 0.0, "3.0 should be positive in group 0");
+        assert!(reconstructed.get_flat_f32(3) > 0.0, "4.0 should be positive in group 0");
+
+        // Group 1 scale ≈ 0.04. All values: 0.01/0.04=0.25, 0.02/0.04=0.5, etc.
+        // 0.01/0.04 = 0.25 < 0.5 → zero
+        // 0.02/0.04 = 0.50 ≥ 0.5 → positive
+        // 0.03/0.04 = 0.75 ≥ 0.5 → positive
+        // 0.04/0.04 = 1.00 ≥ 0.5 → positive
+        assert!(reconstructed.get_flat_f32(4).abs() < 1e-6, "0.01 should be zero in group 1");
+        assert!(reconstructed.get_flat_f32(5) > 0.0, "0.02 should be positive in group 1");
+        assert!(reconstructed.get_flat_f32(6) > 0.0, "0.03 should be positive in group 1");
+        assert!(reconstructed.get_flat_f32(7) > 0.0, "0.04 should be positive in group 1");
     }
 }
