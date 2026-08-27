@@ -1,6 +1,6 @@
 use bitllm_runtime::loader::{load_safetensors_weights, SafeTensorsLoader};
 use bitllm_runtime::{Model, Sampler};
-use bitllm_tensor::{DType, Tensor};
+use bitllm_tensor::Tensor;
 use bitllm_tokenizer::BpeTokenizer as Tokenizer;
 use std::fs;
 use std::time::Instant;
@@ -120,7 +120,7 @@ fn run_inference(mode: QuantMode) -> (f64, String, f64) {
     (total_tps, full_text, prefill_ms + decode_ms)
 }
 
-use bitllm_quantization::qmatmul::{fused_binary_matmul, fused_ternary_matmul};
+use bitllm_quantization::qmatmul::{fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul};
 use bitllm_quantization::ternary::{binary_quantize, ternary_quantize};
 
 fn bench_kernels_at_model_sizes() {
@@ -136,12 +136,12 @@ fn bench_kernels_at_model_sizes() {
     ];
 
     println!(
-        "  {:>14} {:>10} {:>10} {:>10} {:>10}",
-        "Projection", "FP32", "Ternary", "Binary", "Bin/FP32"
+        "  {:>14} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "Projection", "FP32", "Ternary", "Tern-A8", "Binary", "Bin/FP32"
     );
     println!(
-        "  {:>14} {:>10} {:>10} {:>10} {:>10}",
-        "----------", "----", "-------", "------", "--------"
+        "  {:>14} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "----------", "----", "-------", "-------", "------", "--------"
     );
 
     for &(m, k, n, label) in sizes {
@@ -176,11 +176,20 @@ fn bench_kernels_at_model_sizes() {
         }
         let bin_us = t0.elapsed().as_micros() as f64 / iters as f64;
 
+        // Ternary-A8
+        let mut out4 = vec![0.0f32; m * n];
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            fused_ternary_int8_matmul(&a, &b_q, &mut out4, m, k, n);
+        }
+        let a8_us = t0.elapsed().as_micros() as f64 / iters as f64;
+
         println!(
-            "  {:>14} {:>8.1}us {:>8.1}us {:>8.1}us {:>9.1}x",
+            "  {:>14} {:>8.1}us {:>8.1}us {:>8.1}us {:>8.1}us {:>9.1}x",
             label,
             fp32_us,
             tern_us,
+            a8_us,
             bin_us,
             bin_us / fp32_us
         );
