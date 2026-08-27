@@ -1,6 +1,9 @@
-use bitllm_quantization::qmatmul::fused_ternary_matmul;
+use bitllm_quantization::qmatmul::{
+    fused_binary_matmul, fused_ternary_matmul, fused_ternary_matmul_direct,
+    fused_ternary_matmul_gather,
+};
 use bitllm_quantization::scheme::QuantConfig;
-use bitllm_quantization::ternary::ternary_quantize;
+use bitllm_quantization::ternary::{binary_quantize, ternary_quantize};
 use bitllm_runtime::BitLinear;
 use bitllm_tensor::simd;
 use bitllm_tensor::{DType, Tensor};
@@ -49,6 +52,48 @@ fn bench_bitlinear_forward(size: usize, iterations: usize) -> BenchmarkResult {
     let input = Tensor::from_slice(&vec![0.5f32; size], &[1, size]);
     time_iters(iterations, || {
         let _ = bl.forward(&input);
+    })
+}
+
+fn bench_bitlinear_forward_binary(size: usize, iterations: usize) -> BenchmarkResult {
+    let w = Tensor::random(&[size, size], DType::F32);
+    let bl = BitLinear::quantize(&w, &QuantConfig::binary());
+    let input = Tensor::from_slice(&vec![0.5f32; size], &[1, size]);
+    time_iters(iterations, || {
+        let _ = bl.forward(&input);
+    })
+}
+
+fn bench_direct_matmul(size: usize, iterations: usize) -> BenchmarkResult {
+    let a = Tensor::random(&[size, size], DType::F32);
+    let b = Tensor::random(&[size, size], DType::F32);
+    let b_q = ternary_quantize(&b);
+    let mut out = vec![0.0f32; size * size];
+    let input_slice = a.as_f32_slice();
+    time_iters(iterations, || {
+        fused_ternary_matmul_direct(input_slice, &b_q, &mut out, size, size, size);
+    })
+}
+
+fn bench_gather_matmul(size: usize, iterations: usize) -> BenchmarkResult {
+    let a = Tensor::random(&[size, size], DType::F32);
+    let b = Tensor::random(&[size, size], DType::F32);
+    let b_q = ternary_quantize(&b);
+    let mut out = vec![0.0f32; size * size];
+    let input_slice = a.as_f32_slice();
+    time_iters(iterations, || {
+        fused_ternary_matmul_gather(input_slice, &b_q, &mut out, size, size, size);
+    })
+}
+
+fn bench_binary_matmul(size: usize, iterations: usize) -> BenchmarkResult {
+    let a = Tensor::random(&[size, size], DType::F32);
+    let b = Tensor::random(&[size, size], DType::F32);
+    let b_bin = binary_quantize(&b);
+    let mut out = vec![0.0f32; size * size];
+    let input_slice = a.as_f32_slice();
+    time_iters(iterations, || {
+        fused_binary_matmul(input_slice, &b_bin, &mut out, size, size, size);
     })
 }
 
@@ -151,6 +196,27 @@ pub fn bench_matmul_suite() {
             avg,
         );
 
+        let avg = bench_direct_matmul(size, iters).mean;
+        print_throughput_raw(
+            &format!("Direct dot-product ({})", size),
+            n / 8 + 4,
+            avg,
+        );
+
+        let avg = bench_gather_matmul(size, iters).mean;
+        print_throughput_raw(
+            &format!("Neuron-major gather ({})", size),
+            n / 8 + 4,
+            avg,
+        );
+
+        let avg = bench_binary_matmul(size, iters).mean;
+        print_throughput_raw(
+            &format!("Binary XNOR+popcount ({})", size),
+            n / 16 + 4,
+            avg,
+        );
+
         let avg = bench_bitlinear_forward(size, iters).mean;
         print_throughput_raw(
             &format!("BitLinear::forward fused ({})", size),
@@ -177,7 +243,7 @@ pub fn bench_matmul_suite() {
             let _ = bench_bitlinear_forward(size, 1);
         });
 
-        if size <= 4096 {
+        if size <= 2048 {
             let avg = bench_f32_matmul(size, 1).mean;
             print_compute_raw(
                 &format!("FP32 Tensor::dot ({})", size),
@@ -186,10 +252,41 @@ pub fn bench_matmul_suite() {
             );
         }
 
+        // Only benchmark ternary variants at 2048 (gather transpose too expensive at 4096+)
+        if size <= 2048 {
+            let avg = bench_direct_matmul(size, iters).mean;
+            print_throughput_raw(
+                &format!("Direct dot-product ({})", size),
+                n / 8 + 4,
+                avg,
+            );
+
+            let avg = bench_gather_matmul(size, iters).mean;
+            print_throughput_raw(
+                &format!("Neuron-major gather ({})", size),
+                n / 8 + 4,
+                avg,
+            );
+
+            let avg = bench_binary_matmul(size, iters).mean;
+            print_throughput_raw(
+                &format!("Binary XNOR+popcount ({})", size),
+                n / 16 + 4,
+                avg,
+            );
+        }
+
         let avg = bench_bitlinear_forward(size, iters).mean;
         print_throughput_raw(
             &format!("BitLinear::forward fused ({})", size),
             n / 8 + 4,
+            avg,
+        );
+
+        let avg = bench_bitlinear_forward_binary(size, iters).mean;
+        print_throughput_raw(
+            &format!("BitLinear::forward binary ({})", size),
+            n / 16 + 4,
             avg,
         );
 

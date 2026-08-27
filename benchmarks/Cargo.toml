@@ -16,6 +16,7 @@ path = "src/bittransformer_bench.rs"
 bitllm-tensor = { path = "../crates/tensor" }
 bitllm-quantization = { path = "../crates/quantization" }
 bitllm-runtime = { path = "../crates/runtime" }
+bitllm-tokenizer = { path = "../crates/tokenizer" }
 bitllm-cognition = { path = "../crates/cognition" }
 bitllm-train = { path = "../crates/train" }
 bitllm-rocm = { path = "../crates/rocm", optional = true }

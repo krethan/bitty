@@ -4,13 +4,21 @@ mod avx2;
 #[allow(dead_code)]
 mod scalar;
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+mod scalar;
+
 // On x86_64: avx2.rs has its own runtime is_x86_feature_detected! dispatch
-// that falls back to scalar inline. On non-x86_64, just use scalar.
+// that falls back to scalar inline. On aarch64: neon.rs processes 16 bytes
+// per iteration (always available on AArch64), falling back to scalar for
+// small inputs.
 #[cfg(target_arch = "x86_64")]
 pub use avx2::*;
 
-#[cfg(not(target_arch = "x86_64"))]
-pub use scalar::*;
+#[cfg(target_arch = "aarch64")]
+pub use neon::*;
 
 #[cfg(test)]
 mod tests {
@@ -68,6 +76,40 @@ mod tests {
                 let expected = ((!a[i] ^ b[i]) & mask).count_ones();
                 assert_eq!(got[i], expected, "mismatch at byte {} for size {}", i, size);
             }
+        }
+    }
+
+    #[test]
+    fn test_xnor_popcount_total_1bit() {
+        // Total must equal the sum of the per-byte popcounts.
+        let a: Vec<u8> = vec![0b1010_1010, 0b1111_0000];
+        let b: Vec<u8> = vec![0b1000_1010, 0b1111_0000];
+        assert_eq!(xnor_popcount_total_1bit(&a, &b, 16), 7 + 8);
+        // All matching.
+        assert_eq!(xnor_popcount_total_1bit(&a, &a, 16), 16);
+        // All mismatching.
+        let inv = vec![!a[0], !a[1]];
+        assert_eq!(xnor_popcount_total_1bit(&a, &inv, 16), 0);
+    }
+
+    #[test]
+    fn test_xnor_popcount_total_1bit_various_sizes() {
+        let mut rng = rand::thread_rng();
+        for size in [
+            1usize, 7, 8, 12, 31, 32, 33, 63, 64, 65, 127, 128, 129, 256, 257, 1000, 1024,
+        ] {
+            let n_bytes = size.div_ceil(8);
+            let a: Vec<u8> = (0..n_bytes).map(|_| rng.gen::<u8>()).collect();
+            let b: Vec<u8> = (0..n_bytes).map(|_| rng.gen::<u8>()).collect();
+            let expected: u64 = (0..size)
+                .map(|i| {
+                    let bit_a = (a[i / 8] >> (i % 8)) & 1;
+                    let bit_b = (b[i / 8] >> (i % 8)) & 1;
+                    (bit_a == bit_b) as u64
+                })
+                .sum();
+            let got = xnor_popcount_total_1bit(&a, &b, size);
+            assert_eq!(got, expected, "mismatch for size {}", size);
         }
     }
 

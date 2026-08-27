@@ -292,6 +292,7 @@ enum Mode {
     TernaryA8,
     TernaryOl,
     TernaryOlA8,
+    Binary,
 }
 
 /// Builds a fresh deterministic model, optionally quantizes it, and evaluates
@@ -304,6 +305,7 @@ fn run_mode(mode: Mode, bigram: &[Vec<f64>], tokens: &[u32]) -> PerplexityRow {
         Mode::TernaryA8 => "TERNARY-A8",
         Mode::TernaryOl => "TERNARY-OL",
         Mode::TernaryOlA8 => "TERNARY-OL-A8",
+        Mode::Binary => "BINARY",
     };
     match mode {
         Mode::Fp32 => {}
@@ -315,6 +317,7 @@ fn run_mode(mode: Mode, bigram: &[Vec<f64>], tokens: &[u32]) -> PerplexityRow {
             &bitllm_quantization::QuantConfig::ternary_with_outliers(OUTLIER_FRAC).without_a8(),
         ),
         Mode::TernaryOlA8 => model.quantize_ternary_outliers_a8(OUTLIER_FRAC),
+        Mode::Binary => model.quantize_binary(),
     }
 
     let (sum_nll, n) = evaluate(&mut model, tokens, EVAL_CONTEXT);
@@ -370,11 +373,13 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
     let ternary_a8_row = run_mode(Mode::TernaryA8, &bigram, &tokens);
     let ternary_ol_row = run_mode(Mode::TernaryOl, &bigram, &tokens);
     let ternary_ol_a8_row = run_mode(Mode::TernaryOlA8, &bigram, &tokens);
+    let binary_row = run_mode(Mode::Binary, &bigram, &tokens);
 
     let delta = ternary_row.perplexity / fp32_row.perplexity;
     let delta_a8 = ternary_a8_row.perplexity / fp32_row.perplexity;
     let delta_ol = ternary_ol_row.perplexity / fp32_row.perplexity;
     let delta_ol_a8 = ternary_ol_a8_row.perplexity / fp32_row.perplexity;
+    let delta_bin = binary_row.perplexity / fp32_row.perplexity;
     println!("\n  ternary/FP32 perplexity ratio:     {:.4}x", delta);
     println!("  ternary-a8/FP32 perplexity ratio:   {:.4}x", delta_a8);
     println!(
@@ -383,6 +388,7 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
         OUTLIER_FRAC * 100.0
     );
     println!("  ternary-ol-a8/FP32 perplexity ratio: {:.4}x", delta_ol_a8);
+    println!("  binary/FP32 perplexity ratio:       {:.4}x", delta_bin);
     println!();
     println!("  Reference floor: an untrained model scores ppl = vocab_size ({VOCAB}, uniform).");
     println!(
@@ -391,7 +397,7 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
     );
     println!();
 
-    vec![fp32_row, ternary_row, ternary_a8_row, ternary_ol_row, ternary_ol_a8_row]
+    vec![fp32_row, ternary_row, ternary_a8_row, ternary_ol_row, ternary_ol_a8_row, binary_row]
 }
 
 #[cfg(test)]

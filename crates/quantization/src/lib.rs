@@ -2,8 +2,12 @@ pub mod qmatmul;
 pub mod scheme;
 pub mod ternary;
 
-pub use qmatmul::{fused_ternary_int8_matmul, fused_ternary_matmul};
+pub use qmatmul::{
+    fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
+    fused_ternary_matmul_direct, fused_ternary_matmul_gather, quantize_binary,
+};
 pub use scheme::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor};
 pub use ternary::{
-    quantize_grouped_with_outliers, quantize_with_outliers, ternary_dequantize, ternary_quantize,
+    binary_dequantize, binary_quantize, quantize_grouped_with_outliers, quantize_with_outliers,
+    ternary_dequantize, ternary_quantize,
 };

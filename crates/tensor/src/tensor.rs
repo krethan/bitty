@@ -249,6 +249,14 @@ impl Tensor {
                     -1.0
                 }
             }
+            DType::Binary => {
+                let byte = self.data[idx / 8];
+                if (byte >> (idx % 8)) & 1 == 1 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
         }
     }
 
@@ -264,6 +272,11 @@ impl Tensor {
                     self.data[byte_idx] |= 1 << (2 * pos + 1);
                 } else if val > 0.0 {
                     self.data[byte_idx] |= 1 << (2 * pos);
+                }
+            }
+            DType::Binary => {
+                if val > 0.0 {
+                    self.data[idx / 8] |= 1 << (idx % 8);
                 }
             }
         }
@@ -293,6 +306,7 @@ impl Tensor {
         match target {
             DType::F32 => self.to_f32(),
             DType::Ternary => self.to_ternary(),
+            DType::Binary => self.to_binary(),
         }
     }
 
@@ -304,7 +318,7 @@ impl Tensor {
         let mut result = Self::new(&self.shape, DType::F32);
         let out = result.as_f32_slice_mut();
         match self.dtype {
-            DType::Ternary => {
+            DType::Ternary | DType::Binary => {
                 for (i, o) in out.iter_mut().enumerate().take(n) {
                     *o = self.get_flat_f32(i);
                 }
@@ -333,6 +347,20 @@ impl Tensor {
                 }
             }
             result.data[q] = byte;
+        }
+        result
+    }
+
+    /// Convert to 1-bit binary (sign only): 8 elements per byte, bit set =
+    /// positive, bit clear = negative or zero.
+    pub fn to_binary(&self) -> Self {
+        let src = self.to_f32();
+        let n = src.num_elements();
+        let mut result = Self::new(&self.shape, DType::Binary);
+        for i in 0..n {
+            if src.get_flat_f32(i) > 0.0 {
+                result.data[i / 8] |= 1 << (i % 8);
+            }
         }
         result
     }

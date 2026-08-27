@@ -5,11 +5,15 @@ use std::mem::size_of;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuantScheme {
     Ternary,
+    Binary,
 }
 
 impl QuantScheme {
     pub fn dtype(&self) -> DType {
-        DType::Ternary
+        match self {
+            QuantScheme::Ternary => DType::Ternary,
+            QuantScheme::Binary => DType::Binary,
+        }
     }
 }
 
@@ -118,13 +122,28 @@ impl QuantConfig {
         self.with_a8(false)
     }
 
-    pub fn target_dtype(&self) -> DType {
-        DType::Ternary
+    /// 1-bit binary quantization (sign only, BitNet b1-style).
+    /// Gives 32:1 raw compression vs FP32 and maximum XNOR+popcount throughput.
+    pub fn binary() -> Self {
+        Self {
+            scheme: QuantScheme::Binary,
+            outlier_frac: 0.0,
+            group_size: 0,
+            a8: false,
+            zero_threshold: 0.0,
+        }
     }
 
-    /// True ternary uses 2 bits per weight, giving 16:1 compression vs f32.
+    pub fn target_dtype(&self) -> DType {
+        self.scheme.dtype()
+    }
+
+    /// 16:1 for ternary (2-bit), 32:1 for binary (1-bit) vs FP32.
     pub fn compression_ratio(&self) -> f64 {
-        16.0
+        match self.scheme {
+            QuantScheme::Ternary => 16.0,
+            QuantScheme::Binary => 32.0,
+        }
     }
 }
 

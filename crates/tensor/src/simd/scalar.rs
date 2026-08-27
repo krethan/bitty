@@ -235,6 +235,30 @@ pub fn xnor_popcount_1bit(a: &[u8], b: &[u8], popcounts: &mut [u32], n_bits: usi
     }
 }
 
+/// Total XNOR+popcount over two 1-bit packed buffers: returns the number of
+/// matching bit positions (bits set in `!(a ^ b)`), counting only the first
+/// `n_bits` bits. The dot product of the ±1 vectors is `2 * total - n_bits`.
+pub fn xnor_popcount_total_1bit(a: &[u8], b: &[u8], n_bits: usize) -> u64 {
+    let n_bytes = n_bits.div_ceil(8);
+    assert_eq!(a.len(), n_bytes);
+    assert_eq!(b.len(), n_bytes);
+    let mut total: u64 = 0;
+    for i in 0..n_bytes {
+        total += (!a[i] ^ b[i]).count_ones() as u64;
+    }
+    // Mask out bits beyond n_bits in the last byte.
+    let rem = n_bits % 8;
+    if rem != 0 {
+        let mask = (1u8 << rem) - 1;
+        let last = n_bytes - 1;
+        let full = (!a[last] ^ b[last]).count_ones() as u64;
+        let masked = ((!a[last] ^ b[last]) & mask).count_ones() as u64;
+        total -= full;
+        total += masked;
+    }
+    total
+}
+
 pub fn xnor_popcount_2bit(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
     for i in 0..n {
         let byte_a = a[i / 4];

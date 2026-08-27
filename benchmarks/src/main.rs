@@ -12,6 +12,7 @@ mod qat;
 mod qat_ablation;
 mod qat_sweep;
 mod quantization;
+mod real_inference;
 mod train;
 
 use bitllm_tensor::simd;
@@ -42,6 +43,8 @@ enum BenchCmd {
     Memory,
     /// Token generation projection only
     Inference,
+    /// End-to-end inference on SmolLM2-135M (FP32 vs ternary vs binary)
+    RealInference,
     /// Perplexity (FP32 vs ternary) on a synthetic model
     Perplexity,
     /// Ternary LoRA readout trained on frozen bigram hidden states
@@ -153,6 +156,7 @@ fn main() {
         BenchCmd::Matmul => matmul::bench_matmul_suite(),
         BenchCmd::Memory => memory::bench_all_memory(),
         BenchCmd::Inference => inference::bench_token_generation(),
+        BenchCmd::RealInference => real_inference::bench_real_inference(),
         BenchCmd::Perplexity => {}
         BenchCmd::Train => {}
         BenchCmd::Qat => {}

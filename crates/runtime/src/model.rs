@@ -305,6 +305,13 @@ impl Model {
         self.enable_a8();
     }
 
+    /// Convert all transformer layers to 1-bit binary (W1A1) BitLinear weights.
+    /// Weights are packed 1 bit/weight (sign only), 32× compression vs FP32.
+    /// Activations are also binarized via sign at inference time.
+    pub fn quantize_binary(&mut self) {
+        self.quantize_ternary_with_config(&QuantConfig::binary());
+    }
+
     /// Like [`quantize_ternary`], but also enables per-token int8 activation
     /// quantization (W1A8) on every packed projection.
     ///

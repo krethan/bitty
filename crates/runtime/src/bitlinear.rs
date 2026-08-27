@@ -1,14 +1,17 @@
 use crate::layers::Linear;
 use bitllm_quantization::QuantConfig;
+use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
-    fused_ternary_int8_matmul, fused_ternary_matmul, quantize_grouped_with_outliers,
-    quantize_with_outliers,
+    binary_quantize, fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
+    quantize_grouped_with_outliers, quantize_with_outliers,
 };
 use bitllm_tensor::{DType, Tensor};
 
-/// One-bit (ternary -1/+1) Linear layer.
+/// One-bit (ternary -1/0/+1) Linear layer.
 /// Weights are stored as packed ternary (2 bits/weight, sign + zero), with per-tensor scale.
+/// With `QuantScheme::Binary`, weights are packed 1 bit/weight (sign only,
+/// BitNet b1-style) and the forward pass uses the XNOR+popcount kernel.
 pub struct BitLinear {
     pub weight_q: QuantizedTensor,
     pub scale: Tensor,
@@ -20,11 +23,14 @@ pub struct BitLinear {
 }
 
 impl BitLinear {
-    /// Quantize a full-precision weight tensor to packed ternary, honoring the
+    /// Quantize a full-precision weight tensor to packed ternary (or 1-bit
+    /// binary when `config.scheme` is [`QuantScheme::Binary`]), honoring the
     /// config's `outlier_frac` (top-fraction of weights kept exact) and
     /// `group_size` (per-group scale if > 0). Activations default to W1A8.
     pub fn quantize(weight: &Tensor, config: &QuantConfig) -> Self {
-        let weight_q = if config.group_size > 0 {
+        let weight_q = if config.scheme == QuantScheme::Binary {
+            binary_quantize(weight)
+        } else if config.group_size > 0 {
             quantize_grouped_with_outliers(weight, config.outlier_frac, config.group_size)
         } else {
             quantize_with_outliers(weight, config.outlier_frac)
@@ -61,7 +67,9 @@ impl BitLinear {
     /// Like [`from_linear`], honoring the config's outlier fraction and
     /// group size.
     pub fn from_linear_with_config(linear: &Linear, config: &QuantConfig) -> Self {
-        let weight_q = if config.group_size > 0 {
+        let weight_q = if config.scheme == QuantScheme::Binary {
+            binary_quantize(&linear.weight)
+        } else if config.group_size > 0 {
             quantize_grouped_with_outliers(&linear.weight, config.outlier_frac, config.group_size)
         } else {
             quantize_with_outliers(&linear.weight, config.outlier_frac)
@@ -90,15 +98,19 @@ impl BitLinear {
         let mut result = Tensor::zeros(&[m, n], DType::F32);
         let out_slice = result.as_f32_slice_mut();
 
-        if self.a8 {
+        // Binary scheme check comes first: 1-bit data must never be
+        // interpreted as 2-bit ternary by the a8/f32 kernels.
+        if self.weight_q.config.scheme == QuantScheme::Binary {
+            fused_binary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+        } else if self.a8 {
             fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
             if let Some(ref bias) = self.bias {
                 result.add_assign(bias).unwrap();
             }
             return result;
+        } else {
+            fused_ternary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
         }
-
-        fused_ternary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
 
         if let Some(ref bias) = self.bias {
             result.add_assign(bias).unwrap();
@@ -253,5 +265,46 @@ mod tests {
         assert!(lin.a8, "W1A8 should be the default quantized path");
         let lin2 = BitLinear::quantize(&w, &QuantConfig::ternary().without_a8());
         assert!(!lin2.a8);
+    }
+
+    #[test]
+    fn forward_binary_matches_w1a1_reference() {
+        // Binary scheme: 1 bit/weight, activations binarized to ±1 signs.
+        // k=20 is not a multiple of 8 to exercise the partial tail byte.
+        let k = 20;
+        let n = 6;
+        let weight_data: Vec<f32> = (0..n * k)
+            .map(|i| (i as f32 - (n * k / 2) as f32) / (n * k) as f32 * 2.0)
+            .collect();
+        let input_data: Vec<f32> = (0..k)
+            .map(|i| (i as f32 - k as f32 / 2.0) / k as f32 * 2.0)
+            .collect();
+        let w = Tensor::from_slice(&weight_data, &[n, k]);
+        let x = Tensor::from_slice(&input_data, &[1, k]);
+
+        // a8=true exercises the "scheme check before a8 check" dispatch.
+        for a8 in [false, true] {
+            let config = QuantConfig::binary().with_a8(a8);
+            let lin = BitLinear::quantize(&w, &config);
+            assert_eq!(lin.weight_q.data.len(), n * k.div_ceil(8));
+            let out = lin.forward(&x);
+
+            let scale = lin.weight_q.scales[0];
+            let k_bytes = k.div_ceil(8);
+            for j in 0..n {
+                let mut expected = 0.0f32;
+                for t in 0..k {
+                    let byte = lin.weight_q.data[j * k_bytes + t / 8];
+                    let wv = if (byte >> (t % 8)) & 1 == 1 { scale } else { -scale };
+                    let xv = if input_data[t] > 0.0 { 1.0 } else { -1.0 };
+                    expected += xv * wv;
+                }
+                let got = out.as_f32_slice()[j];
+                assert!(
+                    (got - expected).abs() < 1e-3 * expected.abs().max(1.0),
+                    "a8={a8}: j={j}: got {got} expected {expected}"
+                );
+            }
+        }
     }
 }

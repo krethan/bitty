@@ -1059,6 +1059,85 @@ unsafe fn xnor_popcount_1bit_avx2(a: *const u8, b: *const u8, popcounts: *mut u3
     }
 }
 
+/// Total XNOR+popcount over two 1-bit packed buffers: returns the number of
+/// matching bit positions among the first `n_bits` bits. This is the
+/// matmul-oriented variant: instead of materializing per-byte popcounts it
+/// accumulates the total in SIMD registers (VPSHUFB nibble-LUT popcount +
+/// VPSHUFD-free `_mm256_sad_epu8` horizontal accumulate), avoiding any
+/// intermediate buffer.
+///
+/// The dot product of the packed ±1 vectors is `2 * total - n_bits`.
+pub fn xnor_popcount_total_1bit(a: &[u8], b: &[u8], n_bits: usize) -> u64 {
+    let n_bytes = n_bits.div_ceil(8);
+    assert_eq!(a.len(), n_bytes);
+    assert_eq!(b.len(), n_bytes);
+
+    // Split into a full-byte region and a (possible) partial tail byte so the
+    // AVX2 kernel never has to mask.
+    let rem = n_bits % 8;
+    let full_bytes = if rem != 0 { n_bytes - 1 } else { n_bytes };
+
+    let mut total: u64 = 0;
+    if is_x86_feature_detected!("avx2") && full_bytes >= 32 {
+        unsafe { total = xnor_popcount_total_1bit_avx2(a.as_ptr(), b.as_ptr(), full_bytes) };
+    } else {
+        for i in 0..full_bytes {
+            total += (!a[i] ^ b[i]).count_ones() as u64;
+        }
+    }
+
+    if rem != 0 {
+        let mask = (1u8 << rem) - 1;
+        total += ((!a[full_bytes] ^ b[full_bytes]) & mask).count_ones() as u64;
+    }
+    total
+}
+
+/// AVX2 total XNOR+popcount: 32 bytes per iteration, u64 lane accumulators.
+/// Processes only full bytes (the caller handles any partial tail byte).
+#[target_feature(enable = "avx2")]
+unsafe fn xnor_popcount_total_1bit_avx2(a: *const u8, b: *const u8, n_bytes: usize) -> u64 {
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ));
+    let low_mask = _mm256_set1_epi8(0x0F);
+    let all_ones = _mm256_set1_epi8(-1);
+    let zero = _mm256_setzero_si256();
+    let mut acc = _mm256_setzero_si256();
+
+    let chunks = n_bytes / 32;
+    for i in 0..chunks {
+        let off = i * 32;
+        let va = _mm256_loadu_si256(a.add(off) as *const __m256i);
+        let vb = _mm256_loadu_si256(b.add(off) as *const __m256i);
+        // XNOR = NOT(XOR(a, b)) — matching bits become 1.
+        let xnor = _mm256_andnot_si256(_mm256_xor_si256(va, vb), all_ones);
+
+        let lo = _mm256_and_si256(xnor, low_mask);
+        let hi = _mm256_and_si256(_mm256_srli_epi16(xnor, 4), low_mask);
+        let counts = _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi));
+
+        // sad_epu8 against zero: per-64-bit-lane horizontal sums of 8 u8
+        // counts. Max byte count is 8 so no saturation risk within a lane.
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(counts, zero));
+    }
+
+    // Horizontal sum of the 4 u64 lanes.
+    let sum128 = _mm_add_epi64(
+        _mm256_castsi256_si128(acc),
+        _mm256_extracti128_si256::<1>(acc),
+    );
+    let sum64 = _mm_add_epi64(sum128, _mm_unpackhi_epi64(sum128, sum128));
+    let mut total = _mm_cvtsi128_si64(sum64) as u64;
+
+    // Scalar tail for bytes not covered by the 32-byte chunks.
+    let offset = chunks * 32;
+    for i in offset..n_bytes {
+        total += (!*a.add(i) ^ *b.add(i)).count_ones() as u64;
+    }
+    total
+}
+
 pub fn xnor_popcount_2bit(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
     if is_x86_feature_detected!("avx2") && n >= 128 {
         unsafe { xnor_popcount_2bit_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), n) };

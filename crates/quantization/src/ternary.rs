@@ -218,7 +218,44 @@ pub fn ternary_quantize(tensor: &Tensor) -> QuantizedTensor {
     quantize_with_outliers(tensor, 0.0)
 }
 
+/// Quantize a float tensor directly to 1-bit binary.
+pub fn binary_quantize(tensor: &Tensor) -> QuantizedTensor {
+    let src = tensor.to_f32();
+    let n = src.num_elements();
+    let k = if tensor.shape().len() >= 2 {
+        tensor.shape()[1]
+    } else {
+        1
+    };
+    let num_neurons = n / k;
+    let k_bytes = k.div_ceil(8);
+    let scale = find_absmax_excluding_range(&src, n, k, 0, k, None);
+    let src_slice = src.as_f32_slice();
+
+    let mut data = vec![0u8; num_neurons * k_bytes];
+    for i in 0..n {
+        let j = i / k;
+        let t = i % k;
+        let byte_idx = t / 8;
+        let bit_pos = t % 8;
+        if src_slice[i] > 0.0 {
+            data[j * k_bytes + byte_idx] |= 1 << bit_pos;
+        }
+    }
+
+    QuantizedTensor {
+        data,
+        shape: tensor.shape().to_vec(),
+        scales: vec![scale],
+        config: QuantConfig::binary(),
+        outliers: None,
+    }
+}
+
 pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
+    if qtensor.config.scheme == crate::scheme::QuantScheme::Binary {
+        return binary_dequantize(qtensor);
+    }
     let n = qtensor.num_elements();
     let k = if qtensor.shape.len() >= 2 {
         qtensor.shape[1]
@@ -311,6 +348,32 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
         for (&idx, &value) in outliers.indices.iter().zip(outliers.values.iter()) {
             out_slice[idx as usize] = value;
         }
+    }
+
+    result
+}
+
+/// Dequantize 1-bit binary tensor back to f32.
+pub fn binary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
+    let n = qtensor.num_elements();
+    let k = if qtensor.shape.len() >= 2 {
+        qtensor.shape[1]
+    } else {
+        1
+    };
+    let scale = qtensor.scales[0];
+    let k_bytes = k.div_ceil(8);
+    let mut result = Tensor::new(&qtensor.shape, bitllm_tensor::DType::F32);
+    let out_slice = result.as_f32_slice_mut();
+
+    for i in 0..n {
+        let j = i / k;
+        let t = i % k;
+        let byte_idx = t / 8;
+        let bit_pos = t % 8;
+        let byte = qtensor.data[j * k_bytes + byte_idx];
+        let bit = (byte >> bit_pos) & 1;
+        out_slice[i] = if bit == 1 { scale } else { -scale };
     }
 
     result
