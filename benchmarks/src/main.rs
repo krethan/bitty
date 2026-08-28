@@ -45,6 +45,8 @@ enum BenchCmd {
     Inference,
     /// End-to-end inference on SmolLM2-135M (FP32 vs ternary vs binary)
     RealInference,
+    /// Quantization quality vs FP32 (grouped scales) on SmolLM2-135M
+    QuantQuality,
     /// Perplexity (FP32 vs ternary) on a synthetic model
     Perplexity,
     /// Ternary LoRA readout trained on frozen bigram hidden states
@@ -157,6 +159,7 @@ fn main() {
         BenchCmd::Memory => memory::bench_all_memory(),
         BenchCmd::Inference => inference::bench_token_generation(),
         BenchCmd::RealInference => real_inference::bench_real_inference(),
+        BenchCmd::QuantQuality => real_inference::bench_quant_quality(),
         BenchCmd::Perplexity => {}
         BenchCmd::Train => {}
         BenchCmd::Qat => {}

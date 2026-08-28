@@ -97,10 +97,12 @@ pub fn fused_ternary_matmul(
     k: usize,
     n: usize,
 ) {
-    if weight.scales.len() == 1 {
-        fused_ternary_matmul_single_scale(input, weight, out, m, k, n);
-    } else {
+    if weight.config.group_size > 0 {
         fused_ternary_matmul_grouped(input, weight, out, m, k, n);
+    } else if weight.scales.len() == n {
+        fused_ternary_matmul_per_neuron(input, weight, out, m, k, n);
+    } else {
+        fused_ternary_matmul_single_scale(input, weight, out, m, k, n);
     }
 }
 
@@ -392,6 +394,65 @@ fn fused_ternary_matmul_single_scale_fallback(
         });
 
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
+}
+
+/// Per-neuron scale variant of [`fused_ternary_matmul`]: one scale per output
+/// row (`weight.scales[j]`), used for wide readouts like the `lm_head`. The
+/// un-scaled ternary dot is accumulated over all `k` quads, then each neuron is
+/// rescaled by its own scale at the end.
+fn fused_ternary_matmul_per_neuron(
+    input: &[f32],
+    weight: &QuantizedTensor,
+    out: &mut [f32],
+    _m: usize,
+    k: usize,
+    n: usize,
+) {
+    let data = &weight.data;
+    let k_quads = k / 4;
+    out.fill(0.0);
+
+    input
+        .par_chunks(k)
+        .zip(out.par_chunks_mut(n))
+        .for_each(|(in_row, out_row)| {
+            let mut acc = vec![0.0f32; n];
+            if k.is_multiple_of(4) {
+                for q in 0..k_quads {
+                    let cs = q * 4;
+                    let lut = build_lut_f32(&[
+                        in_row[cs],
+                        in_row[cs + 1],
+                        in_row[cs + 2],
+                        in_row[cs + 3],
+                    ]);
+                    let wrow = &data[q * n..];
+                    for j in 0..n {
+                        acc[j] += lut[wrow[j] as usize];
+                    }
+                }
+            } else {
+                // Generic path: per-neuron scale, any k.
+                for j in 0..n {
+                    let mut sum = 0.0f32;
+                    for t in 0..k {
+                        let q = t / 4;
+                        let pos = t % 4;
+                        let byte = data[q * n + j];
+                        let v = tern_from_2bit((byte >> (2 * pos)) & 0b11) as f32;
+                        sum += in_row[t] * v;
+                    }
+                    out_row[j] = sum * weight.scales[j];
+                }
+                return;
+            }
+            let scales = &weight.scales;
+            for j in 0..n {
+                out_row[j] = acc[j] * scales[j];
+            }
+        });
+
+    apply_outlier_correction(out, input, weight, 1, k, n, None, None);
 }
 
 /// Group-wise scale variant of [`fused_ternary_matmul`].
@@ -707,16 +768,22 @@ pub fn fused_ternary_int8_matmul(
     k: usize,
     n: usize,
 ) {
-    if weight.scales.len() == 1 {
+    if weight.config.group_size > 0 {
         if k.is_multiple_of(4) {
-            fused_ternary_int8_matmul_single_scale_aligned(input, weight, out, m, k, n);
+            fused_ternary_int8_matmul_grouped_aligned(input, weight, out, m, k, n);
         } else {
-            fused_ternary_int8_matmul_single_scale_fallback(input, weight, out, m, k, n);
+            fused_ternary_int8_matmul_grouped_fallback(input, weight, out, m, k, n);
+        }
+    } else if weight.scales.len() == n {
+        if k.is_multiple_of(4) {
+            fused_ternary_int8_matmul_per_neuron_aligned(input, weight, out, m, k, n);
+        } else {
+            fused_ternary_int8_matmul_per_neuron_fallback(input, weight, out, m, k, n);
         }
     } else if k.is_multiple_of(4) {
-        fused_ternary_int8_matmul_grouped_aligned(input, weight, out, m, k, n);
+        fused_ternary_int8_matmul_single_scale_aligned(input, weight, out, m, k, n);
     } else {
-        fused_ternary_int8_matmul_grouped_fallback(input, weight, out, m, k, n);
+        fused_ternary_int8_matmul_single_scale_fallback(input, weight, out, m, k, n);
     }
 }
 
@@ -936,6 +1003,100 @@ fn fused_ternary_int8_matmul_single_scale_fallback(
                 Some(act_scale),
                 Some(inv_scale),
             );
+        });
+}
+
+/// Byte-aligned per-neuron scale path (int8/A8) for the `lm_head` readout.
+/// Accumulates the i32 ternary dot with the byte-LUT, then rescales each
+/// neuron by `act_scale * scales[j]`.
+fn fused_ternary_int8_matmul_per_neuron_aligned(
+    input: &[f32],
+    weight: &QuantizedTensor,
+    out: &mut [f32],
+    _m: usize,
+    k: usize,
+    n: usize,
+) {
+    let data = &weight.data;
+    let scales = &weight.scales;
+    let k_quads = k / 4;
+    out.fill(0.0);
+
+    input
+        .par_chunks(k)
+        .zip(out.par_chunks_mut(n))
+        .for_each(|(in_row, out_row)| {
+            let mut max_abs = 0.0f32;
+            for a in in_row.iter().take(k).map(|v| v.abs()) {
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+            let inv_scale = 1.0 / act_scale;
+
+            let mut acc = vec![0i32; n];
+            for q in 0..k_quads {
+                let cs = q * 4;
+                let mut xq = [0i32; 4];
+                for off in 0..4 {
+                    let v = in_row[cs + off] * inv_scale;
+                    xq[off] = (v.round() as i32).clamp(-127, 127);
+                }
+                let lut = build_lut_i32(&xq);
+                let wrow = &data[q * n..];
+                for j in 0..n {
+                    acc[j] += lut[wrow[j] as usize];
+                }
+            }
+
+            for j in 0..n {
+                out_row[j] = acc[j] as f32 * act_scale * scales[j];
+            }
+
+            apply_outlier_correction(out_row, in_row, weight, 1, k, n, Some(act_scale), Some(inv_scale));
+        });
+}
+
+/// Any-`k` per-neuron scale path (int8/A8) for the `lm_head` readout.
+fn fused_ternary_int8_matmul_per_neuron_fallback(
+    input: &[f32],
+    weight: &QuantizedTensor,
+    out: &mut [f32],
+    _m: usize,
+    k: usize,
+    n: usize,
+) {
+    let data = &weight.data;
+    let scales = &weight.scales;
+
+    input
+        .par_chunks(k)
+        .zip(out.par_chunks_mut(n))
+        .for_each(|(in_row, out_row)| {
+            let mut max_abs = 0.0f32;
+            for a in in_row.iter().take(k).map(|v| v.abs()) {
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+            let inv_scale = 1.0 / act_scale;
+
+            for j in 0..n {
+                let mut sum = 0i32;
+                for t in 0..k {
+                    let q = t / 4;
+                    let pos = t % 4;
+                    let byte = data[q * n + j];
+                    let v = tern_from_2bit((byte >> (2 * pos)) & 0b11);
+                    let xq = ((in_row[t] * inv_scale).round() as i32).clamp(-127, 127);
+                    sum += v * xq;
+                }
+                out_row[j] = sum as f32 * act_scale * scales[j];
+            }
+
+            apply_outlier_correction(out_row, in_row, weight, 1, k, n, Some(act_scale), Some(inv_scale));
         });
 }
 
@@ -1321,6 +1482,7 @@ pub fn fused_binary_matmul(
     n: usize,
 ) {
     let data = &weight.data;
+    let per_neuron = weight.scales.len() == n;
     let w_scale = weight.scales[0];
     let k_bytes = k.div_ceil(8);
 
@@ -1337,10 +1499,18 @@ pub fn fused_binary_matmul(
                 }
             }
 
-            for j in 0..n {
-                let w_row = &data[j * k_bytes..(j + 1) * k_bytes];
-                let matches = bitllm_tensor::simd::xnor_popcount_total_1bit(&signs, w_row, k);
-                out_row[j] = w_scale * (2.0 * matches as f32 - k as f32);
+            if per_neuron {
+                for j in 0..n {
+                    let w_row = &data[j * k_bytes..(j + 1) * k_bytes];
+                    let matches = bitllm_tensor::simd::xnor_popcount_total_1bit(&signs, w_row, k);
+                    out_row[j] = weight.scales[j] * (2.0 * matches as f32 - k as f32);
+                }
+            } else {
+                for j in 0..n {
+                    let w_row = &data[j * k_bytes..(j + 1) * k_bytes];
+                    let matches = bitllm_tensor::simd::xnor_popcount_total_1bit(&signs, w_row, k);
+                    out_row[j] = w_scale * (2.0 * matches as f32 - k as f32);
+                }
             }
         });
 }
@@ -2067,6 +2237,140 @@ mod tests {
                 xnor_result[idx],
                 ref_result[idx]
             );
+        }
+    }
+
+    fn ternary_per_neuron_ref(
+        input: &[f32],
+        weight: &QuantizedTensor,
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let data = &weight.data;
+        for i in 0..m {
+            for j in 0..n {
+                let scale = weight.scales[j];
+                let mut sum = 0.0f32;
+                for t in 0..k {
+                    let q = t / 4;
+                    let pos = t % 4;
+                    let byte = data[q * n + j];
+                    let sign_bit = (byte >> (2 * pos)) & 1;
+                    let zero_bit = (byte >> (2 * pos + 1)) & 1;
+                    let w = if zero_bit == 1 {
+                        0.0
+                    } else if sign_bit == 1 {
+                        scale
+                    } else {
+                        -scale
+                    };
+                    sum += input[i * k + t] * w;
+                }
+                out[i * n + j] = sum;
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_ternary_per_neuron_matches_reference() {
+        use crate::ternary::quantize_per_neuron_with_threshold;
+        let sizes = vec![
+            (4, 3),   // k%4==0 aligned, narrow
+            (64, 8),  // aligned, narrow
+            (16, 5),  // data layout quads = k/4 rows; n=5 narrow
+            (10, 6),  // non-aligned k
+            (576, 32),
+        ];
+        for &(k, n) in &sizes {
+            let m = 2;
+            let input_data: Vec<f32> = (0..m * k)
+                .map(|i| (i as f32 - (m * k / 2) as f32) / (m * k) as f32 * 2.0)
+                .collect();
+            // Weight rows with differing magnitudes so a globally-shared scale
+            // would be a poor fit; each row scaled differently.
+            let weight_data: Vec<f32> = (0..n * k)
+                .map(|i| {
+                    let j = i / k;
+                    ((i as f32) / k as f32 - 0.5) * (1.0 + j as f32 * 0.7)
+                })
+                .collect();
+
+            let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+            let w_q = quantize_per_neuron_with_threshold(&w_tensor, 0.0, 0.0);
+
+            let mut got = vec![0.0f32; m * n];
+            fused_ternary_matmul(&input_data, &w_q, &mut got, m, k, n);
+
+            let mut reference = vec![0.0f32; m * n];
+            ternary_per_neuron_ref(&input_data, &w_q, &mut reference, m, k, n);
+
+            for idx in 0..m * n {
+                let diff = (got[idx] - reference[idx]).abs();
+                let denom = (got[idx].abs() + reference[idx].abs()).max(1.0);
+                assert!(
+                    diff / denom < 1e-3,
+                    "per-neuron mismatch k={} n={} idx={}: got {} ref {}",
+                    k,
+                    n,
+                    idx,
+                    got[idx],
+                    reference[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_binary_per_neuron_matches_reference() {
+        use crate::ternary::binary_quantize_per_neuron;
+        let k = 64;
+        let n = 8;
+        let m = 2;
+        let input_data: Vec<f32> = (0..m * k).map(|i| (i as f32 - 32.0) * 0.1).collect();
+        let weight_data: Vec<f32> = (0..n * k)
+            .map(|i| {
+                let j = i / k;
+                let v = (i as f32 / k as f32 - 0.5) * (1.0 + j as f32 * 0.5);
+                if v > 0.0 {
+                    1.0 + j as f32
+                } else {
+                    -1.0 - j as f32
+                }
+            })
+            .collect();
+
+        let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+        let w_q = binary_quantize_per_neuron(&w_tensor);
+
+        let mut got = vec![0.0f32; m * n];
+        fused_binary_matmul(&input_data, &w_q, &mut got, m, k, n);
+
+        // Reference: sign-only weights, per-neuron scale.
+        let data = &w_q.data;
+        let k_bytes = k.div_ceil(8);
+        for i in 0..m {
+            for j in 0..n {
+                let mut matches = 0i32;
+                let row = &data[j * k_bytes..(j + 1) * k_bytes];
+                for t in 0..k {
+                    let w_bit = (row[t / 8] >> (t % 8)) & 1;
+                    let inp = input_data[i * k + t];
+                    let in_bit = if inp > 0.0 { 1 } else { 0 };
+                    if w_bit == in_bit {
+                        matches += 1;
+                    }
+                }
+                let exact = w_q.scales[j] * (2.0 * matches as f32 - k as f32);
+                assert!(
+                    (got[i * n + j] - exact).abs() < 1e-3,
+                    "binary per-neuron mismatch j={}: got {} ref {}",
+                    j,
+                    got[i * n + j],
+                    exact
+                );
+            }
         }
     }
 

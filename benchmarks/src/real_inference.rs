@@ -47,9 +47,24 @@ fn load_model(mode: QuantMode) -> (Model, Tokenizer) {
     );
 
     match mode {
-        QuantMode::TernaryA8 => model.quantize_ternary_a8(),
-        QuantMode::Binary => model.quantize_binary(),
-        _ => {}
+        QuantMode::TernaryA8 => {
+            model.quantize_ternary_a8();
+            model.quantize_lm_head(
+                &bitllm_quantization::scheme::QuantConfig::ternary(),
+            );
+        }
+        QuantMode::Binary => {
+            model.quantize_binary();
+            model.quantize_lm_head(
+                &bitllm_quantization::scheme::QuantConfig::binary(),
+            );
+        }
+        QuantMode::Ternary => {
+            model.quantize_lm_head(
+                &bitllm_quantization::scheme::QuantConfig::ternary(),
+            );
+        }
+        QuantMode::Fp32 => {}
     }
 
     let tokenizer = Tokenizer::load(&tokenizer_path).expect("failed to load tokenizer");
@@ -272,6 +287,128 @@ fn load_model_for_threshold(threshold: f32) -> (Model, Tokenizer) {
 
     let tokenizer = Tokenizer::load(&tokenizer_path).expect("failed to load tokenizer");
     (model, tokenizer)
+}
+
+/// Build a fresh SmolLM2 model (FP32 weights, no quantization).
+fn load_fp32_model() -> Model {
+    let config_path = format!("{}/config.json", MODEL_DIR);
+    let safetensors_path = format!("{}/model.safetensors", MODEL_DIR);
+
+    let config_json = fs::read_to_string(&config_path).expect("failed to read config.json");
+    let config =
+        bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
+
+    let loader = SafeTensorsLoader::load(&safetensors_path).expect("failed to load safetensors");
+    let mut model = Model::new(config.clone());
+    let _ = load_safetensors_weights(&mut model, &loader, &config, None);
+    model
+}
+
+/// Logit agreement vs FP32 on a fixed prompt window: `(mean sq err, top-1 hit)`.
+fn scheme_agreement(sc: &mut Model, ref_logits: &Tensor, tokens: &[u32], vocab: usize) -> (f64, f64) {
+    sc.clear_cache();
+    let logits = sc.forward(tokens);
+    let m = logits.as_f32_slice();
+    let r = ref_logits.as_f32_slice();
+
+    let mut mse = 0.0f64;
+    let mut top1_hits = 0usize;
+    let rows = m.len() / vocab;
+    for row in 0..rows {
+        let rd = &r[row * vocab..(row + 1) * vocab];
+        let md = &m[row * vocab..(row + 1) * vocab];
+        let mut rr = 0;
+        let mut mr = 0;
+        let mut sq = 0.0f64;
+        for j in 0..vocab {
+            let d = md[j] as f64 - rd[j] as f64;
+            sq += d * d;
+            if rd[j] > rd[rr] {
+                rr = j;
+            }
+            if md[j] > md[mr] {
+                mr = j;
+            }
+        }
+        mse += sq / vocab as f64;
+        if rr == mr {
+            top1_hits += 1;
+        }
+    }
+    (mse / rows as f64, top1_hits as f64 / rows as f64)
+}
+
+/// Compares ternary quantization quality (logit MSE and top-1 match vs FP32)
+/// across global, grouped, and head-quantization variants on real SmolLM2.
+pub fn bench_quant_quality() {
+    use bitllm_quantization::scheme::QuantConfig;
+
+    println!("\n=== Quantization Quality vs FP32 (SmolLM2-135M) ===\n");
+
+    let config_path = format!("{}/config.json", MODEL_DIR);
+    let config_json = fs::read_to_string(&config_path).expect("failed to read config.json");
+    let config =
+        bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
+    let vocab = config.vocab_size;
+
+    let tokenizer_path = format!("{}/tokenizer.json", MODEL_DIR);
+    let tokenizer = Tokenizer::load(&tokenizer_path).expect("failed to load tokenizer");
+    let tokens = tokenizer.encode_with_special(PROMPT, true, false);
+
+    // Reference FP32 logits and model.
+    let mut fp32 = load_fp32_model();
+    let ref_logits = {
+        fp32.clear_cache();
+        fp32.forward(&tokens)
+    };
+
+    println!(
+        "  Model: {}  Prompt: {:?} ({} tokens)  vocab={}\n",
+        MODEL_DIR, PROMPT, tokens.len(), vocab
+    );
+    println!(
+        "  {:<26} {:>12} {:>10}",
+        "Scheme", "logit MSE", "top-1 %"
+    );
+    println!(
+        "  {:<26} {:>12} {:>10}",
+        "------", "---------", "-------"
+    );
+
+    // (label, group_size, quantize_head, head_scheme)
+    // head_scheme: 0 = none, 1 = ternary (per-neuron), 2 = binary (per-neuron)
+    let schemes: &[(&str, usize, u8)] = &[
+        ("FP32", 0, 0),
+        ("ternary global (layers)", 0, 0),
+        ("ternary grouped g128", 128, 0),
+        ("ternary grouped g64", 64, 0),
+        ("ternary grouped g64 + head(tern,per-neuron)", 64, 1),
+        ("ternary global + head(tern,per-neuron)", 0, 1),
+        ("ternary grouped g64 + head(binary,per-neuron)", 64, 2),
+    ];
+
+    for &(name, gs, head) in schemes {
+        if name == "FP32" {
+            let (mse, top1) = scheme_agreement(&mut fp32, &ref_logits, &tokens, vocab);
+            println!("  {:<40} {:>12.3e} {:>9.1}%", name, mse, top1 * 100.0);
+            continue;
+        }
+        let qcfg = if gs == 0 {
+            QuantConfig::ternary().without_a8()
+        } else {
+            QuantConfig::ternary_grouped(gs).without_a8()
+        };
+        let mut m = load_fp32_model();
+        m.quantize_ternary_with_config(&qcfg);
+        match head {
+            1 => m.quantize_lm_head(&qcfg),
+            2 => m.quantize_lm_head(&bitllm_quantization::scheme::QuantConfig::binary()),
+            _ => {}
+        }
+        let (mse, top1) = scheme_agreement(&mut m, &ref_logits, &tokens, vocab);
+        println!("  {:<40} {:>12.3e} {:>9.1}%", name, mse, top1 * 100.0);
+    }
+    println!();
 }
 
 pub fn bench_real_inference() {

@@ -187,6 +187,93 @@ pub fn quantize_grouped_with_outliers_and_threshold(
     }
 }
 
+/// Ternary quantization with one scale per output neuron (row), instead of a
+/// single global scale or per-input-group scales.
+///
+/// For a `[n, k]` weight, each output row `j` gets its own scale
+/// `scales[j] = max_k |w[j][k]|` (excluding outliers). This is ideal for
+/// wide output matrices (e.g. the `lm_head` `[vocab, k]` readout) where the
+/// magnitude varies strongly per output logit and a shared scale across all
+/// `n` outputs is far too coarse. Kernel cost is identical to the single-scale
+/// path: the un-scaled ternary dot is accumulated first, then multiplied by
+/// `scales[j]` per neuron.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_per_neuron_with_threshold(
+    tensor: &Tensor,
+    outlier_frac: f64,
+    zero_threshold: f32,
+) -> QuantizedTensor {
+    let src = tensor.to_f32();
+    let n = src.num_elements();
+    let k = if tensor.shape().len() >= 2 {
+        tensor.shape()[1]
+    } else {
+        1
+    };
+    let num_neurons = n / k;
+    let src_slice = src.as_f32_slice();
+
+    // One scale per output row, absmax over that row excluding outliers.
+    let outliers = select_outliers(&src, n, outlier_frac);
+    let mut scales = Vec::with_capacity(num_neurons);
+    for j in 0..num_neurons {
+        let row_start = j * k;
+        let row_end = row_start + k;
+        let mut max_val = 0.0f32;
+        for idx in row_start..row_end {
+            if let Some(ref o) = outliers {
+                // Values are sorted, but do a linear scan per element for
+                // simplicity (outlier_frac is usually 0 for per-neuron heads).
+                let v = src_slice[idx];
+                if o.indices.contains(&(idx as u32)) {
+                    continue;
+                }
+                let a = v.abs();
+                if a > max_val {
+                    max_val = a;
+                }
+            } else {
+                let a = src_slice[idx].abs();
+                if a > max_val {
+                    max_val = a;
+                }
+            }
+        }
+        scales.push(max_val);
+    }
+
+    // Pack 2-bit ternary per neuron using each neuron's own scale.
+    let k_quads = k.div_ceil(4);
+    let data_len = num_neurons * k_quads;
+    let mut data = vec![0u8; data_len];
+    for j in 0..num_neurons {
+        let s = scales[j];
+        let inv_scale = if s == 0.0 { 1.0 } else { 1.0 / s };
+        for t in 0..k {
+            let q = t / 4;
+            let pos = t % 4;
+            let byte_idx = q * num_neurons + j;
+            let v = src_slice[j * k + t];
+            let normalized = v * inv_scale;
+            if normalized.abs() < zero_threshold {
+                data[byte_idx] |= 1 << (2 * pos + 1);
+            } else if normalized > 0.0 {
+                data[byte_idx] |= 1 << (2 * pos);
+            }
+        }
+    }
+
+    let mut c = QuantConfig::ternary_with_outliers(outlier_frac);
+    c.zero_threshold = zero_threshold;
+    QuantizedTensor {
+        data,
+        shape: tensor.shape().to_vec(),
+        scales,
+        config: c,
+        outliers,
+    }
+}
+
 /// Top-`frac` flat indices by |w| (ties broken by index, deterministic).
 fn select_outliers(src: &Tensor, n: usize, frac: f64) -> Option<OutlierMap> {
     if frac <= 0.0 {
@@ -247,6 +334,56 @@ pub fn binary_quantize(tensor: &Tensor) -> QuantizedTensor {
         data,
         shape: tensor.shape().to_vec(),
         scales: vec![scale],
+        config: QuantConfig::binary(),
+        outliers: None,
+    }
+}
+
+/// 1-bit binary quantization with one scale per output neuron (row).
+///
+/// The sign of each weight is unchanged from [`binary_quantize`]; only the
+/// per-neuron scale is stored so each output row is rescaled independently at
+/// matmul time. Useful for wide readouts like the `lm_head`.
+pub fn binary_quantize_per_neuron(tensor: &Tensor) -> QuantizedTensor {
+    let src = tensor.to_f32();
+    let n = src.num_elements();
+    let k = if tensor.shape().len() >= 2 {
+        tensor.shape()[1]
+    } else {
+        1
+    };
+    let num_neurons = n / k;
+    let k_bytes = k.div_ceil(8);
+    let src_slice = src.as_f32_slice();
+
+    let mut data = vec![0u8; num_neurons * k_bytes];
+    for i in 0..n {
+        let j = i / k;
+        let t = i % k;
+        let byte_idx = t / 8;
+        let bit_pos = t % 8;
+        if src_slice[i] > 0.0 {
+            data[j * k_bytes + byte_idx] |= 1 << bit_pos;
+        }
+    }
+
+    let mut scales = Vec::with_capacity(num_neurons);
+    for j in 0..num_neurons {
+        let row = &src_slice[j * k..(j + 1) * k];
+        let mut m = 0.0f32;
+        for &v in row {
+            let a = v.abs();
+            if a > m {
+                m = a;
+            }
+        }
+        scales.push(m);
+    }
+
+    QuantizedTensor {
+        data,
+        shape: tensor.shape().to_vec(),
+        scales,
         config: QuantConfig::binary(),
         outliers: None,
     }

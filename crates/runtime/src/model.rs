@@ -1,4 +1,5 @@
 use crate::attention::{Attention, KvCache, RoPECache};
+use crate::bitlinear::BitLinear;
 use crate::bittransformer::BitTransformerLayer;
 use crate::config::{Activation, ModelConfig};
 use crate::layers::{Embedding, Linear, RmsNorm};
@@ -195,6 +196,9 @@ pub struct Model {
     pub layers: Vec<TransformerLayer>,
     /// When set, inference runs through fused packed-ternary BitLinear layers.
     pub bit_layers: Option<Vec<BitTransformerLayer>>,
+    /// When set, the lm_head readout runs through a fused packed BitLinear
+    /// (ternary or binary) instead of FP32. Quantized alongside `bit_layers`.
+    pub lm_head_q: Option<BitLinear>,
     pub norm: RmsNorm,
     pub lm_head: Linear,
     pub cache: Option<KvCache>,
@@ -252,6 +256,7 @@ impl Model {
             pos_embedding,
             layers,
             bit_layers: None,
+            lm_head_q: None,
             norm,
             lm_head,
             cache,
@@ -262,7 +267,9 @@ impl Model {
     }
 
     /// Convert all transformer layers to packed ternary BitLinear weights.
-    /// Embeddings, norms, and lm_head stay F32. FP32 linear weights are dropped.
+    /// Embeddings, norms, and lm_head stay F32 (call
+    /// [`quantize_lm_head`](Self::quantize_lm_head) to also quantize the head).
+    /// FP32 linear weights are dropped.
     pub fn quantize_ternary(&mut self) {
         self.quantize_ternary_with_config(&QuantConfig::ternary());
     }
@@ -277,6 +284,20 @@ impl Model {
                 .collect(),
         );
         self.layers.clear();
+    }
+
+    /// Quantize the lm_head readout into a packed BitLinear using `config`,
+    /// in addition to the transformer layers. Off by default so the FP32 head
+    /// (kept exact for QAT teacher compatibility) is preserved; call this after
+    /// [`quantize_ternary`]/[`quantize_ternary_with_config`]/[`quantize_binary`]
+    /// to also accelerate the final readout for pure inference.
+    ///
+    /// The head uses **per-neuron** scales (one per output logit) rather than a
+    /// global/grouped scale, since the `[vocab, hidden]` readout has large
+    /// per-logit magnitude variation that a shared scale cannot represent.
+    pub fn quantize_lm_head(&mut self, config: &QuantConfig) {
+        self.lm_head_q =
+            Some(BitLinear::from_linear_per_neuron(&self.lm_head, config));
     }
 
     /// Like [`quantize_ternary`], keeping the top `outlier_frac` fraction of
@@ -333,6 +354,9 @@ impl Model {
                 layer.ffn_gate.a8 = true;
                 layer.ffn_down.a8 = true;
             }
+        }
+        if let Some(ref mut head) = self.lm_head_q {
+            head.a8 = true;
         }
     }
 
@@ -410,9 +434,19 @@ impl Model {
         gpu: Option<&GpuContext>,
     ) -> Tensor {
         let normed = self.forward_normed(token_ids, slot, gpu);
-        let mut logits = self.lm_head.forward_gpu(&normed, gpu);
+        let mut logits = self.head_logits(&normed, gpu);
         self.apply_final_softcap(&mut logits);
         logits
+    }
+
+    /// Run the language-model head on the (already normalized) hidden states.
+    /// Uses the quantified `lm_head_q` readout when present, else the FP32 head.
+    fn head_logits(&self, normed: &Tensor, gpu: Option<&GpuContext>) -> Tensor {
+        if let Some(ref head) = self.lm_head_q {
+            head.forward(normed)
+        } else {
+            self.lm_head.forward_gpu(normed, gpu)
+        }
     }
 
     /// Gemma-2 final logit soft-capping: `cap * tanh(logit / cap)`.
@@ -561,7 +595,7 @@ impl Model {
             }
 
             let normed = self.norm.forward_gpu(&hidden, gpu);
-            let mut logits = self.lm_head.forward_gpu(&normed, gpu);
+            let mut logits = self.head_logits(&normed, gpu);
             self.apply_final_softcap(&mut logits);
             return logits;
         }
@@ -584,7 +618,7 @@ impl Model {
         }
 
         let normed = self.norm.forward_gpu(&hidden, gpu);
-        let mut logits = self.lm_head.forward_gpu(&normed, gpu);
+        let mut logits = self.head_logits(&normed, gpu);
         self.apply_final_softcap(&mut logits);
         logits
     }

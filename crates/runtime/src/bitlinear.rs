@@ -3,8 +3,10 @@ use bitllm_quantization::QuantConfig;
 use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
-    binary_quantize, fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
-    quantize_grouped_with_outliers, quantize_with_outliers, quantize_with_outliers_and_threshold,
+    binary_quantize, binary_quantize_per_neuron, fused_binary_matmul,
+    fused_ternary_int8_matmul, fused_ternary_matmul, quantize_grouped_with_outliers,
+    quantize_per_neuron_with_threshold, quantize_with_outliers,
+    quantize_with_outliers_and_threshold,
 };
 use bitllm_tensor::{DType, Tensor};
 
@@ -86,6 +88,31 @@ impl BitLinear {
         } else {
             Tensor::from_slice(&weight_q.scales, &[weight_q.scales.len()])
         };
+        Self {
+            weight_q,
+            scale: scale_vec,
+            bias: linear.bias.clone(),
+            a8: config.a8,
+        }
+    }
+
+    /// Create a BitLinear from a `Linear` using **per-neuron** scales: each
+    /// output row (neuron) scales its own ternary (or binary) weights. This is
+    /// the right choice for wide readouts such as the `lm_head` (`[vocab, k]`),
+    /// where a single global scale collapses the large per-logit magnitude
+    /// variation. Adds negligible runtime cost: the ternary dot is accumulated
+    /// un-scaled and each neuron is multiplied by its scale once at the end.
+    pub fn from_linear_per_neuron(linear: &Linear, config: &QuantConfig) -> Self {
+        let weight_q = if config.scheme == QuantScheme::Binary {
+            binary_quantize_per_neuron(&linear.weight)
+        } else {
+            quantize_per_neuron_with_threshold(
+                &linear.weight,
+                config.outlier_frac,
+                config.zero_threshold,
+            )
+        };
+        let scale_vec = Tensor::from_slice(&weight_q.scales, &[weight_q.scales.len()]);
         Self {
             weight_q,
             scale: scale_vec,
