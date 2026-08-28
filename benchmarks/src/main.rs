@@ -47,6 +47,8 @@ enum BenchCmd {
     RealInference,
     /// Quantization quality vs FP32 (grouped scales) on SmolLM2-135M
     QuantQuality,
+    /// Body outlier-fraction sweep for top-1 recovery on a long prompt
+    OutlierSweep,
     /// Perplexity (FP32 vs ternary) on a synthetic model
     Perplexity,
     /// Ternary LoRA readout trained on frozen bigram hidden states
@@ -160,6 +162,7 @@ fn main() {
         BenchCmd::Inference => inference::bench_token_generation(),
         BenchCmd::RealInference => real_inference::bench_real_inference(),
         BenchCmd::QuantQuality => real_inference::bench_quant_quality(),
+        BenchCmd::OutlierSweep => real_inference::bench_outlier_sweep(),
         BenchCmd::Perplexity => {}
         BenchCmd::Train => {}
         BenchCmd::Qat => {}

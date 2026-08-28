@@ -7,6 +7,11 @@ use std::time::Instant;
 
 const MODEL_DIR: &str = "/tmp/opencode/models/smollm2";
 const PROMPT: &str = "The quick brown fox";
+const LONG_PROMPT: &str = "The quick brown fox jumps over the lazy dog. \
+    The capital of France is Paris and the capital of Japan is Tokyo. \
+    Water boils at one hundred degrees Celsius at sea level. \
+    Two plus two equals four. \
+    The solar system has eight planets orbiting the sun.";
 const MAX_NEW_TOKENS: usize = 64;
 const WARMUP_PROMPT_LEN: usize = 1;
 
@@ -375,28 +380,38 @@ pub fn bench_quant_quality() {
         "------", "---------", "-------"
     );
 
-    // (label, group_size, quantize_head, head_scheme)
-    // head_scheme: 0 = none, 1 = ternary (per-neuron), 2 = binary (per-neuron)
-    let schemes: &[(&str, usize, u8)] = &[
-        ("FP32", 0, 0),
-        ("ternary global (layers)", 0, 0),
-        ("ternary grouped g128", 128, 0),
-        ("ternary grouped g64", 64, 0),
-        ("ternary grouped g64 + head(tern,per-neuron)", 64, 1),
-        ("ternary global + head(tern,per-neuron)", 0, 1),
-        ("ternary grouped g64 + head(binary,per-neuron)", 64, 2),
+    // (label, group_size, outlier_frac, head_scheme)
+    // head_scheme: 0 = FP32 head, 1 = ternary (per-neuron), 2 = binary (per-neuron)
+    //
+    // Note: head_scheme 0 keeps the lm_head fully FP32 while quantizing only
+    // the body. This isolates whether the top-1 collapse comes from body
+    // quantization alone (even a perfect head can't read garbage hidden states).
+    let schemes: &[(&str, usize, f64, u8)] = &[
+        ("FP32", 0, 0.0, 0),
+        // Body-quantized only, FP32 head: established that even grouped body
+        // breaks top-1 entirely, so the lever is the BODY, not the head.
+        ("ternary global (body, FP32 head)", 0, 0.0, 0),
+        ("ternary grouped g64 (body, FP32 head)", 64, 0.0, 0),
+        // Body outlier sweep: keep a fraction of body channels exact.
+        ("ternary grouped g64 + 0.5% outliers", 64, 0.005, 0),
+        ("ternary grouped g64 + 1% outliers", 64, 0.01, 0),
+        ("ternary grouped g64 + 2% outliers", 64, 0.02, 0),
+        // Reference: prior head-quantized schemes for context.
+        ("ternary grouped g64 + head(tern,per-neuron)", 64, 0.0, 1),
+        ("ternary global + head(tern,per-neuron)", 0, 0.0, 1),
+        ("ternary grouped g64 + head(binary,per-neuron)", 64, 0.0, 2),
     ];
 
-    for &(name, gs, head) in schemes {
+    for &(name, gs, ofrac, head) in schemes {
         if name == "FP32" {
             let (mse, top1) = scheme_agreement(&mut fp32, &ref_logits, &tokens, vocab);
             println!("  {:<40} {:>12.3e} {:>9.1}%", name, mse, top1 * 100.0);
             continue;
         }
         let qcfg = if gs == 0 {
-            QuantConfig::ternary().without_a8()
+            QuantConfig::ternary_with_outliers(ofrac).without_a8()
         } else {
-            QuantConfig::ternary_grouped(gs).without_a8()
+            QuantConfig::ternary_grouped_with_outliers(ofrac, gs).without_a8()
         };
         let mut m = load_fp32_model();
         m.quantize_ternary_with_config(&qcfg);
@@ -407,6 +422,56 @@ pub fn bench_quant_quality() {
         }
         let (mse, top1) = scheme_agreement(&mut m, &ref_logits, &tokens, vocab);
         println!("  {:<40} {:>12.3e} {:>9.1}%", name, mse, top1 * 100.0);
+    }
+    println!();
+}
+
+/// Sweeps body outlier fraction against a longer prompt (more scored rows)
+/// so the top-1 recovery metric is statistically stable. The lm_head stays
+/// FP32 throughout; only the transformer body is grouped-ternary quantized.
+pub fn bench_outlier_sweep() {
+    use bitllm_quantization::scheme::QuantConfig;
+
+    println!("\n=== Body Outlier-Fraction Sweep (SmolLM2-135M, FP32 head) ===\n");
+
+    let config_path = format!("{}/config.json", MODEL_DIR);
+    let config_json = fs::read_to_string(&config_path).expect("failed to read config.json");
+    let config =
+        bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
+    let vocab = config.vocab_size;
+
+    let tokenizer_path = format!("{}/tokenizer.json", MODEL_DIR);
+    let tokenizer = Tokenizer::load(&tokenizer_path).expect("failed to load tokenizer");
+    let tokens = tokenizer.encode_with_special(LONG_PROMPT, true, false);
+
+    let mut fp32 = load_fp32_model();
+    let ref_logits = {
+        fp32.clear_cache();
+        fp32.forward(&tokens)
+    };
+
+    println!(
+        "  Model: {}  Prompt: ({} tokens, {} scored rows)\n",
+        MODEL_DIR,
+        tokens.len(),
+        tokens.len()
+    );
+    println!("  {:<28} {:>12} {:>10}", "Scheme", "logit MSE", "top-1 %");
+    println!("  {:<28} {:>12} {:>10}", "------", "---------", "-------");
+
+    let gs: usize = 64;
+    let fracs: &[f64] = &[0.0, 0.0025, 0.005, 0.01, 0.02, 0.04];
+    for &ofrac in fracs {
+        let qcfg = QuantConfig::ternary_grouped_with_outliers(ofrac, gs).without_a8();
+        let mut m = load_fp32_model();
+        m.quantize_ternary_with_config(&qcfg);
+        let (mse, top1) = scheme_agreement(&mut m, &ref_logits, &tokens, vocab);
+        println!(
+            "  tert grouped g64 + {:<5.2}% outliers  {:>10.3e} {:>9.1}%",
+            ofrac * 100.0,
+            mse,
+            top1 * 100.0
+        );
     }
     println!();
 }
