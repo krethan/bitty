@@ -270,9 +270,22 @@ impl Model {
     /// Embeddings, norms, and lm_head stay F32 (call
     /// [`quantize_lm_head`](Self::quantize_lm_head) to also quantize the head).
     /// FP32 linear weights are dropped.
+    ///
+    /// Uses per-group ternary scales ([`Self::DEFAULT_GROUP_SIZE`]) along the
+    /// reduction dim rather than a single global scale: channel blocks with
+    /// very different magnitudes keep their own scale, which materially
+    /// reduces quantization error for negligible kernel cost.
     pub fn quantize_ternary(&mut self) {
-        self.quantize_ternary_with_config(&QuantConfig::ternary());
+        self.quantize_ternary_with_config(&QuantConfig::ternary_grouped(
+            Self::DEFAULT_GROUP_SIZE,
+        ));
     }
+
+    /// Default per-group scale block size used by [`quantize_ternary`]. Must be
+    /// a multiple of 4 so packed weight bytes are never split. A block of 64
+    /// rows balances quantization fidelity (per-block scales) against scale
+    /// metadata size; it is the sweet spot for hidden/FFN dims divisible by 64.
+    pub const DEFAULT_GROUP_SIZE: usize = 64;
 
     /// Like [`quantize_ternary`], with an explicit quantization config (e.g.
     /// outlier channels via [`QuantConfig::ternary_with_outliers`]).
