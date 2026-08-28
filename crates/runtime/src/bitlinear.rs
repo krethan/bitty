@@ -4,7 +4,7 @@ use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
     binary_quantize, fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
-    quantize_grouped_with_outliers, quantize_with_outliers,
+    quantize_grouped_with_outliers, quantize_with_outliers, quantize_with_outliers_and_threshold,
 };
 use bitllm_tensor::{DType, Tensor};
 
@@ -71,6 +71,12 @@ impl BitLinear {
             binary_quantize(&linear.weight)
         } else if config.group_size > 0 {
             quantize_grouped_with_outliers(&linear.weight, config.outlier_frac, config.group_size)
+        } else if config.zero_threshold > 0.0 {
+            quantize_with_outliers_and_threshold(
+                &linear.weight,
+                config.outlier_frac,
+                config.zero_threshold,
+            )
         } else {
             quantize_with_outliers(&linear.weight, config.outlier_frac)
         };

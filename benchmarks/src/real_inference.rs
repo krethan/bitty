@@ -34,8 +34,9 @@ fn load_model(mode: QuantMode) -> (Model, Tokenizer) {
 
     let quant_str = match mode {
         QuantMode::Fp32 => None,
-        QuantMode::Ternary | QuantMode::TernaryA8 => Some("ternary"),
-        QuantMode::Binary => None, // load FP32, then quantize below
+        QuantMode::Ternary => Some("ternary"),
+        QuantMode::TernaryA8 => None, // quantize_ternary_a8() handles quantization
+        QuantMode::Binary => None,
     };
 
     let stats = load_safetensors_weights(&mut model, &loader, &config, quant_str);
@@ -120,6 +121,8 @@ fn run_inference(mode: QuantMode) -> (f64, String, f64) {
     (total_tps, full_text, prefill_ms + decode_ms)
 }
 
+use bitllm_quantization::scheme::QuantConfig;
+
 use bitllm_quantization::qmatmul::{fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul};
 use bitllm_quantization::ternary::{binary_quantize, ternary_quantize};
 
@@ -197,6 +200,80 @@ fn bench_kernels_at_model_sizes() {
     println!();
 }
 
+fn bench_zero_threshold_sweep() {
+    println!("\n  --- zero_threshold sweep (Ternary-A8) ---\n");
+
+    let thresholds: &[f32] = &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5];
+
+    println!(
+        "  {:>10} {:>10} {:>12} {:>40}",
+        "Threshold", "tok/s", "decode ms", "Output preview"
+    );
+    println!(
+        "  {:>10} {:>10} {:>12} {:>40}",
+        "---------", "-----", "---------", "--------------"
+    );
+
+    for &threshold in thresholds {
+        let (mut model, tokenizer) = load_model_for_threshold(threshold);
+
+        let prompt_tokens = tokenizer.encode_with_special(PROMPT, true, false);
+        let sampler = Sampler::greedy();
+
+        let warmup_tokens = &prompt_tokens[..WARMUP_PROMPT_LEN.min(prompt_tokens.len())];
+        let _ = model.forward(warmup_tokens);
+        model.clear_cache();
+
+        let _ = model.forward(&prompt_tokens);
+        let decode_start = Instant::now();
+        let generated = model.generate(&prompt_tokens, MAX_NEW_TOKENS, &sampler);
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let decode_tps = generated.len() as f64 / (decode_ms / 1000.0);
+
+        let text = tokenizer
+            .decode(&generated)
+            .unwrap_or_else(|_| "<decode error>".to_string());
+        let preview = if text.len() > 40 {
+            format!("{}...", &text[..40])
+        } else {
+            text
+        };
+
+        println!(
+            "  {:>10.1} {:>10.2} {:>12.1} {:>40?}",
+            threshold, decode_tps, decode_ms, preview
+        );
+    }
+    println!();
+}
+
+fn load_model_for_threshold(threshold: f32) -> (Model, Tokenizer) {
+    let config_path = format!("{}/config.json", MODEL_DIR);
+    let safetensors_path = format!("{}/model.safetensors", MODEL_DIR);
+    let tokenizer_path = format!("{}/tokenizer.json", MODEL_DIR);
+
+    let config_json = fs::read_to_string(&config_path).expect("failed to read config.json");
+    let config =
+        bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
+
+    let loader =
+        SafeTensorsLoader::load(&safetensors_path).expect("failed to load safetensors");
+
+    let mut model = Model::new(config.clone());
+    let _stats = load_safetensors_weights(&mut model, &loader, &config, None);
+    println!(
+        "    Loaded {} tensors (threshold={:.1})",
+        _stats.loaded, threshold
+    );
+
+    let qconfig = QuantConfig::ternary_with_threshold(threshold);
+    model.quantize_ternary_with_config(&qconfig);
+    model.enable_a8();
+
+    let tokenizer = Tokenizer::load(&tokenizer_path).expect("failed to load tokenizer");
+    (model, tokenizer)
+}
+
 pub fn bench_real_inference() {
     println!("\n=== End-to-End Inference (SmolLM2-135M) ===\n");
 
@@ -262,4 +339,6 @@ pub fn bench_real_inference() {
         println!("    {:<12} {:?}", name, preview);
     }
     println!();
+
+    bench_zero_threshold_sweep();
 }

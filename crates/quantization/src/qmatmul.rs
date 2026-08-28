@@ -150,19 +150,76 @@ fn fused_ternary_matmul_single_scale(
     }
 }
 
-/// Fast byte-aligned path for [`fused_ternary_matmul_single_scale`].
-/// Processes 4 weights per byte using a 16-entry subset-sum LUT.
+/// Decode a 2-bit packed ternary weight from its 2-bit field `v`:
+/// `01` = +1, `00` = -1, and `11`/`10` (the zero state) = 0.
+#[inline(always)]
+fn tern_from_2bit(v: u8) -> i32 {
+    match v {
+        0b01 => 1,
+        0b00 => -1,
+        _ => 0,
+    }
+}
+
+/// Build a 256-entry f32 byte-LUT for one quad of inputs `x`. Entry `b` is the
+/// dot product of the 4 ternary weights packed in byte `b` with `x`.
+#[inline]
+fn build_lut_f32(x: &[f32; 4]) -> [f32; 256] {
+    let mut lo = [0.0f32; 16];
+    for v in 0..16usize {
+        let w0 = tern_from_2bit((v & 0b11) as u8) as f32;
+        let w1 = tern_from_2bit(((v >> 2) & 0b11) as u8) as f32;
+        lo[v] = w0 * x[0] + w1 * x[1];
+    }
+    let mut hi = [0.0f32; 16];
+    for v in 0..16usize {
+        let w2 = tern_from_2bit((v & 0b11) as u8) as f32;
+        let w3 = tern_from_2bit(((v >> 2) & 0b11) as u8) as f32;
+        hi[v] = w2 * x[2] + w3 * x[3];
+    }
+    let mut t = [0.0f32; 256];
+    for b in 0..256usize {
+        t[b] = lo[b & 0x0F] + hi[(b >> 4) & 0x0F];
+    }
+    t
+}
+
+/// Build a 256-entry i32 byte-LUT (int8/A8 path) for input quad `xq`.
+#[inline]
+fn build_lut_i32(xq: &[i32; 4]) -> [i32; 256] {
+    let mut lo = [0i32; 16];
+    for v in 0..16usize {
+        let w0 = tern_from_2bit((v & 0b11) as u8);
+        let w1 = tern_from_2bit(((v >> 2) & 0b11) as u8);
+        lo[v] = w0 * xq[0] + w1 * xq[1];
+    }
+    let mut hi = [0i32; 16];
+    for v in 0..16usize {
+        let w2 = tern_from_2bit((v & 0b11) as u8);
+        let w3 = tern_from_2bit(((v >> 2) & 0b11) as u8);
+        hi[v] = w2 * xq[2] + w3 * xq[3];
+    }
+    let mut t = [0i32; 256];
+    for b in 0..256usize {
+        t[b] = lo[b & 0x0F] + hi[(b >> 4) & 0x0F];
+    }
+    t
+}
+
+/// Fast single-scale byte-LUT path for [`fused_ternary_matmul_single_scale`].
 ///
-/// The inner loop over output neurons is scalar because AVX2 gather
-/// (`VPGATHERDD`) is slower than two scalar LUT lookups from L1 cache
-/// on current x86 CPUs (~12 cycles/gather vs ~2 cycles/scalar-lookup).
-/// The outer quad loop is 2× unrolled for ILP: LUT construction for the
-/// next quad overlaps with the inner loop of the current quad.
+/// Replaces the 16-entry subset-sum LUT's *two* dependent lookups per
+/// (weight byte, neuron) with a single 256-entry table indexed directly by the
+/// raw packed weight byte. The table maps every 2-bit-packed byte to the dot
+/// product of its 4 ternary weights against the current quad's 4 input values,
+/// collapsing the inner loop to one indexed load. The table is built in O(1)
+/// per quad by decomposing the byte into its low nibble (weights 0,1) and high
+/// nibble (weights 2,3).
 fn fused_ternary_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    m: usize,
+    _m: usize,
     k: usize,
     n: usize,
 ) {
@@ -175,110 +232,33 @@ fn fused_ternary_matmul_single_scale_aligned(
         .par_chunks(k)
         .zip(out.par_chunks_mut(n))
         .for_each(|(in_row, out_row)| {
-            let mut q = 0;
-            while q + 2 <= k_quads {
-                // --- Quad 0: build LUT and run inner loop ---
-                let cs0 = q * 4;
-                let mut in_byte0 = 0u8;
-                let mut mag0 = [0.0f32; 4];
-                for off in 0..4 {
-                    let val = in_row[cs0 + off];
-                    if val > 0.0 {
-                        in_byte0 |= 1 << off;
-                    }
-                    mag0[off] = val.abs();
-                }
-                let mut lut0 = [0.0f32; 16];
-                for off in 0..4 {
-                    let step = 1 << off;
-                    for mask in (step..16).rev() {
-                        if (mask & step) != 0 {
-                            lut0[mask] = lut0[mask ^ step] + mag0[off];
-                        }
-                    }
-                }
-
-                // --- Quad 1: build LUT (overlaps with quad 0 inner loop in pipeline) ---
-                let cs1 = (q + 1) * 4;
-                let mut in_byte1 = 0u8;
-                let mut mag1 = [0.0f32; 4];
-                for off in 0..4 {
-                    let val = in_row[cs1 + off];
-                    if val > 0.0 {
-                        in_byte1 |= 1 << off;
-                    }
-                    mag1[off] = val.abs();
-                }
-                let mut lut1 = [0.0f32; 16];
-                for off in 0..4 {
-                    let step = 1 << off;
-                    for mask in (step..16).rev() {
-                        if (mask & step) != 0 {
-                            lut1[mask] = lut1[mask ^ step] + mag1[off];
-                        }
-                    }
-                }
-
-                // --- Inner loop: quad 0 ---
-                let w_row0 = &data[q * n..];
+            let mut acc = vec![0.0f32; n];
+            for q in 0..k_quads {
+                let cs = q * 4;
+                let lut = build_lut_f32(&[
+                    in_row[cs],
+                    in_row[cs + 1],
+                    in_row[cs + 2],
+                    in_row[cs + 3],
+                ]);
+                let wrow = &data[q * n..];
                 for j in 0..n {
-                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row0[j]);
-                    let nz = !zero_mask & 0x0F;
-                    let match_mask = !(in_byte0 ^ sign_mask) & nz;
-                    out_row[j] += 2.0 * lut0[match_mask as usize] - lut0[nz as usize];
-                }
-
-                // --- Inner loop: quad 1 ---
-                let w_row1 = &data[(q + 1) * n..];
-                for j in 0..n {
-                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row1[j]);
-                    let nz = !zero_mask & 0x0F;
-                    let match_mask = !(in_byte1 ^ sign_mask) & nz;
-                    out_row[j] += 2.0 * lut1[match_mask as usize] - lut1[nz as usize];
-                }
-
-                q += 2;
-            }
-
-            // Handle remaining quad
-            if q < k_quads {
-                let chunk_start = q * 4;
-                let mut in_byte = 0u8;
-                let mut mag = [0.0f32; 4];
-                for off in 0..4 {
-                    let val = in_row[chunk_start + off];
-                    if val > 0.0 {
-                        in_byte |= 1 << off;
-                    }
-                    mag[off] = val.abs();
-                }
-                let mut lut = [0.0f32; 16];
-                for off in 0..4 {
-                    let step = 1 << off;
-                    for mask in (step..16).rev() {
-                        if (mask & step) != 0 {
-                            lut[mask] = lut[mask ^ step] + mag[off];
-                        }
-                    }
-                }
-                let w_row = &data[q * n..];
-                for j in 0..n {
-                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row[j]);
-                    let nz = !zero_mask & 0x0F;
-                    let match_mask = !(in_byte ^ sign_mask) & nz;
-                    out_row[j] += 2.0 * lut[match_mask as usize] - lut[nz as usize];
+                    acc[j] += lut[wrow[j] as usize];
                 }
             }
-
             if w_scale != 1.0 {
-                for v in out_row.iter_mut() {
-                    *v *= w_scale;
+                for j in 0..n {
+                    out_row[j] = acc[j] * w_scale;
                 }
+            } else {
+                out_row.copy_from_slice(&acc);
             }
         });
 
-    apply_outlier_correction(out, input, weight, m, k, n, None, None);
+    apply_outlier_correction(out, input, weight, 1, k, n, None, None);
 }
+
+
 
 /// Reference bit-extraction path for [`fused_ternary_matmul_single_scale`].
 /// Correct for any k, but slower because it extracts individual weight bits.
@@ -740,8 +720,9 @@ pub fn fused_ternary_int8_matmul(
     }
 }
 
-/// Fast byte-aligned path for [`fused_ternary_int8_matmul_single_scale`].
-/// 2× quad unrolled for ILP.
+/// Fast single-scale byte-LUT path (int8/A8) for
+/// [`fused_ternary_int8_matmul_single_scale`]. Integer i32 accumulation with a
+/// 256-entry byte-LUT (one lookup per (weight byte, neuron)).
 fn fused_ternary_int8_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
@@ -753,6 +734,7 @@ fn fused_ternary_int8_matmul_single_scale_aligned(
     let data = &weight.data;
     let w_scale = weight.scales[0];
     let k_quads = k / 4;
+    out.fill(0.0);
 
     input
         .par_chunks(k)
@@ -768,85 +750,17 @@ fn fused_ternary_int8_matmul_single_scale_aligned(
             let inv_scale = 1.0 / act_scale;
 
             let mut acc = vec![0i32; n];
-
-            let mut q = 0;
-            while q + 2 <= k_quads {
-                let cs0 = q * 4;
-                let mut in_byte0 = 0u8;
-                let mut mag0 = [0i32; 4];
+            for q in 0..k_quads {
+                let cs = q * 4;
+                let mut xq = [0i32; 4];
                 for off in 0..4 {
-                    let v = in_row[cs0 + off] * inv_scale;
-                    let val = (v.round() as i32).clamp(-127, 127);
-                    if val > 0 { in_byte0 |= 1 << off; }
-                    mag0[off] = val.abs();
+                    let v = in_row[cs + off] * inv_scale;
+                    xq[off] = (v.round() as i32).clamp(-127, 127);
                 }
-                let mut lut0 = [0i32; 16];
-                for off in 0..4 {
-                    let step = 1 << off;
-                    for mask in (step..16).rev() {
-                        if (mask & step) != 0 { lut0[mask] = lut0[mask ^ step] + mag0[off]; }
-                    }
-                }
-
-                let cs1 = (q + 1) * 4;
-                let mut in_byte1 = 0u8;
-                let mut mag1 = [0i32; 4];
-                for off in 0..4 {
-                    let v = in_row[cs1 + off] * inv_scale;
-                    let val = (v.round() as i32).clamp(-127, 127);
-                    if val > 0 { in_byte1 |= 1 << off; }
-                    mag1[off] = val.abs();
-                }
-                let mut lut1 = [0i32; 16];
-                for off in 0..4 {
-                    let step = 1 << off;
-                    for mask in (step..16).rev() {
-                        if (mask & step) != 0 { lut1[mask] = lut1[mask ^ step] + mag1[off]; }
-                    }
-                }
-
-                let w_row0 = &data[q * n..];
+                let lut = build_lut_i32(&xq);
+                let wrow = &data[q * n..];
                 for j in 0..n {
-                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row0[j]);
-                    let nz = !zero_mask & 0x0F;
-                    let match_mask = !(in_byte0 ^ sign_mask) & nz;
-                    acc[j] += 2 * lut0[match_mask as usize] - lut0[nz as usize];
-                }
-
-                let w_row1 = &data[(q + 1) * n..];
-                for j in 0..n {
-                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row1[j]);
-                    let nz = !zero_mask & 0x0F;
-                    let match_mask = !(in_byte1 ^ sign_mask) & nz;
-                    acc[j] += 2 * lut1[match_mask as usize] - lut1[nz as usize];
-                }
-
-                q += 2;
-            }
-
-            if q < k_quads {
-                let chunk_start = q * 4;
-                let mut in_byte = 0u8;
-                let mut mag = [0i32; 4];
-                for off in 0..4 {
-                    let v = in_row[chunk_start + off] * inv_scale;
-                    let val = (v.round() as i32).clamp(-127, 127);
-                    if val > 0 { in_byte |= 1 << off; }
-                    mag[off] = val.abs();
-                }
-                let mut lut = [0i32; 16];
-                for off in 0..4 {
-                    let step = 1 << off;
-                    for mask in (step..16).rev() {
-                        if (mask & step) != 0 { lut[mask] = lut[mask ^ step] + mag[off]; }
-                    }
-                }
-                let w_row = &data[q * n..];
-                for j in 0..n {
-                    let (sign_mask, zero_mask) = unpack_ternary_byte(w_row[j]);
-                    let nz = !zero_mask & 0x0F;
-                    let match_mask = !(in_byte ^ sign_mask) & nz;
-                    acc[j] += 2 * lut[match_mask as usize] - lut[nz as usize];
+                    acc[j] += lut[wrow[j] as usize];
                 }
             }
 
@@ -867,6 +781,8 @@ fn fused_ternary_int8_matmul_single_scale_aligned(
             );
         });
 }
+
+
 
 /// Reference bit-extraction path for [`fused_ternary_int8_matmul_single_scale`].
 fn fused_ternary_int8_matmul_single_scale_fallback(

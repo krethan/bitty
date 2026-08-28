@@ -322,7 +322,7 @@ impl Model {
         self.enable_a8();
     }
 
-    fn enable_a8(&mut self) {
+    pub fn enable_a8(&mut self) {
         if let Some(ref mut bit_layers) = self.bit_layers {
             for layer in bit_layers.iter_mut() {
                 layer.attention.q_proj.a8 = true;

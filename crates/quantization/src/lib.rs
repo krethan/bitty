@@ -9,5 +9,5 @@ pub use qmatmul::{
 pub use scheme::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor};
 pub use ternary::{
     binary_dequantize, binary_quantize, quantize_grouped_with_outliers, quantize_with_outliers,
-    ternary_dequantize, ternary_quantize,
+    quantize_with_outliers_and_threshold, ternary_dequantize, ternary_quantize,
 };
