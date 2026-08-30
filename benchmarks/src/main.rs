@@ -13,6 +13,7 @@ mod qat_ablation;
 mod qat_sweep;
 mod quantization;
 mod real_inference;
+mod real_qat;
 mod train;
 
 use bitllm_tensor::simd;
@@ -49,6 +50,8 @@ enum BenchCmd {
     QuantQuality,
     /// Body outlier-fraction sweep for top-1 recovery on a long prompt
     OutlierSweep,
+    /// Real-model STE-QAT (distill deployed graph vs FP32 teacher)
+    RealQat,
     /// Perplexity (FP32 vs ternary) on a synthetic model
     Perplexity,
     /// Ternary LoRA readout trained on frozen bigram hidden states
@@ -163,6 +166,7 @@ fn main() {
         BenchCmd::RealInference => real_inference::bench_real_inference(),
         BenchCmd::QuantQuality => real_inference::bench_quant_quality(),
         BenchCmd::OutlierSweep => real_inference::bench_outlier_sweep(),
+        BenchCmd::RealQat => real_qat::bench_real_qat(),
         BenchCmd::Perplexity => {}
         BenchCmd::Train => {}
         BenchCmd::Qat => {}

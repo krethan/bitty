@@ -5,9 +5,9 @@ use bitllm_tokenizer::BpeTokenizer as Tokenizer;
 use std::fs;
 use std::time::Instant;
 
-const MODEL_DIR: &str = "/tmp/opencode/models/smollm2";
+pub const MODEL_DIR: &str = "/tmp/opencode/models/smollm2";
 const PROMPT: &str = "The quick brown fox";
-const LONG_PROMPT: &str = "The quick brown fox jumps over the lazy dog. \
+pub const LONG_PROMPT: &str = "The quick brown fox jumps over the lazy dog. \
     The capital of France is Paris and the capital of Japan is Tokyo. \
     Water boils at one hundred degrees Celsius at sea level. \
     Two plus two equals four. \

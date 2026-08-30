@@ -41,6 +41,19 @@ use bitllm_runtime::config::ModelConfig;
 use bitllm_runtime::model::Model;
 use bitllm_tensor::{DType, Tensor};
 
+/// Distillation objective distilled against the frozen FP32 teacher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QATLoss {
+    /// Mean-square error over all teacher/student logits. Cheap, but dominated
+    /// by the bulk of low-ranked vocab entries; does not directly raise the
+    /// probability of the teacher's favored tokens.
+    Mse,
+    /// Reverse-KL / soft-target logit distillation. Directly raises the
+    /// probability the student assigns to tokens the teacher favors — the
+    /// perplexity-relevant objective.
+    Kl,
+}
+
 /// Hyperparameters for end-to-end STE-QAT. The quantization config also
 /// selects the deployment format used by [`QATModel::deploy`].
 #[derive(Debug, Clone)]
@@ -52,6 +65,8 @@ pub struct QATConfig {
     pub steps: usize,
     /// Deploy-time quantization (ternary, group size, outlier fraction, W1A8).
     pub quant: QuantConfig,
+    /// Distillation objective (MSE or reverse-KL) against the FP32 teacher.
+    pub loss: QATLoss,
     /// Optional hard clip on latent weight magnitude after each update.
     pub weight_clip: Option<f32>,
     /// Max global gradient norm (L2 across all projection grads). If the norm
@@ -81,6 +96,7 @@ impl Default for QATConfig {
             lr: 0.02,
             steps: 200,
             quant: QuantConfig::ternary(),
+            loss: QATLoss::Mse,
             weight_clip: None,
             grad_clip: None,
             warmup_steps: 0,
@@ -110,6 +126,11 @@ impl QATConfig {
 
     pub fn with_quant(mut self, quant: QuantConfig) -> Self {
         self.quant = quant;
+        self
+    }
+
+    pub fn with_loss(mut self, loss: QATLoss) -> Self {
+        self.loss = loss;
         self
     }
 
@@ -804,10 +825,9 @@ fn forward_backward_window(
     layers: &mut [LayerProj],
     tokens: &[u32],
     teacher: &Tensor,
+    loss_kind: QATLoss,
 ) -> f32 {
     let cfg = &model.config;
-    let t = tokens.len();
-    let v = cfg.vocab_size;
 
     let mut h = model.embedding.forward(tokens);
     let mut saveds = Vec::with_capacity(layers.len());
@@ -817,18 +837,97 @@ fn forward_backward_window(
         h = h_out;
     }
     let (normed, inv_rms_final) = rmsnorm_forward(&h, &model.norm.weight, cfg.norm_eps);
-    let logits = model.lm_head.forward(&normed);
-    let loss = mean_sq_error(&logits, teacher);
+    let mut logits = model.lm_head.forward(&normed);
 
-    let scale = 2.0 / (t * v) as f32;
-    let mut g_logits = logits.sub(teacher).unwrap();
-    g_logits.f32_scale_inplace(scale);
+    let loss = match loss_kind {
+        QATLoss::Mse => {
+            let loss = mean_sq_error(&logits, teacher);
+            mse_grad_inplace(&mut logits, teacher);
+            loss
+        }
+        QATLoss::Kl => kl_div_loss(&mut logits, teacher),
+    };
+
+    // The lost function above has replaced the student logits slice with the
+    // per-position gradient. Backprop that gradient through head and decoder.
+    let g_logits = logits;
     let g_normed = g_logits.dot(&model.lm_head.weight).unwrap();
     let mut g_h = rmsnorm_backward(&h, &model.norm.weight, &g_normed, &inv_rms_final);
     for i in (0..layers.len()).rev() {
         g_h = layer_backward(&mut layers[i], &saveds[i], &g_h, cfg);
     }
     loss
+}
+
+/// In-place MSE gradient `dL/dz = 2(z - t)/(t*v)` for the MSE distillation
+/// loss, matching the original QAT objective.
+fn mse_grad_inplace(g: &mut Tensor, teacher: &Tensor) {
+    let t = g.shape()[0];
+    let v = g.shape()[1];
+    let scale = 2.0 / (t * v) as f32;
+    let ws = g.as_f32_slice_mut();
+    let ts = teacher.as_f32_slice();
+    for (w, &tr) in ws.iter_mut().zip(ts.iter()) {
+        *w = (*w - tr) * scale;
+    }
+}
+
+/// Teacher soft-target distillation loss (reverse KL, logit distillation).
+///
+/// `L = (1/t) Σ_t KL(softmax(teacher_t) ‖ softmax(student_t))`. Unlike raw
+/// logit MSE — which is dominated by the bulk of low-ranked vocab entries —
+/// this directly raises the probability the student assigns to the tokens the
+/// teacher favors, i.e. it targets perplexity. On return `g`'s data is
+/// overwritten in place with the per-position gradient `(p_student - p_teacher)
+/// / t`, a `[t, v]` logits-shaped tensor so the existing backward path is
+/// unchanged. Returns the mean KL over the window.
+fn kl_div_loss(g: &mut Tensor, teacher: &Tensor) -> f32 {
+    let shape = teacher.shape();
+    let v = shape.last().copied().unwrap_or(1);
+    let total: usize = shape.iter().product();
+    let z_student: Vec<f32> = g.as_f32_slice().to_vec();
+    let ts = teacher.as_f32_slice();
+    let t = total / v;
+    let grad = g.as_f32_slice_mut();
+
+    let mut loss = 0.0f32;
+    for row in 0..t {
+        let rs = &z_student[row * v..(row + 1) * v];
+        let rt = &ts[row * v..(row + 1) * v];
+
+        // log p_j = z_j - lse(z).
+        let (_, lse_s) = log_softmax(rs);
+        let (_, lse_t) = log_softmax(rt);
+
+        // Precompute teacher probabilities; reuse for loss and gradient.
+        let mut pt = Vec::with_capacity(v);
+        let mut row_kl = 0.0f64;
+        for j in 0..v {
+            let pj = ((rt[j] as f64) - lse_t).exp();
+            // KL term: p_t·(log p_t - log p_s)
+            row_kl += pj * ((rt[j] as f64 - lse_t) - (rs[j] as f64 - lse_s));
+            pt.push(pj);
+        }
+        loss += row_kl as f32;
+
+        // Gradient wrt student logit z_s[j]: p_s[j] - p_t[j], scaled by 1/t.
+        let grad_row = &mut grad[row * v..(row + 1) * v];
+        for j in 0..v {
+            let ps = ((rs[j] as f64) - lse_s).exp();
+            grad_row[j] = ((ps - pt[j]) as f32) / t as f32;
+        }
+    }
+    loss / t as f32
+}
+
+/// Numerically stable log-softmax. Returns `(lse, lse)` where `log p_j =
+/// z_j - lse(z)`. The single value is returned as a tuple for clarity of the
+/// two call sites that read it as the log-partition.
+fn log_softmax(z: &[f32]) -> (f64, f64) {
+    let max = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = z.iter().map(|&x| ((x - max) as f64).exp()).sum();
+    let lse = max as f64 + sum.ln();
+    (lse, lse)
 }
 
 fn apply_grad(weight: &mut Tensor, grad: &[f32], lr: f32, clip: Option<f32>) {
@@ -908,7 +1007,13 @@ impl QATModel {
             let mut layers = build_layers(&self.model, &self.config.quant);
             let mut total = 0.0f32;
             for (w, teacher) in windows.iter().zip(teachers.iter()) {
-                total += forward_backward_window(&self.model, &mut layers, w, teacher);
+                total += forward_backward_window(
+                    &self.model,
+                    &mut layers,
+                    w,
+                    teacher,
+                    self.config.loss,
+                );
             }
             end = total * inv_n;
             if step == 0 {
@@ -1245,7 +1350,13 @@ mod tests {
         let teacher_logits = teacher.forward(&window);
 
         let mut layers = build_identity_layers(&student);
-        let loss = forward_backward_window(&student, &mut layers, &window, &teacher_logits);
+        let loss = forward_backward_window(
+            &student,
+            &mut layers,
+            &window,
+            &teacher_logits,
+            QATLoss::Mse,
+        );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
         // FD-check gradient entries spanning both layers and attention/FFN.
@@ -1283,6 +1394,87 @@ mod tests {
                 .sum::<f64>()
                 / (t * v) as f64
         };
+        let eps = 1e-2f32;
+        for &(li, pi, idx) in entries {
+            let orig = proj_ref(&layers[li], pi).dequant.get_flat_f32(idx);
+            {
+                let p = proj_mut(&mut layers[li], pi);
+                p.dequant.set_flat_f32(idx, orig + eps);
+            }
+            let l_plus = loss(&layers);
+            {
+                let p = proj_mut(&mut layers[li], pi);
+                p.dequant.set_flat_f32(idx, orig - eps);
+            }
+            let l_minus = loss(&layers);
+            {
+                let p = proj_mut(&mut layers[li], pi);
+                p.dequant.set_flat_f32(idx, orig);
+            }
+            let fd = ((l_plus - l_minus) as f32) / (2.0 * eps);
+            let analytic = proj_ref(&layers[li], pi).grad[idx];
+            assert!(
+                (fd - analytic).abs() / (fd.abs() + 1e-9) < 5e-2,
+                "layer {li} proj {pi} idx {idx}: fd {fd:.6} analytic {analytic:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn kl_backprop_matches_finite_difference() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let mut teacher = random_model(&config, 7);
+        let student = random_model(&config, 13);
+
+        let window: Vec<u32> = (0..20)
+            .map(|i| ((i * 13) % config.vocab_size) as u32)
+            .collect();
+        teacher.clear_cache();
+        let teacher_logits = teacher.forward(&window);
+
+        let mut layers = build_identity_layers(&student);
+        let loss = forward_backward_window(
+            &student,
+            &mut layers,
+            &window,
+            &teacher_logits,
+            QATLoss::Kl,
+        );
+        assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
+
+        let v = config.vocab_size;
+
+        // Soft-target KL reference: L = (1/t) Σ_t KL(softmax(t) ‖ softmax(s)).
+        let loss = |layers: &[LayerProj]| -> f64 {
+            let logits = student_forward(&student, layers, &window);
+            let sl = logits.as_f32_slice();
+            let tl = teacher_logits.as_f32_slice();
+            let t = sl.len() / v;
+            let mut total = 0.0f64;
+            for row in 0..t {
+                let rs = &sl[row * v..(row + 1) * v];
+                let rt = &tl[row * v..(row + 1) * v];
+                let lse_s =
+                    rs.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
+                        + rs.iter()
+                            .map(|&x| ((x - rs.iter().cloned().fold(f32::NEG_INFINITY, f32::max)) as f64).exp())
+                            .sum::<f64>()
+                            .ln();
+                let lse_t =
+                    rt.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
+                        + rt.iter()
+                            .map(|&x| ((x - rt.iter().cloned().fold(f32::NEG_INFINITY, f32::max)) as f64).exp())
+                            .sum::<f64>()
+                            .ln();
+                for j in 0..v {
+                    let pt = ((rt[j] as f64) - lse_t).exp();
+                    total += pt * ((rt[j] as f64 - lse_t) - (rs[j] as f64 - lse_s));
+                }
+            }
+            total / t as f64
+        };
+
+        let entries: &[(usize, usize, usize)] = &[(0, 0, 7), (0, 3, 5), (1, 1, 123), (1, 6, 17)];
         let eps = 1e-2f32;
         for &(li, pi, idx) in entries {
             let orig = proj_ref(&layers[li], pi).dequant.get_flat_f32(idx);

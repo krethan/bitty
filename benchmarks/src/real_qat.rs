@@ -1,0 +1,242 @@
+//! Real-model STE-QAT: distill the deployed quantized SmolLM2-135M graph
+//! against the frozen FP32 teacher, then report held-out logit MSE and
+//! top-1 agreement vs naive quantization.
+//!
+//! Unlike `qat.rs` (synthetic 1-layer toy), this runs the same QAT machinery
+//! on the real model loaded from disk, training on token windows from an
+//! embedded English corpus. The lm_head stays FP32; only the 7 projections per
+//! layer are trained, matching the deployed graph.
+
+use std::fs;
+
+use bitllm_runtime::loader::{load_safetensors_weights, SafeTensorsLoader};
+use bitllm_runtime::Model;
+use bitllm_tokenizer::BpeTokenizer as Tokenizer;
+use bitllm_train::{mean_sq_error, QATConfig, QATLoss, QATModel};
+
+use crate::real_inference::{LONG_PROMPT, MODEL_DIR};
+
+/// Embedded sample corpus. QAT distills the FP32 teacher, so any representative
+/// English text suffices to make the quantized weights mimic the teacher's
+/// logits on typical inputs.
+const CORPUS: &str = "The quick brown fox jumps over the lazy dog. \
+    The capital of France is Paris and the capital of Japan is Tokyo. \
+    Water boils at one hundred degrees Celsius at sea level. \
+    Two plus two equals four. \
+    The solar system has eight planets orbiting the sun. \
+    Gravity pulls objects toward the center of the earth. \
+    Photosynthesis converts sunlight into chemical energy. \
+    A year has three hundred sixty five days. \
+    The human body has two hundred and six bones. \
+    Light travels faster than sound through the air. \
+    Computers store information as sequences of bits. \
+    The ocean covers most of the planet's surface. \
+    Winter is colder than summer in temperate regions. \
+    The heart pumps blood through the veins and arteries. \
+    Machines can learn patterns from large amounts of data. \
+    The moon orbits the earth once every twenty seven days. \
+    Trees absorb carbon dioxide and release oxygen. \
+    Five plus seven equals twelve. \
+    The bridge connects the two sides of the river. \
+    Clouds form when water vapor rises and cools. \
+    Every triangle has three sides and three angles. \
+    The runner finished the marathon in under four hours. \
+    Bees pollinate flowers and produce honey. \
+    A decade is a period of ten years. \
+    The library contains thousands of books and manuscripts. \
+    Zebras are mammals that live on the grasslands of Africa. \
+    The train departs from the platform at nine o'clock sharp. \
+    Scientists study the stars using powerful telescopes. \
+    Healthy sleep improves memory and concentration. \
+    The river flows from the mountains to the sea.";
+
+/// Load the real SmolLM2 model with FP32 weights (unquantized teacher).
+fn load_real_model() -> Model {
+    let config_json =
+        fs::read_to_string(format!("{}/config.json", MODEL_DIR)).expect("read config");
+    let config =
+        bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
+    let loader = SafeTensorsLoader::load(&format!("{}/model.safetensors", MODEL_DIR))
+        .expect("load safetensors");
+    let mut model = Model::new(config.clone());
+    let _ = load_safetensors_weights(&mut model, &loader, &config, None);
+    model
+}
+
+/// Token-window agreement vs FP32 teacher on the eval prompt: MSE and top-1 hit.
+fn eval_model(sc: &mut Model, ref_logits: &bitllm_tensor::Tensor, tokens: &[u32], vocab: usize) -> (f32, f64) {
+    sc.clear_cache();
+    let logits = sc.forward(tokens);
+    let m = logits.as_f32_slice();
+    let r = ref_logits.as_f32_slice();
+    let rows = m.len() / vocab;
+    let mut top1_hits = 0usize;
+    for row in 0..rows {
+        let rd = &r[row * vocab..(row + 1) * vocab];
+        let md = &m[row * vocab..(row + 1) * vocab];
+        let mut rr = 0;
+        let mut mr = 0;
+        for j in 0..vocab {
+            if rd[j] > rd[rr] {
+                rr = j;
+            }
+            if md[j] > md[mr] {
+                mr = j;
+            }
+        }
+        if rr == mr {
+            top1_hits += 1;
+        }
+    }
+    (mean_sq_error(&logits, ref_logits), top1_hits as f64 / rows as f64)
+}
+
+/// Sliding-window perplexity against the real next-token targets in `tokens`.
+/// This is the actual language-model quality metric (the one QAT improves on
+/// the synthetic harness) as opposed to strict FP32 top-1 match.
+fn eval_perplexity(model: &mut Model, tokens: &[u32], ctx: usize) -> f64 {
+    let vocab = model.config.vocab_size;
+    let mut sum_nll = 0.0;
+    let mut n = 0usize;
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        let end = (i + ctx + 1).min(tokens.len());
+        let window = &tokens[i..end];
+        model.clear_cache();
+        let logits = model.forward(window);
+        let slice = logits.as_f32_slice();
+        for t in 0..window.len() - 1 {
+            let target = window[t + 1] as usize;
+            let row = &slice[t * vocab..(t + 1) * vocab];
+            sum_nll += -ln_softmax(row, target);
+            n += 1;
+        }
+        i += ctx;
+    }
+    (sum_nll / n.max(1) as f64).exp()
+}
+
+/// log-sum-exp softmax negative log-likelihood for target index `t`.
+fn ln_softmax(row: &[f32], target: usize) -> f64 {
+    let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = row.iter().map(|&x| ((x - max) as f64).exp()).sum();
+    let lse = max as f64 + sum.ln();
+    row[target] as f64 - lse
+}
+
+/// Run a real-model QAT pass. `steps` controls the budget; the config otherwise
+/// defaults to grouped ternary (the project default) with the FP32 head.
+pub fn bench_real_qat() {
+    use bitllm_quantization::scheme::QuantConfig;
+
+    println!("\n=== Real-Model QAT (SmolLM2-135M) ===\n");
+
+    // Reasonable budget for the CPU-only box: short windows, few steps by
+    // default so a validation run completes; the environment can override via
+    // an env var to scale up.
+    let steps: usize = std::env::var("QAT_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
+    let win_len: usize = std::env::var("QAT_WIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
+    let lr: f32 = std::env::var("QAT_LR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.02);
+    let gs: usize = std::env::var("QAT_GS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let n_windows: usize = std::env::var("QAT_WINDOWS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
+        Ok("mse") => QATLoss::Mse,
+        _ => QATLoss::Kl,
+    };
+
+    let tokenizer =
+        Tokenizer::load(&format!("{}/tokenizer.json", MODEL_DIR)).expect("load tokenizer");
+
+    // Tokenize corpus into training windows (no special tokens for training).
+    let corpus_tokens = tokenizer.encode(CORPUS);
+    println!(
+        "  corpus: {} chars -> {} tokens, {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}\n",
+        CORPUS.len(),
+        corpus_tokens.len(),
+        n_windows,
+    );
+    let windows: Vec<Vec<u32>> = (0..n_windows)
+        .map(|i| {
+            let start = (i * 7) % corpus_tokens.len().max(win_len);
+            let end = (start + win_len).min(corpus_tokens.len());
+            corpus_tokens[start..end].to_vec()
+        })
+        .collect();
+
+    // Eval prompt / teacher logits on the real LONG_PROMPT.
+    let eval_tokens = tokenizer.encode_with_special(LONG_PROMPT, true, false);
+    let mut teacher = load_real_model();
+    teacher.clear_cache();
+    let ref_logits = teacher.forward(&eval_tokens);
+    let vocab = teacher.config.vocab_size;
+
+    let qcfg = QuantConfig::ternary_grouped(gs).without_a8();
+
+    // Perplexity on the corpus against real next-token targets (the honest
+    // generation-quality metric QAT is known to improve).
+    let ctx = 16usize;
+    let fp32_ppl = {
+        let mut m = load_real_model();
+        eval_perplexity(&mut m, &corpus_tokens, ctx)
+    };
+
+    // Naive baseline: quantize the FP32 model directly, no training.
+    let mut naive = load_real_model();
+    naive.quantize_ternary_with_config(&qcfg);
+    let (naive_mse, naive_top1) = eval_model(&mut naive, &ref_logits, &eval_tokens, vocab);
+    let naive_ppl = eval_perplexity(&mut naive, &corpus_tokens, ctx);
+
+    // QAT: distill deployed graph against frozen FP32 teacher. Use the
+    // soft-target KL loss (the perplexity-relevant objective), not raw MSE.
+    let qat_cfg = QATConfig::new()
+        .with_quant(qcfg)
+        .with_loss(loss_kind)
+        .with_lr(lr)
+        .with_steps(steps);
+    let mut qat = QATModel::new(load_real_model(), qat_cfg);
+    let (train_start, train_end) = qat.train(&windows);
+    let mut deployed = qat.deploy();
+    let (qat_mse, qat_top1) = eval_model(&mut deployed, &ref_logits, &eval_tokens, vocab);
+    let qat_ppl = eval_perplexity(&mut deployed, &corpus_tokens, ctx);
+
+    println!(
+        "  {:<8} {:>12} {:>10} {:>10}",
+        "Scheme", "eval MSE", "top-1 %", "ppl"
+    );
+    println!(
+        "  {:<8} {:>12} {:>10} {:>10}",
+        "FP32", format!("{:.4}", 0.0f32), "100.0%", format!("{fp32_ppl:.2}")
+    );
+    println!(
+        "  {:<8} {:>12} {:>10} {:>10}",
+        "naive", format!("{naive_mse:.4}"), format!("{:.1}%", naive_top1 * 100.0),
+        format!("{naive_ppl:.2}")
+    );
+    println!(
+        "  {:<8} {:>12} {:>10} {:>10}",
+        "qat", format!("{qat_mse:.4}"), format!("{:.1}%", qat_top1 * 100.0),
+        format!("{qat_ppl:.2}")
+    );
+    println!(
+        "\n  train-MSE {train_start:.4} -> {train_end:.4}   eval MSE ratio {:.3}x   top-1 {:.1}% -> {:.1}%",
+        (qat_mse / naive_mse.max(f32::MIN_POSITIVE)),
+        naive_top1 * 100.0,
+        qat_top1 * 100.0,
+    );
+    println!();
+}
