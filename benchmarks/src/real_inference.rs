@@ -6,7 +6,7 @@ use std::fs;
 use std::time::Instant;
 
 pub const MODEL_DIR: &str = "/tmp/opencode/models/smollm2";
-const PROMPT: &str = "The quick brown fox";
+pub const PROMPT: &str = "The quick brown fox";
 pub const LONG_PROMPT: &str = "The quick brown fox jumps over the lazy dog. \
     The capital of France is Paris and the capital of Japan is Tokyo. \
     Water boils at one hundred degrees Celsius at sea level. \

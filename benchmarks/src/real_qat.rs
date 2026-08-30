@@ -10,11 +10,11 @@
 use std::fs;
 
 use bitllm_runtime::loader::{load_safetensors_weights, SafeTensorsLoader};
-use bitllm_runtime::Model;
+use bitllm_runtime::{Model, Sampler};
 use bitllm_tokenizer::BpeTokenizer as Tokenizer;
 use bitllm_train::{mean_sq_error, QATConfig, QATLoss, QATModel};
 
-use crate::real_inference::{LONG_PROMPT, MODEL_DIR};
+use crate::real_inference::{LONG_PROMPT, MODEL_DIR, PROMPT};
 
 /// Embedded sample corpus. QAT distills the FP32 teacher, so any representative
 /// English text suffices to make the quantized weights mimic the teacher's
@@ -238,5 +238,30 @@ pub fn bench_real_qat() {
         naive_top1 * 100.0,
         qat_top1 * 100.0,
     );
+
+    // Generation comparison: greedy continuation from a short prompt, so we can
+    // see whether KL-QAT recovers language-like output (not just better metrics).
+    let gen_len = std::env::var("QAT_GEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    let gen_prompt = tokenizer.encode_with_special(PROMPT, true, false);
+    println!("\n  --- Generation (greedy, {:?}, {gen_len} new tokens) ---", PROMPT);
+
+    fn generate(model: &mut Model, tokenizer: &Tokenizer, prompt: &[u32], n: usize) -> String {
+        model.clear_cache();
+        let _ = model.forward(prompt);
+        model.clear_cache();
+        let _ = model.forward(prompt);
+        let gen = model.generate(prompt, n, &Sampler::greedy());
+        tokenizer.decode(&gen).unwrap_or_else(|_| "<decode error>".to_string())
+    }
+
+    let fp32_gen = generate(&mut load_real_model(), &tokenizer, &gen_prompt, gen_len);
+    println!("  FP32   : {:?}", format!("{PROMPT}{fp32_gen}"));
+    let naive_gen = generate(&mut naive, &tokenizer, &gen_prompt, gen_len);
+    println!("  naive  : {:?}", format!("{PROMPT}{naive_gen}"));
+    let qat_gen = generate(&mut deployed, &tokenizer, &gen_prompt, gen_len);
+    println!("  qat    : {:?}", format!("{PROMPT}{qat_gen}"));
     println!();
 }
