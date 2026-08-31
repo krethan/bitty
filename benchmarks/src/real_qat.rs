@@ -16,39 +16,96 @@ use bitllm_train::{mean_sq_error, QATConfig, QATLoss, QATModel};
 
 use crate::real_inference::{LONG_PROMPT, MODEL_DIR, PROMPT};
 
-/// Embedded sample corpus. QAT distills the FP32 teacher, so any representative
+/// Embedded sample corpus. QAT distills the FP32 teacher, so representative
 /// English text suffices to make the quantized weights mimic the teacher's
-/// logits on typical inputs.
-const CORPUS: &str = "The quick brown fox jumps over the lazy dog. \
-    The capital of France is Paris and the capital of Japan is Tokyo. \
-    Water boils at one hundred degrees Celsius at sea level. \
-    Two plus two equals four. \
-    The solar system has eight planets orbiting the sun. \
-    Gravity pulls objects toward the center of the earth. \
-    Photosynthesis converts sunlight into chemical energy. \
-    A year has three hundred sixty five days. \
-    The human body has two hundred and six bones. \
-    Light travels faster than sound through the air. \
-    Computers store information as sequences of bits. \
-    The ocean covers most of the planet's surface. \
-    Winter is colder than summer in temperate regions. \
-    The heart pumps blood through the veins and arteries. \
-    Machines can learn patterns from large amounts of data. \
-    The moon orbits the earth once every twenty seven days. \
-    Trees absorb carbon dioxide and release oxygen. \
-    Five plus seven equals twelve. \
-    The bridge connects the two sides of the river. \
-    Clouds form when water vapor rises and cools. \
-    Every triangle has three sides and three angles. \
-    The runner finished the marathon in under four hours. \
-    Bees pollinate flowers and produce honey. \
-    A decade is a period of ten years. \
-    The library contains thousands of books and manuscripts. \
-    Zebras are mammals that live on the grasslands of Africa. \
-    The train departs from the platform at nine o'clock sharp. \
-    Scientists study the stars using powerful telescopes. \
-    Healthy sleep improves memory and concentration. \
-    The river flows from the mountains to the sea.";
+/// logits on typical inputs. Longer = more diverse training windows per step.
+const CORPUS: &str = "\
+The quick brown fox jumps over the lazy dog in the meadow near the old farmhouse.
+The capital of France is Paris and the capital of Japan is Tokyo; both cities are
+famous for their cuisine and historic architecture. Water boils at one hundred
+degrees Celsius at sea level, but it boils at a lower temperature on high
+mountains because the air pressure is lower there. Two plus two equals four, and
+three times three equals nine, so arithmetic mirrors the structure of logic.
+The solar system has eight planets orbiting the sun, and Earth is the third
+planet from the sun, sitting in the habitable zone where temperatures permit
+liquid water on the surface. Gravity pulls objects toward the center of the
+earth, so an apple released from a branch falls straight down to the ground
+below the tree. Photosynthesis converts sunlight into chemical energy within
+the green leaves of plants, releasing oxygen as a byproduct that animals need
+to breathe. A year has three hundred sixty five days, divided into twelve
+months, and every fourth year we add one day in February to keep the calendar
+aligned with the orbit of the earth around the sun. The human body has two
+hundred and six bones and more than six hundred muscles that work together to
+produce movement and support. Light travels faster than sound through the air,
+which is why you see lightning before you hear the thunder from a distant
+storm. Computers store information as sequences of bits, each bit being either
+a zero or a one, and combine billions of these bits to represent text, images,
+and sound. The ocean covers most of the planet's surface, and its depths teem
+with marine life that scientists are only beginning to catalog and understand.
+Winter is colder than summer in temperate regions because the axis of the earth
+is tilted, so sunlight strikes the northern hemisphere at a lower angle during
+the coldest months. The heart pumps blood through the veins and arteries,
+delivering oxygen to every cell in the body before returning to the lungs for
+a fresh supply of air. Machines can learn patterns from large amounts of data,
+recognizing objects in images and predicting the next word in a sentence.
+The moon orbits the earth once every twenty seven days, and its gravity pulls
+on the oceans to create the tides that rise and fall along every coastline.
+Trees absorb carbon dioxide from the air and release oxygen, which is why
+forests are often called the lungs of the planet. Five plus seven equals
+twelve, and the sum of the angles in any triangle is always one hundred and
+eighty degrees. The bridge connects the two sides of the river, allowing cars
+and trains to cross safely between the towns on opposite banks. Clouds form
+when warm water vapor rises into the cooler air and condenses into tiny
+droplets that gather into visible masses in the sky. Every triangle has three
+sides and three angles, and a square has four equal sides that meet at right
+angles. The runner finished the marathon in under four hours, crossing the
+finish line to the cheers of the crowd that had lined the course all morning.
+Bees pollinate flowers and produce honey, storing the sweet substance in wax
+combs inside their hives to feed the colony through the winter months.
+A decade is a period of ten years, and a century is one hundred years, so the
+twenty first century began in the year two thousand. The library contains
+thousands of books and manuscripts, arranged by subject along tall wooden
+shelves that reach toward the high ceiling. Zebras are mammals that live on
+the grasslands of Africa, where their stripes help them blend into the tall
+grass and confuse predators. The train departs from the platform at nine
+o'clock sharp, and passengers must arrive at least twenty minutes early to
+find their seats and stow their luggage. Scientists study the stars using
+powerful telescopes that gather faint light from distant galaxies and reveal
+the structure of the universe. Healthy sleep improves memory and
+concentration, so students who rest well often perform better on their exams
+than those who stay up late studying. The river flows from the mountains to
+the sea, cutting a deep valley through the countryside over thousands of
+years of constant erosion. Reading builds vocabulary and opens the door to new
+ideas, so children who read widely tend to write well and think clearly.
+The bakery opens at six every morning, filling the street with the warm scent
+of fresh bread and cinnamon rolls. Astronauts train for years before a space
+mission, practicing underwater to simulate the weightless conditions they
+will experience in orbit. The musician played a gentle melody on the piano,
+and the audience listened in silence until the final note faded away.
+Farmers plant seeds in the spring and harvest the ripe crops in the autumn,
+depending on steady rainfall through the summer months. The painter mixed blue
+and yellow to make green, then added white to soften the shade into a pale
+pastel tone. A healthy diet includes fruits and vegetables, whole grains,
+and lean protein, eaten in balanced portions throughout the day. The clock
+ticked on the wall as the afternoon light slanted across the wooden floor.
+Telephones connect people across great distances, letting a grandparent in
+one country speak with a grandchild in another. The carpenter measured the
+wood twice before cutting, because the old saying holds that you should
+measure twice and cut once. Rain fell steadily through the night, and by
+morning the streets glistened and the garden was refreshed. The baker kneaded
+the dough by hand, folding it again and again until it became smooth and
+elastic. Ships sail across the ocean carrying goods and passengers between
+distant ports on every continent. The teacher explained the problem slowly,
+drawing a diagram on the board to help the students see the solution clearly.
+Muscles grow stronger with regular exercise, adapting to the demands placed
+on them during training. The telescope revealed a band of colorful clouds
+across the face of the planet Jupiter, a world far larger than our own.
+The child asked a question about the sky, and the parent pointed to the moon
+and explained that astronauts had walked there long ago. Fresh water flows
+from springs and rivers into lakes and oceans, completing a cycle that never
+truly ends. The clock struck midnight and the new year began with a burst of
+fireworks above the harbor. Autumn leaves turn bright shades of red, orange,
+and gold before they drift to the ground in the cool wind.";
 
 /// Load the real SmolLM2 model with FP32 weights (unquantized teacher).
 fn load_real_model() -> Model {
@@ -153,7 +210,7 @@ pub fn bench_real_qat() {
     let n_windows: usize = std::env::var("QAT_WINDOWS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(8);
     let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
         Ok("mse") => QATLoss::Mse,
         _ => QATLoss::Kl,
@@ -170,13 +227,24 @@ pub fn bench_real_qat() {
         corpus_tokens.len(),
         n_windows,
     );
-    let windows: Vec<Vec<u32>> = (0..n_windows)
-        .map(|i| {
-            let start = (i * 7) % corpus_tokens.len().max(win_len);
-            let end = (start + win_len).min(corpus_tokens.len());
-            corpus_tokens[start..end].to_vec()
-        })
-        .collect();
+    let windows: Vec<Vec<u32>> = {
+        let n = n_windows.max(1);
+        let avail = corpus_tokens.len().saturating_sub(win_len);
+        // Spread windows evenly across the corpus; fall back to wrapping if the
+        // corpus is too short for n non-overlapping windows.
+        let stride = if n > 0 && avail >= n * win_len {
+            avail / n
+        } else {
+            7
+        };
+        (0..n)
+            .map(|i| {
+                let start = (i * stride) % corpus_tokens.len().max(win_len);
+                let end = (start + win_len).min(corpus_tokens.len());
+                corpus_tokens[start..end].to_vec()
+            })
+            .collect()
+    };
 
     // Eval prompt / teacher logits on the real LONG_PROMPT.
     let eval_tokens = tokenizer.encode_with_special(LONG_PROMPT, true, false);
