@@ -219,29 +219,46 @@ pub fn bench_real_qat() {
     let tokenizer =
         Tokenizer::load(&format!("{}/tokenizer.json", MODEL_DIR)).expect("load tokenizer");
 
-    // Tokenize corpus into training windows (no special tokens for training).
-    let corpus_tokens = tokenizer.encode(CORPUS);
+    // Load the training corpus: a plain-text file via QAT_CORPUS (preferred for
+    // real scale), else fall back to the embedded sample.
+    let corpus_text = match std::env::var("QAT_CORPUS") {
+        Ok(path) => fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("failed to read corpus file {path}: {e}")
+        }),
+        Err(_) => CORPUS.to_string(),
+    };
+    let corpus_tokens = tokenizer.encode(&corpus_text);
+    // Held-out slice for perplexity eval: never overlap the training windows.
+    let eval_len: usize = std::env::var("QAT_EVAL_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let eval_len = eval_len.min(corpus_tokens.len());
+    let ppl_tokens: Vec<u32> = corpus_tokens[..eval_len].to_vec();
+    let train_scope = &corpus_tokens[eval_len..];
+
     println!(
-        "  corpus: {} chars -> {} tokens, {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}\n",
-        CORPUS.len(),
+        "  corpus: {} chars -> {} tokens (eval held-out {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}\n",
+        corpus_text.len(),
         corpus_tokens.len(),
+        eval_len,
         n_windows,
     );
     let windows: Vec<Vec<u32>> = {
         let n = n_windows.max(1);
-        let avail = corpus_tokens.len().saturating_sub(win_len);
-        // Spread windows evenly across the corpus; fall back to wrapping if the
-        // corpus is too short for n non-overlapping windows.
-        let stride = if n > 0 && avail >= n * win_len {
+        let avail = train_scope.len().saturating_sub(win_len);
+        // Spread windows evenly across the (post-eval) corpus; wrap only if
+        // there isn't room for n non-overlapping windows.
+        let stride = if avail >= n * win_len {
             avail / n
         } else {
             7
         };
         (0..n)
             .map(|i| {
-                let start = (i * stride) % corpus_tokens.len().max(win_len);
-                let end = (start + win_len).min(corpus_tokens.len());
-                corpus_tokens[start..end].to_vec()
+                let start = (i * stride) % train_scope.len().max(win_len);
+                let end = (start + win_len).min(train_scope.len());
+                train_scope[start..end].to_vec()
             })
             .collect()
     };
@@ -260,14 +277,14 @@ pub fn bench_real_qat() {
     let ctx = 16usize;
     let fp32_ppl = {
         let mut m = load_real_model();
-        eval_perplexity(&mut m, &corpus_tokens, ctx)
+        eval_perplexity(&mut m, &ppl_tokens, ctx)
     };
 
     // Naive baseline: quantize the FP32 model directly, no training.
     let mut naive = load_real_model();
     naive.quantize_ternary_with_config(&qcfg);
     let (naive_mse, naive_top1) = eval_model(&mut naive, &ref_logits, &eval_tokens, vocab);
-    let naive_ppl = eval_perplexity(&mut naive, &corpus_tokens, ctx);
+    let naive_ppl = eval_perplexity(&mut naive, &ppl_tokens, ctx);
 
     // QAT: distill deployed graph against frozen FP32 teacher. Use the
     // soft-target KL loss (the perplexity-relevant objective), not raw MSE.
@@ -280,7 +297,7 @@ pub fn bench_real_qat() {
     let (train_start, train_end) = qat.train(&windows);
     let mut deployed = qat.deploy();
     let (qat_mse, qat_top1) = eval_model(&mut deployed, &ref_logits, &eval_tokens, vocab);
-    let qat_ppl = eval_perplexity(&mut deployed, &corpus_tokens, ctx);
+    let qat_ppl = eval_perplexity(&mut deployed, &ppl_tokens, ctx);
 
     println!(
         "  {:<8} {:>12} {:>10} {:>10}",
