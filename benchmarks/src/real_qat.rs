@@ -211,6 +211,18 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
+    let grad_clip: Option<f32> = std::env::var("QAT_GRAD_CLIP")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let patience: usize = std::env::var("QAT_PATIENCE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0); // 0 = disabled
+    let min_delta: f32 = std::env::var("QAT_MIN_DELTA")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1e-4);
+    let eval_early: bool = std::env::var("QAT_EARLY").as_deref() == Ok("1");
     let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
         Ok("mse") => QATLoss::Mse,
         _ => QATLoss::Kl,
@@ -288,11 +300,22 @@ pub fn bench_real_qat() {
 
     // QAT: distill deployed graph against frozen FP32 teacher. Use the
     // soft-target KL loss (the perplexity-relevant objective), not raw MSE.
-    let qat_cfg = QATConfig::new()
+    let mut qat_cfg = QATConfig::new()
         .with_quant(qcfg)
         .with_loss(loss_kind)
         .with_lr(lr)
         .with_steps(steps);
+    if let Some(c) = grad_clip {
+        qat_cfg = qat_cfg.with_grad_clip(c);
+    }
+    if eval_early {
+        // Early-stop on the held-out ppl slice (already separated from the
+        // training windows), so a long run stops once it stops improving.
+        qat_cfg = qat_cfg
+            .with_eval_window(ppl_tokens.clone())
+            .with_patience(patience)
+            .with_min_delta(min_delta);
+    }
     let mut qat = QATModel::new(load_real_model(), qat_cfg);
     let (train_start, train_end) = qat.train(&windows);
     let mut deployed = qat.deploy();
