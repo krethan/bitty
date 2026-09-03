@@ -393,6 +393,9 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     if qtensor.config.scheme == crate::scheme::QuantScheme::Binary {
         return binary_dequantize(qtensor);
     }
+    if qtensor.config.scheme == crate::scheme::QuantScheme::Q4 {
+        return crate::q4::q4_dequantize(qtensor);
+    }
     let n = qtensor.num_elements();
     let k = if qtensor.shape.len() >= 2 {
         qtensor.shape[1]

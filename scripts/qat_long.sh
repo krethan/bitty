@@ -34,6 +34,10 @@ WINDOWS="${QAT_WINDOWS:-8}"
 WIN_LEN="${QAT_WIN:-32}"
 LR="${QAT_LR:-0.02}"
 GS="${QAT_GS:-64}"
+# Weight precision in bits: 2 = ternary (default), 4 = Q4 (4-bit grouped).
+# Q4 gives 8x compression and ~5x lower naive ppl than ternary at the same
+# group size, trading compression for fidelity.
+BITS="${QAT_BITS:-2}"
 LOSS="${QAT_LOSS:-kl}"
 EVAL_LEN="${QAT_EVAL_LEN:-512}"
 
@@ -73,7 +77,7 @@ cargo build --release -p bitllm-benchmarks --bin run_benchmarks
 
 echo "=== Real-model KL-QAT long run ==="
 echo "  corpus : $CORPUS_FILE"
-echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY"
+echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS"
 echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE"
 echo "  start  : $(date)"
 
@@ -83,6 +87,7 @@ QAT_WINDOWS="$WINDOWS" \
 QAT_WIN="$WIN_LEN" \
 QAT_LR="$LR" \
 QAT_GS="$GS" \
+QAT_BITS="$BITS" \
 QAT_LOSS="$LOSS" \
 QAT_EVAL_LEN="$EVAL_LEN" \
 QAT_A8="$A8" \

@@ -1,4 +1,4 @@
-use crate::scheme::{QuantConfig, QuantizedTensor};
+use crate::scheme::{QuantConfig, QuantScheme, QuantizedTensor};
 use rayon::prelude::*;
 
 /// Adds back the exact values of outlier channels (see [`OutlierMap`]).
@@ -1803,6 +1803,197 @@ pub fn fused_ternary_matmul_gather(
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
+// ---------------------------------------------------------------------------
+// 4-bit (Q4) matmul kernels
+// ---------------------------------------------------------------------------
+
+/// Dispatch the 4-bit grouped matmul. With `QuantScheme::Q4`, 2 weights are
+/// packed per byte (low nibble = first, high = second), each 4-bit
+/// (magnitude 0..7, sign in bit 3), with per-group scales.
+pub fn fused_q4_matmul(
+    input: &[f32],
+    weight: &QuantizedTensor,
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    assert_eq!(
+        weight.config.scheme,
+        QuantScheme::Q4,
+        "fused_q4_matmul called with scheme {:?}",
+        weight.config.scheme
+    );
+    fused_q4_matmul_grouped_aligned(input, weight, out, m, k, n);
+}
+
+/// Decode a 4-bit nibble to a signed integer level.
+#[inline(always)]
+fn q4_from_nibble(v: u8) -> i32 {
+    let mag = (v & 0x07) as i32;
+    if mag == 0 || v & 0x08 == 0 {
+        mag
+    } else {
+        -mag
+    }
+}
+
+/// Build a 256-entry f32 byte-LUT for a pair of inputs. Entry `b` is the dot
+/// product of the two 4-bit weights packed in byte `b` with `x[0], x[1]`.
+#[inline]
+fn build_lut_q4_f32(x: &[f32; 2]) -> [f32; 256] {
+    let mut decode = [0.0f32; 16];
+    for v in 0..16u8 {
+        decode[v as usize] = q4_from_nibble(v) as f32;
+    }
+    let mut t = [0.0f32; 256];
+    for b in 0..256u16 {
+        let w0 = decode[(b & 0x0F) as usize];
+        let w1 = decode[((b >> 4) & 0x0F) as usize];
+        t[b as usize] = w0 * x[0] + w1 * x[1];
+    }
+    t
+}
+
+/// Build a 256-entry i32 byte-LUT for a pair of int8 inputs.
+#[inline]
+fn build_lut_q4_i32(xq: &[i32; 2]) -> [i32; 256] {
+    let mut decode = [0i32; 16];
+    for v in 0..16u8 {
+        decode[v as usize] = q4_from_nibble(v);
+    }
+    let mut t = [0i32; 256];
+    for b in 0..256u16 {
+        let w0 = decode[(b & 0x0F) as usize];
+        let w1 = decode[((b >> 4) & 0x0F) as usize];
+        t[b as usize] = w0 * xq[0] + w1 * xq[1];
+    }
+    t
+}
+
+/// Grouped 4-bit matmul with chunk-major packed layout.
+///
+/// Processes 2 weights per byte using a 256-entry LUT per input pair.
+/// Recomputes the LUT at each group boundary when the scale changes.
+fn fused_q4_matmul_grouped_aligned(
+    input: &[f32],
+    weight: &QuantizedTensor,
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    let gs = weight.config.group_size;
+    let data = &weight.data;
+    let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
+
+    for v in out.iter_mut() {
+        *v = 0.0;
+    }
+
+    for g in 0..num_groups {
+        let scale = weight.scales[g];
+        let col_start = g * gs;
+        let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
+        // Number of 2-wide input groups (each maps to one packed byte).
+        let group_pairs = (col_end - col_start) / 2;
+
+        for i in 0..m {
+            let in_row = &input[i * k..i * k + k];
+            let out_row = &mut out[i * n..i * n + n];
+
+            // Precompute LUTs for each input pair in this group.
+            let mut luts = Vec::with_capacity(group_pairs);
+            for p in 0..group_pairs {
+                let col = col_start + p * 2;
+                let lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
+                luts.push(lut);
+            }
+
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for (p, lut) in luts.iter().enumerate() {
+                    let byte = data[((col_start + p * 2) / 2) * n + j];
+                    acc += lut[byte as usize];
+                }
+                out_row[j] += acc * scale;
+            }
+        }
+    }
+
+    apply_outlier_correction(out, input, weight, m, k, n, None, None);
+}
+
+/// Q4 grouped matmul with int8-quantized activations (A8 path).
+pub fn fused_q4_int8_matmul(
+    input: &[f32],
+    weight: &QuantizedTensor,
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    assert_eq!(weight.config.scheme, QuantScheme::Q4);
+
+    // Quantize input activations to int8 (per-token absmax).
+    let mut act_scales = Vec::with_capacity(m);
+    let mut input_q = Vec::with_capacity(m * k);
+    for i in 0..m {
+        let row = &input[i * k..i * k + k];
+        let mut absmax = 0.0f32;
+        for &v in row {
+            if v.abs() > absmax {
+                absmax = v.abs();
+            }
+        }
+        let act_scale = if absmax == 0.0 { 1.0 } else { 127.0 / absmax };
+        act_scales.push(act_scale);
+        for &v in row {
+            input_q.push((v * act_scale).round().clamp(-127.0, 127.0) as i32);
+        }
+    }
+
+    let gs = weight.config.group_size;
+    let data = &weight.data;
+    let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
+
+    for v in out.iter_mut() {
+        *v = 0.0;
+    }
+
+    for i in 0..m {
+        let xq = &input_q[i * k..i * k + k];
+        let out_row = &mut out[i * n..i * n + n];
+        let act_scale = act_scales[i];
+
+        for g in 0..num_groups {
+            let scale = weight.scales[g];
+            let col_start = g * gs;
+            let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
+            let group_pairs = (col_end - col_start) / 2;
+
+            // LUT for each pair of int8 activations in this group.
+            let mut luts = Vec::with_capacity(group_pairs);
+            for p in 0..group_pairs {
+                let col = col_start + p * 2;
+                let lut = build_lut_q4_i32(&[xq[col], xq[col + 1]]);
+                luts.push(lut);
+            }
+
+            for j in 0..n {
+                let mut acc = 0i32;
+                for (p, lut) in luts.iter().enumerate() {
+                    let byte = data[((col_start + p * 2) / 2) * n + j];
+                    acc += lut[byte as usize];
+                }
+                out_row[j] += acc as f32 * (scale / act_scale);
+            }
+        }
+    }
+
+    apply_outlier_correction(out, input, weight, m, k, n, None, None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2988,6 +3179,98 @@ mod tests {
                 "roundtrip mismatch at {i}: got {} expected {}",
                 deq[i],
                 expected
+            );
+        }
+    }
+
+    /// Reference 4-bit grouped matmul: dequantize the packed weights then do a
+    /// plain float dot product per output element.
+    fn q4_matmul_ref(
+        input: &[f32],
+        weight: &QuantizedTensor,
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        let deq = crate::q4::q4_dequantize(weight);
+        let deq_slice = deq.as_f32_slice();
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0f32;
+                for t in 0..k {
+                    sum += input[i * k + t] * deq_slice[j * k + t];
+                }
+                out[i * n + j] = sum;
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_q4_matmul_matches_reference() {
+        let sizes = vec![
+            (8, 4, 2),
+            (32, 16, 4),
+            (64, 32, 3),
+            (128, 64, 2),
+        ];
+        for &(m, k, n) in &sizes {
+            let gs = (k / 2).max(2);
+            let weight_data: Vec<f32> = (0..n * k)
+                .map(|i| (i as f32 - (n * k / 2) as f32) / (n * k) as f32 * 7.0)
+                .collect();
+            let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+            let wq = crate::q4::quantize_q4_grouped(&w_tensor, gs);
+
+            let input_data: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 3 % 17) as f32 - 8.0) / 8.0)
+                .collect();
+
+            let mut out_fast = vec![0.0f32; m * n];
+            let mut out_ref = vec![0.0f32; m * n];
+            fused_q4_matmul(&input_data, &wq, &mut out_fast, m, k, n);
+            q4_matmul_ref(&input_data, &wq, &mut out_ref, m, k, n);
+
+            for idx in 0..m * n {
+                assert!(
+                    (out_fast[idx] - out_ref[idx]).abs() < 1e-3,
+                    "f32 path mismatch ({m},{k},{n}) idx {idx}: got {} ref {}",
+                    out_fast[idx],
+                    out_ref[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_q4_int8_matmul_matches_reference() {
+        let m = 4;
+        let k = 64;
+        let n = 8;
+        let gs = 32;
+        let weight_data: Vec<f32> = (0..n * k)
+            .map(|i| (i as f32 - (n * k / 2) as f32) / (n * k) as f32 * 7.0)
+            .collect();
+        let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+        let wq = crate::q4::quantize_q4_grouped(&w_tensor, gs);
+
+        let input_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7 % 31) as f32 - 15.0) / 15.0)
+            .collect();
+
+        let mut out_fast = vec![0.0f32; m * n];
+        let mut out_ref = vec![0.0f32; m * n];
+        fused_q4_int8_matmul(&input_data, &wq, &mut out_fast, m, k, n);
+        q4_matmul_ref(&input_data, &wq, &mut out_ref, m, k, n);
+
+        // The int8 activation path introduces some rounding error.
+        for idx in 0..m * n {
+            let denom = out_ref[idx].abs().max(1.0);
+            assert!(
+                ((out_fast[idx] - out_ref[idx]).abs() / denom) < 0.05,
+                "int8 path mismatch idx {idx}: got {} ref {}",
+                out_fast[idx],
+                out_ref[idx]
             );
         }
     }

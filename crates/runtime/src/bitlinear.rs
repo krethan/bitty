@@ -3,10 +3,10 @@ use bitllm_quantization::QuantConfig;
 use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
-    binary_quantize, binary_quantize_per_neuron, fused_binary_matmul,
-    fused_ternary_int8_matmul, fused_ternary_matmul, quantize_grouped_with_outliers,
-    quantize_per_neuron_with_threshold, quantize_with_outliers,
-    quantize_with_outliers_and_threshold,
+    binary_quantize, binary_quantize_per_neuron, fused_binary_matmul, fused_q4_int8_matmul,
+    fused_q4_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
+    quantize_grouped_with_outliers, quantize_per_neuron_with_threshold,
+    quantize_q4_grouped, quantize_with_outliers, quantize_with_outliers_and_threshold,
 };
 use bitllm_tensor::{DType, Tensor};
 
@@ -30,12 +30,16 @@ impl BitLinear {
     /// config's `outlier_frac` (top-fraction of weights kept exact) and
     /// `group_size` (per-group scale if > 0). Activations default to W1A8.
     pub fn quantize(weight: &Tensor, config: &QuantConfig) -> Self {
-        let weight_q = if config.scheme == QuantScheme::Binary {
-            binary_quantize(weight)
-        } else if config.group_size > 0 {
-            quantize_grouped_with_outliers(weight, config.outlier_frac, config.group_size)
-        } else {
-            quantize_with_outliers(weight, config.outlier_frac)
+        let weight_q = match config.scheme {
+            QuantScheme::Binary => binary_quantize(weight),
+            QuantScheme::Q4 => quantize_q4_grouped(weight, config.group_size),
+            QuantScheme::Ternary => {
+                if config.group_size > 0 {
+                    quantize_grouped_with_outliers(weight, config.outlier_frac, config.group_size)
+                } else {
+                    quantize_with_outliers(weight, config.outlier_frac)
+                }
+            }
         };
         let n = weight_q.shape[0];
         let scale_vec = if weight_q.scales.len() == 1 {
@@ -69,18 +73,26 @@ impl BitLinear {
     /// Like [`from_linear`], honoring the config's outlier fraction and
     /// group size.
     pub fn from_linear_with_config(linear: &Linear, config: &QuantConfig) -> Self {
-        let weight_q = if config.scheme == QuantScheme::Binary {
-            binary_quantize(&linear.weight)
-        } else if config.group_size > 0 {
-            quantize_grouped_with_outliers(&linear.weight, config.outlier_frac, config.group_size)
-        } else if config.zero_threshold > 0.0 {
-            quantize_with_outliers_and_threshold(
-                &linear.weight,
-                config.outlier_frac,
-                config.zero_threshold,
-            )
-        } else {
-            quantize_with_outliers(&linear.weight, config.outlier_frac)
+        let weight_q = match config.scheme {
+            QuantScheme::Binary => binary_quantize(&linear.weight),
+            QuantScheme::Q4 => quantize_q4_grouped(&linear.weight, config.group_size),
+            QuantScheme::Ternary => {
+                if config.group_size > 0 {
+                    quantize_grouped_with_outliers(
+                        &linear.weight,
+                        config.outlier_frac,
+                        config.group_size,
+                    )
+                } else if config.zero_threshold > 0.0 {
+                    quantize_with_outliers_and_threshold(
+                        &linear.weight,
+                        config.outlier_frac,
+                        config.zero_threshold,
+                    )
+                } else {
+                    quantize_with_outliers(&linear.weight, config.outlier_frac)
+                }
+            }
         };
         let n = weight_q.shape[0];
         let scale_vec = if weight_q.scales.len() == 1 {
@@ -103,14 +115,16 @@ impl BitLinear {
     /// variation. Adds negligible runtime cost: the ternary dot is accumulated
     /// un-scaled and each neuron is multiplied by its scale once at the end.
     pub fn from_linear_per_neuron(linear: &Linear, config: &QuantConfig) -> Self {
-        let weight_q = if config.scheme == QuantScheme::Binary {
-            binary_quantize_per_neuron(&linear.weight)
-        } else {
-            quantize_per_neuron_with_threshold(
+        let weight_q = match config.scheme {
+            QuantScheme::Binary => binary_quantize_per_neuron(&linear.weight),
+            // Q4 uses per-group scales (per-neuron not implemented for Q4);
+            // fall back to grouped so kernels stay consistent.
+            QuantScheme::Q4 => quantize_q4_grouped(&linear.weight, config.group_size),
+            QuantScheme::Ternary => quantize_per_neuron_with_threshold(
                 &linear.weight,
                 config.outlier_frac,
                 config.zero_threshold,
-            )
+            ),
         };
         let scale_vec = Tensor::from_slice(&weight_q.scales, &[weight_q.scales.len()]);
         Self {
@@ -131,18 +145,33 @@ impl BitLinear {
         let mut result = Tensor::zeros(&[m, n], DType::F32);
         let out_slice = result.as_f32_slice_mut();
 
-        // Binary scheme check comes first: 1-bit data must never be
-        // interpreted as 2-bit ternary by the a8/f32 kernels.
-        if self.weight_q.config.scheme == QuantScheme::Binary {
-            fused_binary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
-        } else if self.a8 {
-            fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
-            if let Some(ref bias) = self.bias {
-                result.add_assign(bias).unwrap();
+        // Scheme dispatch: each quantization format has its own kernel.
+        match self.weight_q.config.scheme {
+            QuantScheme::Binary => {
+                fused_binary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
             }
-            return result;
-        } else {
-            fused_ternary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+            QuantScheme::Q4 => {
+                if self.a8 {
+                    fused_q4_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                    if let Some(ref bias) = self.bias {
+                        result.add_assign(bias).unwrap();
+                    }
+                    return result;
+                } else {
+                    fused_q4_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                }
+            }
+            QuantScheme::Ternary => {
+                if self.a8 {
+                    fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                    if let Some(ref bias) = self.bias {
+                        result.add_assign(bias).unwrap();
+                    }
+                    return result;
+                } else {
+                    fused_ternary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                }
+            }
         }
 
         if let Some(ref bias) = self.bias {

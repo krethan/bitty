@@ -207,6 +207,15 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
+    // Mixed-precision (outlier) fraction: the top `QAT_OUTLIER` fraction of
+    // weights per projection are kept at exact f32, the rest ternary. This is
+    // the existing kernel-level mixed-precision lever — with the pipeline now
+    // proven healthy (identity QAT), outliers inside training directly test
+    // whether raising per-weight precision past ternary clears the plateau.
+    let outlier: f64 = std::env::var("QAT_OUTLIER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
     let n_windows: usize = std::env::var("QAT_WINDOWS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -241,6 +250,13 @@ pub fn bench_real_qat() {
     // pipeline itself can recover coherent language, vs. the ternary
     // bit-width being the ceiling.
     let identity: bool = std::env::var("QAT_IDENTITY").as_deref() == Ok("1");
+    // Weight precision: QAT_BITS=4 selects the 4-bit (Q4) scheme; the default
+    // is 2-bit ternary. The Q4 kernel/packing is exercised by both the student
+    // forward and the deploy-time `BitLinear`.
+    let bits: usize = std::env::var("QAT_BITS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
     let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
         Ok("mse") => QATLoss::Mse,
         _ => QATLoss::Kl,
@@ -300,7 +316,11 @@ pub fn bench_real_qat() {
     let ref_logits = teacher.forward(&eval_tokens);
     let vocab = teacher.config.vocab_size;
 
-    let mut qcfg = QuantConfig::ternary_grouped(gs);
+    let mut qcfg = if bits == 4 {
+        QuantConfig::q4_grouped(gs)
+    } else {
+        QuantConfig::ternary_grouped_with_outliers(outlier, gs)
+    };
     if !a8 {
         qcfg = qcfg.without_a8();
     }

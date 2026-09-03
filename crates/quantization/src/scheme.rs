@@ -6,6 +6,9 @@ use std::mem::size_of;
 pub enum QuantScheme {
     Ternary,
     Binary,
+    /// 4-bit symmetric quantization: per-group scale, 16 weight levels
+    /// (-7..=-1 exclusive of zero, -7..7), 2 weights per byte.
+    Q4,
 }
 
 impl QuantScheme {
@@ -13,6 +16,7 @@ impl QuantScheme {
         match self {
             QuantScheme::Ternary => DType::Ternary,
             QuantScheme::Binary => DType::Binary,
+            QuantScheme::Q4 => DType::F32,
         }
     }
 }
@@ -122,6 +126,32 @@ impl QuantConfig {
         self.with_a8(false)
     }
 
+    /// 4-bit symmetric quantization with group-wise scales.
+    /// Weights are clipped to [-7, 7] (symmetric int4, no zero: zero_threshold
+    /// controls which weights get snapped to zero) and packed 2 per byte.
+    /// Gives 8:1 raw compression vs FP32 — halfway between ternary and full
+    /// precision.
+    pub fn q4_grouped(group_size: usize) -> Self {
+        Self {
+            scheme: QuantScheme::Q4,
+            outlier_frac: 0.0,
+            group_size,
+            a8: true,
+            zero_threshold: 0.0,
+        }
+    }
+
+    /// 4-bit with a custom zero-state threshold.
+    pub fn q4_grouped_with_threshold(group_size: usize, zero_threshold: f32) -> Self {
+        Self {
+            scheme: QuantScheme::Q4,
+            outlier_frac: 0.0,
+            group_size,
+            a8: true,
+            zero_threshold,
+        }
+    }
+
     /// 1-bit binary quantization (sign only, BitNet b1-style).
     /// Gives 32:1 raw compression vs FP32 and maximum XNOR+popcount throughput.
     pub fn binary() -> Self {
@@ -143,6 +173,7 @@ impl QuantConfig {
         match self.scheme {
             QuantScheme::Ternary => 16.0,
             QuantScheme::Binary => 32.0,
+            QuantScheme::Q4 => 8.0,
         }
     }
 }
