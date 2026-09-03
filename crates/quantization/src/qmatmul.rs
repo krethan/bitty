@@ -1879,7 +1879,7 @@ fn fused_q4_matmul_grouped_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    m: usize,
+    _m: usize,
     k: usize,
     n: usize,
 ) {
@@ -1887,41 +1887,42 @@ fn fused_q4_matmul_grouped_aligned(
     let data = &weight.data;
     let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
 
-    for v in out.iter_mut() {
-        *v = 0.0;
-    }
+    input
+        .par_chunks(k)
+        .zip(out.par_chunks_mut(n))
+        .for_each(|(in_row, out_row)| {
+            let mut acc = vec![0.0f32; n];
+            for g in 0..num_groups {
+                let scale = weight.scales[g];
+                let col_start = g * gs;
+                let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
+                let group_pairs = (col_end - col_start) / 2;
 
-    for g in 0..num_groups {
-        let scale = weight.scales[g];
-        let col_start = g * gs;
-        let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
-        // Number of 2-wide input groups (each maps to one packed byte).
-        let group_pairs = (col_end - col_start) / 2;
-
-        for i in 0..m {
-            let in_row = &input[i * k..i * k + k];
-            let out_row = &mut out[i * n..i * n + n];
-
-            // Precompute LUTs for each input pair in this group.
-            let mut luts = Vec::with_capacity(group_pairs);
-            for p in 0..group_pairs {
-                let col = col_start + p * 2;
-                let lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
-                luts.push(lut);
-            }
-
-            for j in 0..n {
-                let mut acc = 0.0f32;
-                for (p, lut) in luts.iter().enumerate() {
-                    let byte = data[((col_start + p * 2) / 2) * n + j];
-                    acc += lut[byte as usize];
+                let mut luts = Vec::with_capacity(group_pairs);
+                for p in 0..group_pairs {
+                    let col = col_start + p * 2;
+                    let mut lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
+                    if scale != 1.0 {
+                        for v in lut.iter_mut() {
+                            *v *= scale;
+                        }
+                    }
+                    luts.push(lut);
                 }
-                out_row[j] += acc * scale;
-            }
-        }
-    }
 
-    apply_outlier_correction(out, input, weight, m, k, n, None, None);
+                for j in 0..n {
+                    let mut gacc = 0.0f32;
+                    for (p, lut) in luts.iter().enumerate() {
+                        let byte = data[((col_start + p * 2) / 2) * n + j];
+                        gacc += lut[byte as usize];
+                    }
+                    acc[j] += gacc;
+                }
+            }
+            out_row.copy_from_slice(&acc);
+        });
+
+    apply_outlier_correction(out, input, weight, _m, k, n, None, None);
 }
 
 /// Q4 grouped matmul with int8-quantized activations (A8 path).
@@ -1961,37 +1962,41 @@ pub fn fused_q4_int8_matmul(
         *v = 0.0;
     }
 
-    for i in 0..m {
-        let xq = &input_q[i * k..i * k + k];
-        let out_row = &mut out[i * n..i * n + n];
-        let act_scale = act_scales[i];
+    // Parallelize over output rows.
+    let _m = m;
+    input_q
+        .par_chunks(k)
+        .zip(out.par_chunks_mut(n))
+        .enumerate()
+        .for_each(|(i, (xq, out_row))| {
+            let act_scale = act_scales[i];
 
-        for g in 0..num_groups {
-            let scale = weight.scales[g];
-            let col_start = g * gs;
-            let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
-            let group_pairs = (col_end - col_start) / 2;
+            for g in 0..num_groups {
+                let scale = weight.scales[g];
+                let col_start = g * gs;
+                let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
+                let group_pairs = (col_end - col_start) / 2;
 
-            // LUT for each pair of int8 activations in this group.
-            let mut luts = Vec::with_capacity(group_pairs);
-            for p in 0..group_pairs {
-                let col = col_start + p * 2;
-                let lut = build_lut_q4_i32(&[xq[col], xq[col + 1]]);
-                luts.push(lut);
-            }
-
-            for j in 0..n {
-                let mut acc = 0i32;
-                for (p, lut) in luts.iter().enumerate() {
-                    let byte = data[((col_start + p * 2) / 2) * n + j];
-                    acc += lut[byte as usize];
+                // LUT for each pair of int8 activations in this group.
+                let mut luts = Vec::with_capacity(group_pairs);
+                for p in 0..group_pairs {
+                    let col = col_start + p * 2;
+                    let lut = build_lut_q4_i32(&[xq[col], xq[col + 1]]);
+                    luts.push(lut);
                 }
-                out_row[j] += acc as f32 * (scale / act_scale);
-            }
-        }
-    }
 
-    apply_outlier_correction(out, input, weight, m, k, n, None, None);
+                for j in 0..n {
+                    let mut acc = 0i32;
+                    for (p, lut) in luts.iter().enumerate() {
+                        let byte = data[((col_start + p * 2) / 2) * n + j];
+                        acc += lut[byte as usize];
+                    }
+                    out_row[j] += acc as f32 * (scale / act_scale);
+                }
+            }
+        });
+
+    apply_outlier_correction(out, input, weight, _m, k, n, None, None);
 }
 
 #[cfg(test)]
