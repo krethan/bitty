@@ -29,19 +29,39 @@ cd "$REPO_ROOT"
 CORPUS_FILE="${QAT_CORPUS:-/tmp/opencode/corpus/corpus_clean.txt}"
 
 # Training budget / hyperparameters (env-overridable).
-STEPS="${QAT_STEPS:-3000}"
-WINDOWS="${QAT_WINDOWS:-16}"
-WIN_LEN="${QAT_WIN:-64}"
+STEPS="${QAT_STEPS:-1200}"
+WINDOWS="${QAT_WINDOWS:-8}"
+WIN_LEN="${QAT_WIN:-32}"
 LR="${QAT_LR:-0.02}"
 GS="${QAT_GS:-64}"
 LOSS="${QAT_LOSS:-kl}"
 EVAL_LEN="${QAT_EVAL_LEN:-512}"
 
-# Stability knobs for long runs.
-GRAD_CLIP="${QAT_GRAD_CLIP:-1.0}"
+# Joint ternary + INT8 activation training: enables A8 in the QAT forward
+# pass so the student learns to compensate for activation quantization error.
+A8="${QAT_A8:-1}"
+
+# Full-precision diagnostic: QAT_IDENTITY=1 trains the student with NO
+# quantization (identity linear), isolating pipeline health from bit-width.
+# If full-precision QAT recovers language but ternary does not, the ternary
+# bit-width is the ceiling (not the training procedure).
+IDENTITY="${QAT_IDENTITY:-0}"
+
+# Grad clip: DISABLED by default. The success runs used no clip; with large
+# batches (summed gradient norm ~ several thousand), a global clip of 1.0
+# shrinks every update to ~zero and starves training. Set QAT_GRAD_CLIP to a
+# HIGH value (e.g. 100) only if you see divergence.
+GRAD_CLIP="${QAT_GRAD_CLIP:-}"
+
+# Early stopping on the held-out eval (patience = steps with no improvement).
 PATIENCE="${QAT_PATIENCE:-200}"
 MIN_DELTA="${QAT_MIN_DELTA:-1e-4}"
 EARLY="${QAT_EARLY:-1}"
+
+# LR schedule: warmup steps (linear 0 -> lr) + optional cosine decay to 0.
+# A warmup + cosine anneal can push training past the constant-LR plateau.
+WARMUP="${QAT_WARMUP:-0}"
+COSINE="${QAT_COSINE:-0}"
 
 if [[ ! -f "$CORPUS_FILE" ]]; then
     echo "error: corpus not found at $CORPUS_FILE (set QAT_CORPUS)" >&2
@@ -53,8 +73,8 @@ cargo build --release -p bitllm-benchmarks --bin run_benchmarks
 
 echo "=== Real-model KL-QAT long run ==="
 echo "  corpus : $CORPUS_FILE"
-echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS"
-echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA"
+echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY"
+echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE"
 echo "  start  : $(date)"
 
 QAT_CORPUS="$CORPUS_FILE" \
@@ -65,10 +85,14 @@ QAT_LR="$LR" \
 QAT_GS="$GS" \
 QAT_LOSS="$LOSS" \
 QAT_EVAL_LEN="$EVAL_LEN" \
+QAT_A8="$A8" \
+QAT_IDENTITY="$IDENTITY" \
 QAT_GRAD_CLIP="$GRAD_CLIP" \
 QAT_PATIENCE="$PATIENCE" \
 QAT_MIN_DELTA="$MIN_DELTA" \
 QAT_EARLY="$EARLY" \
+QAT_WARMUP="$WARMUP" \
+QAT_COSINE="$COSINE" \
 ./target/release/run_benchmarks real-qat
 
 echo "  done   : $(date)"

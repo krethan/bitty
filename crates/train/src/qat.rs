@@ -67,6 +67,11 @@ pub struct QATConfig {
     pub quant: QuantConfig,
     /// Distillation objective (MSE or reverse-KL) against the FP32 teacher.
     pub loss: QATLoss,
+    /// When true the student is NOT quantized: every projection is a full-precision
+    /// identity linear (x·Wᵀ, W = latent weight). This is a diagnostic knob — if
+    /// full-precision QAT also fails to recover coherent generation, the pipeline /
+    /// training procedure is the culprit rather than the ternary bit-width.
+    pub identity: bool,
     /// Optional hard clip on latent weight magnitude after each update.
     pub weight_clip: Option<f32>,
     /// Max global gradient norm (L2 across all projection grads). If the norm
@@ -97,6 +102,7 @@ impl Default for QATConfig {
             steps: 200,
             quant: QuantConfig::ternary(),
             loss: QATLoss::Mse,
+            identity: false,
             weight_clip: None,
             grad_clip: None,
             warmup_steps: 0,
@@ -131,6 +137,11 @@ impl QATConfig {
 
     pub fn with_loss(mut self, loss: QATLoss) -> Self {
         self.loss = loss;
+        self
+    }
+
+    pub fn with_identity(mut self, identity: bool) -> Self {
+        self.identity = identity;
         self
     }
 
@@ -230,7 +241,6 @@ fn quantized_projection(weight: &Tensor, config: &QuantConfig) -> QProjection {
     }
 }
 
-#[cfg(test)]
 fn identity_projection(weight: &Tensor) -> QProjection {
     let lin = BitLinear::quantize(weight, &QuantConfig::ternary().without_a8());
     let dequant = weight.clone();
@@ -288,21 +298,30 @@ struct SavedLayer {
     activated: Tensor,
 }
 
-fn build_layers(model: &Model, quant: &QuantConfig) -> Vec<LayerProj> {
+fn build_layers(model: &Model, quant: &QuantConfig, identity: bool) -> Vec<LayerProj> {
     model
         .layers
         .iter()
-        .map(|l| LayerProj {
-            q: quantized_projection(&l.attention.q_proj.weight, quant),
-            k: quantized_projection(&l.attention.k_proj.weight, quant),
-            v: quantized_projection(&l.attention.v_proj.weight, quant),
-            o: quantized_projection(&l.attention.o_proj.weight, quant),
-            up: quantized_projection(&l.ffn_up.weight, quant),
-            gate: quantized_projection(&l.ffn_gate.weight, quant),
-            down: quantized_projection(&l.ffn_down.weight, quant),
-            attn_norm_w: l.attn_norm.weight.clone(),
-            ffn_norm_w: l.ffn_norm.weight.clone(),
-            eps: model.config.norm_eps,
+        .map(|l| {
+            let proj = |w: &Tensor| {
+                if identity {
+                    identity_projection(w)
+                } else {
+                    quantized_projection(w, quant)
+                }
+            };
+            LayerProj {
+                q: proj(&l.attention.q_proj.weight),
+                k: proj(&l.attention.k_proj.weight),
+                v: proj(&l.attention.v_proj.weight),
+                o: proj(&l.attention.o_proj.weight),
+                up: proj(&l.ffn_up.weight),
+                gate: proj(&l.ffn_gate.weight),
+                down: proj(&l.ffn_down.weight),
+                attn_norm_w: l.attn_norm.weight.clone(),
+                ffn_norm_w: l.ffn_norm.weight.clone(),
+                eps: model.config.norm_eps,
+            }
         })
         .collect()
 }
@@ -943,8 +962,8 @@ fn apply_grad(weight: &mut Tensor, grad: &[f32], lr: f32, clip: Option<f32>) {
 
 /// Evaluate MSE on a held-out window (forward pass only, no gradient accumulation).
 /// Used for early stopping.
-fn eval_mse_on_window(model: &Model, quant: &QuantConfig, window: &[u32], teacher: &Tensor) -> f32 {
-    let layers = build_layers(model, quant);
+fn eval_mse_on_window(model: &Model, quant: &QuantConfig, window: &[u32], teacher: &Tensor, identity: bool) -> f32 {
+    let layers = build_layers(model, quant, identity);
     let cfg = &model.config;
 
     let mut h = model.embedding.forward(window);
@@ -1004,7 +1023,7 @@ impl QATModel {
         let mut patience_counter = 0usize;
 
         for step in 0..self.config.steps {
-            let mut layers = build_layers(&self.model, &self.config.quant);
+            let mut layers = build_layers(&self.model, &self.config.quant, self.config.identity);
             let mut total = 0.0f32;
             for (w, teacher) in windows.iter().zip(teachers.iter()) {
                 total += forward_backward_window(
@@ -1126,7 +1145,7 @@ impl QATModel {
             // Early stopping check
             if let (Some(eval_window), Some(teacher)) = (&self.config.eval_window, &eval_teacher) {
                 let eval_mse =
-                    eval_mse_on_window(&self.model, &self.config.quant, eval_window, teacher);
+                    eval_mse_on_window(&self.model, &self.config.quant, eval_window, teacher, self.config.identity);
 
                 if eval_mse < best_eval_mse - self.config.min_delta {
                     best_eval_mse = eval_mse;
@@ -1145,7 +1164,9 @@ impl QATModel {
     /// Deploy: quantize the fine-tuned latent weights with the training config
     /// and return the inference-ready model (embedding/norms/head stay FP32).
     pub fn deploy(mut self) -> Model {
-        self.model.quantize_ternary_with_config(&self.config.quant);
+        if !self.config.identity {
+            self.model.quantize_ternary_with_config(&self.config.quant);
+        }
         self.model
     }
 }
@@ -1327,7 +1348,7 @@ mod tests {
 
         // Graph: quantize the projections of an identical unquantized model.
         let model = random_model(&config, 21);
-        let layers = build_layers(&model, &QuantConfig::ternary().without_a8());
+        let layers = build_layers(&model, &QuantConfig::ternary().without_a8(), false);
         let graph_logits = student_forward(&model, &layers, &window);
 
         let mse = mean_sq_error(&graph_logits, &deployed_logits);

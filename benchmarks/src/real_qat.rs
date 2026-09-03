@@ -223,6 +223,24 @@ pub fn bench_real_qat() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1e-4);
     let eval_early: bool = std::env::var("QAT_EARLY").as_deref() == Ok("1");
+    // LR schedule: warmup steps (linear 0 -> lr) + optional cosine decay to 0.
+    // A warmup + cosine anneal can push training past the constant-LR plateau.
+    let warmup: usize = std::env::var("QAT_WARMUP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let cosine: bool = std::env::var("QAT_COSINE").as_deref() == Ok("1");
+    // Joint ternary + INT8 activation training: when enabled (default), both
+    // weights and activations are quantized during the forward pass, so the
+    // student learns to compensate for quantization error in both.  The
+    // backward uses STE (straight-through estimator) through the INT8
+    // quantization, which is already the case in `layer_backward`.
+    let a8: bool = std::env::var("QAT_A8").as_deref() != Ok("0");
+    // Full-precision diagnostic: when enabled, the student learns with NO
+    // quantization at all (identity linear). Isolates whether the KL-QAT
+    // pipeline itself can recover coherent language, vs. the ternary
+    // bit-width being the ceiling.
+    let identity: bool = std::env::var("QAT_IDENTITY").as_deref() == Ok("1");
     let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
         Ok("mse") => QATLoss::Mse,
         _ => QATLoss::Kl,
@@ -282,7 +300,10 @@ pub fn bench_real_qat() {
     let ref_logits = teacher.forward(&eval_tokens);
     let vocab = teacher.config.vocab_size;
 
-    let qcfg = QuantConfig::ternary_grouped(gs).without_a8();
+    let mut qcfg = QuantConfig::ternary_grouped(gs);
+    if !a8 {
+        qcfg = qcfg.without_a8();
+    }
 
     // Perplexity on the corpus against real next-token targets (the honest
     // generation-quality metric QAT is known to improve).
@@ -292,9 +313,12 @@ pub fn bench_real_qat() {
         eval_perplexity(&mut m, &ppl_tokens, ctx)
     };
 
-    // Naive baseline: quantize the FP32 model directly, no training.
+    // Naive baseline: quantize the FP32 model directly, no training. In
+    // identity (diagnostic) mode there is no quantization, so naive == FP32.
     let mut naive = load_real_model();
-    naive.quantize_ternary_with_config(&qcfg);
+    if !identity {
+        naive.quantize_ternary_with_config(&qcfg);
+    }
     let (naive_mse, naive_top1) = eval_model(&mut naive, &ref_logits, &eval_tokens, vocab);
     let naive_ppl = eval_perplexity(&mut naive, &ppl_tokens, ctx);
 
@@ -304,7 +328,14 @@ pub fn bench_real_qat() {
         .with_quant(qcfg)
         .with_loss(loss_kind)
         .with_lr(lr)
-        .with_steps(steps);
+        .with_steps(steps)
+        .with_identity(identity);
+    if warmup > 0 {
+        qat_cfg = qat_cfg.with_warmup(warmup);
+    }
+    if cosine {
+        qat_cfg = qat_cfg.with_cosine_decay(true);
+    }
     if let Some(c) = grad_clip {
         qat_cfg = qat_cfg.with_grad_clip(c);
     }
