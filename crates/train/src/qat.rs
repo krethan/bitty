@@ -82,6 +82,12 @@ pub struct QATConfig {
     pub warmup_steps: usize,
     /// If true, apply cosine LR decay from `lr` to 0 after warmup.
     pub cosine_decay: bool,
+    /// If set, restrict the distillation loss to the teacher's top-`k` most
+    /// probable tokens per position (masking out the long tail). `None` uses
+    /// the full vocabulary. This can help because for a 49K-vocab head the
+    /// loss is otherwise dominated by the low-ranked bulk, which contributes
+    /// little to top-1 agreement or generation quality.
+    pub top_k: Option<usize>,
     /// If set, evaluate on this window each step for early stopping. Training
     /// stops if MSE hasn't improved by `min_delta` for `patience` consecutive
     /// steps.
@@ -107,6 +113,7 @@ impl Default for QATConfig {
             grad_clip: None,
             warmup_steps: 0,
             cosine_decay: false,
+            top_k: None,
             eval_window: None,
             patience: 10,
             min_delta: 1e-4,
@@ -162,6 +169,11 @@ impl QATConfig {
 
     pub fn with_cosine_decay(mut self, enabled: bool) -> Self {
         self.cosine_decay = enabled;
+        self
+    }
+
+    pub fn with_top_k(mut self, k: usize) -> Self {
+        self.top_k = Some(k);
         self
     }
 
@@ -845,6 +857,7 @@ fn forward_backward_window(
     tokens: &[u32],
     teacher: &Tensor,
     loss_kind: QATLoss,
+    top_k: Option<usize>,
 ) -> f32 {
     let cfg = &model.config;
 
@@ -859,12 +872,8 @@ fn forward_backward_window(
     let mut logits = model.lm_head.forward(&normed);
 
     let loss = match loss_kind {
-        QATLoss::Mse => {
-            let loss = mean_sq_error(&logits, teacher);
-            mse_grad_inplace(&mut logits, teacher);
-            loss
-        }
-        QATLoss::Kl => kl_div_loss(&mut logits, teacher),
+        QATLoss::Mse => mse_grad_inplace(&mut logits, teacher, top_k),
+        QATLoss::Kl => kl_div_loss(&mut logits, teacher, top_k),
     };
 
     // The lost function above has replaced the student logits slice with the
@@ -879,15 +888,46 @@ fn forward_backward_window(
 }
 
 /// In-place MSE gradient `dL/dz = 2(z - t)/(t*v)` for the MSE distillation
-/// loss, matching the original QAT objective.
-fn mse_grad_inplace(g: &mut Tensor, teacher: &Tensor) {
+/// loss, matching the original QAT objective. If `top_k` is set, only the
+/// teacher's top-`k` tokens per position are penalized — the remaining logits
+/// receive zero gradient.
+fn mse_grad_inplace(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>) -> f32 {
     let t = g.shape()[0];
     let v = g.shape()[1];
-    let scale = 2.0 / (t * v) as f32;
+    let denom = if let Some(k) = top_k { (t * k) as f32 } else { (t * v) as f32 };
+    let scale = 2.0 / denom;
     let ws = g.as_f32_slice_mut();
     let ts = teacher.as_f32_slice();
-    for (w, &tr) in ws.iter_mut().zip(ts.iter()) {
-        *w = (*w - tr) * scale;
+    let mut loss = 0.0f32;
+    for row in 0..t {
+        let wrow = &mut ws[row * v..(row + 1) * v];
+        let trow = &ts[row * v..(row + 1) * v];
+        match top_k {
+            Some(k) => {
+                let mut idx: Vec<usize> = (0..v).collect();
+                let kk = k.max(1).min(v);
+                idx.select_nth_unstable_by(kk - 1, |&a, &b| trow[b].total_cmp(&trow[a]));
+                for &j in idx.iter().take(kk) {
+                    let d = wrow[j] - trow[j];
+                    loss += d * d;
+                    wrow[j] = d * scale;
+                }
+                for &j in idx.iter().skip(kk) {
+                    wrow[j] = 0.0;
+                }
+            }
+            None => {
+                for (w, &tr) in wrow.iter_mut().zip(trow.iter()) {
+                    let d = *w - tr;
+                    loss += d * d;
+                    *w = d * scale;
+                }
+            }
+        }
+    }
+    match top_k {
+        Some(k) => loss / (t * k) as f32,
+        None => loss / (t * v) as f32,
     }
 }
 
@@ -896,11 +936,14 @@ fn mse_grad_inplace(g: &mut Tensor, teacher: &Tensor) {
 /// `L = (1/t) Σ_t KL(softmax(teacher_t) ‖ softmax(student_t))`. Unlike raw
 /// logit MSE — which is dominated by the bulk of low-ranked vocab entries —
 /// this directly raises the probability the student assigns to the tokens the
-/// teacher favors, i.e. it targets perplexity. On return `g`'s data is
-/// overwritten in place with the per-position gradient `(p_student - p_teacher)
-/// / t`, a `[t, v]` logits-shaped tensor so the existing backward path is
-/// unchanged. Returns the mean KL over the window.
-fn kl_div_loss(g: &mut Tensor, teacher: &Tensor) -> f32 {
+/// teacher favors, i.e. it targets perplexity. If `top_k` is set, both
+/// distributions are restricted and re-normalized to the teacher's top-`k`
+/// tokens per position (the long tail contributes nothing to the loss or
+/// gradient). On return `g`'s data is overwritten in place with the
+/// per-position gradient `(p_student - p_teacher) / t`, a `[t, v]` logits-shaped
+/// tensor so the existing backward path is unchanged. Returns the mean KL over
+/// the window.
+fn kl_div_loss(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>) -> f32 {
     let shape = teacher.shape();
     let v = shape.last().copied().unwrap_or(1);
     let total: usize = shape.iter().product();
@@ -918,23 +961,58 @@ fn kl_div_loss(g: &mut Tensor, teacher: &Tensor) -> f32 {
         let (_, lse_s) = log_softmax(rs);
         let (_, lse_t) = log_softmax(rt);
 
-        // Precompute teacher probabilities; reuse for loss and gradient.
+        // Teacher probabilities across the full vocab.
         let mut pt = Vec::with_capacity(v);
+        for &zj in rt.iter() {
+            pt.push(((zj as f64) - lse_t).exp());
+        }
+
+        // Restrict to the teacher's top-k tokens if configured. Use a partial
+        // selection (O(v)) rather than a full sort so the per-position cost on
+        // a 49K vocab stays flat.
+        let restrict: Vec<usize> = match top_k {
+            Some(k) => {
+                let mut idx: Vec<usize> = (0..v).collect();
+                let kk = k.max(1).min(v);
+                idx.select_nth_unstable_by(kk - 1, |&a, &b| rt[b].total_cmp(&rt[a]));
+                idx.truncate(kk);
+                idx
+            }
+            None => (0..v).collect(),
+        };
+
+        // Renormalize student probs within the restricted set.
+        let mut norm_ps = 0.0f64;
+        for &j in &restrict {
+            norm_ps += ((rs[j] as f64) - lse_s).exp();
+        }
+        let mut norm_pt = 0.0f64;
+        for &j in &restrict {
+            norm_pt += pt[j];
+        }
+
         let mut row_kl = 0.0f64;
-        for j in 0..v {
-            let pj = ((rt[j] as f64) - lse_t).exp();
+        for &j in &restrict {
+            let pt_j = pt[j] / norm_pt;
+            let ps_j = ((rs[j] as f64) - lse_s).exp() / norm_ps;
             // KL term: p_t·(log p_t - log p_s)
-            row_kl += pj * ((rt[j] as f64 - lse_t) - (rs[j] as f64 - lse_s));
-            pt.push(pj);
+            row_kl += pt_j * (pt_j.ln() - ps_j.ln());
+            // Gradient wrt student logit z_s[j]: p_s[j] - p_t[j], scaled by 1/t.
+            grad[row * v + j] = ((ps_j - pt_j) as f32) / t as f32;
+        }
+        if top_k.is_some() {
+            let mut mask = vec![0.0f32; v];
+            for &j in &restrict {
+                mask[j] = 1.0;
+            }
+            let grow = &mut grad[row * v..(row + 1) * v];
+            for (gj, &m) in grow.iter_mut().zip(mask.iter()) {
+                if m == 0.0 {
+                    *gj = 0.0;
+                }
+            }
         }
         loss += row_kl as f32;
-
-        // Gradient wrt student logit z_s[j]: p_s[j] - p_t[j], scaled by 1/t.
-        let grad_row = &mut grad[row * v..(row + 1) * v];
-        for j in 0..v {
-            let ps = ((rs[j] as f64) - lse_s).exp();
-            grad_row[j] = ((ps - pt[j]) as f32) / t as f32;
-        }
     }
     loss / t as f32
 }
@@ -1032,6 +1110,7 @@ impl QATModel {
                     w,
                     teacher,
                     self.config.loss,
+                    self.config.top_k,
                 );
             }
             end = total * inv_n;
@@ -1377,6 +1456,7 @@ mod tests {
             &window,
             &teacher_logits,
             QATLoss::Mse,
+            None,
         );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
@@ -1460,6 +1540,7 @@ mod tests {
             &window,
             &teacher_logits,
             QATLoss::Kl,
+            None,
         );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
@@ -1520,6 +1601,47 @@ mod tests {
                 "layer {li} proj {pi} idx {idx}: fd {fd:.6} analytic {analytic:.6}"
             );
         }
+    }
+
+    #[test]
+    fn topk_kl_loss_gradient_zeroes_long_tail() {
+        // A small vocab, single position. The teacher strongly favors a few
+        // tokens; the top-k ECD must confine the loss & gradient to them.
+        let (t, v, k) = (1usize, 32usize, 3usize);
+        let teacher_data: Vec<f32> = (0..v)
+            .map(|i| ((i as f32).sin() * 4.0) + (i as f32 * 0.13))
+            .collect();
+        let teacher = tensor2d(&teacher_data, t, v);
+        let mut student_data: Vec<f32> = teacher_data
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| x + ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        student_data[0] += 3.0; // push one late-token error into the tail
+
+        // ECD with top-k must zero the gradient on the long tail.
+        let mut top = tensor2d(&student_data, t, v);
+        kl_div_loss(&mut top, &teacher, Some(k));
+        let top_g = top.as_f32_slice();
+        let top_nonzero = top_g.iter().filter(|&&g| g.abs() > 1e-6).count();
+        assert!(
+            top_nonzero <= k,
+            "top-k grad should touch <= {k} entries, got {top_nonzero}"
+        );
+
+        // Full-vocab ECD must produce more nonzero entries than top-k (the
+        // distribution has mass spread well past the top-k).
+        let mut full = tensor2d(&student_data, t, v);
+        kl_div_loss(&mut full, &teacher, None);
+        let full_nonzero = full
+            .as_f32_slice()
+            .iter()
+            .filter(|&&g| g.abs() > 1e-6)
+            .count();
+        assert!(
+            top_nonzero < full_nonzero,
+            "top-k should sparsify gradients ({top_nonzero} vs {full_nonzero})"
+        );
     }
 
     #[test]

@@ -261,6 +261,12 @@ pub fn bench_real_qat() {
         Ok("mse") => QATLoss::Mse,
         _ => QATLoss::Kl,
     };
+    // Restrict the distillation loss to the teacher's top-K tokens per
+    // position (masking out the low-ranked long tail). 0 = full vocab.
+    let top_k: usize = std::env::var("QAT_TOP_K")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     let tokenizer =
         Tokenizer::load(&format!("{}/tokenizer.json", MODEL_DIR)).expect("load tokenizer");
@@ -350,6 +356,9 @@ pub fn bench_real_qat() {
         .with_lr(lr)
         .with_steps(steps)
         .with_identity(identity);
+    if top_k > 0 {
+        qat_cfg = qat_cfg.with_top_k(top_k);
+    }
     if warmup > 0 {
         qat_cfg = qat_cfg.with_warmup(warmup);
     }

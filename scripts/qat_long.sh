@@ -67,6 +67,10 @@ EARLY="${QAT_EARLY:-1}"
 WARMUP="${QAT_WARMUP:-0}"
 COSINE="${QAT_COSINE:-0}"
 
+# Top-k distillation: restrict the loss/gradient to the teacher's top-K tokens
+# per position, masking the low-ranked long tail. 0 = full vocab (default).
+TOP_K="${QAT_TOP_K:-0}"
+
 if [[ ! -f "$CORPUS_FILE" ]]; then
     echo "error: corpus not found at $CORPUS_FILE (set QAT_CORPUS)" >&2
     exit 1
@@ -77,7 +81,7 @@ cargo build --release -p bitllm-benchmarks --bin run_benchmarks
 
 echo "=== Real-model KL-QAT long run ==="
 echo "  corpus : $CORPUS_FILE"
-echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS"
+echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K"
 echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE"
 echo "  start  : $(date)"
 
