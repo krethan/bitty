@@ -259,8 +259,15 @@ pub fn bench_real_qat() {
         .unwrap_or(2);
     let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
         Ok("mse") => QATLoss::Mse,
+        Ok("margin") => QATLoss::Margin,
         _ => QATLoss::Kl,
     };
+    // Hinge margin for [[QATLoss::Margin]] (required logit gap for the
+    // teacher's argmax to outrank all competitors before the loss is zero).
+    let margin: f32 = std::env::var("QAT_MARGIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
     // Restrict the distillation loss to the teacher's top-K tokens per
     // position (masking out the low-ranked long tail). 0 = full vocab.
     let top_k: usize = std::env::var("QAT_TOP_K")
@@ -361,6 +368,7 @@ pub fn bench_real_qat() {
     let mut qat_cfg = QATConfig::new()
         .with_quant(qcfg)
         .with_loss(loss_kind)
+        .with_margin(margin)
         .with_lr(lr)
         .with_steps(steps)
         .with_identity(identity);

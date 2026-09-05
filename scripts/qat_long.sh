@@ -71,6 +71,10 @@ COSINE="${QAT_COSINE:-0}"
 # per position, masking the low-ranked long tail. 0 = full vocab (default).
 TOP_K="${QAT_TOP_K:-0}"
 
+# Hinge margin for the argmax-margin loss (QAT_LOSS=margin): required logit gap
+# for the teacher's top-1 token to outrank every competitor before loss is zero.
+MARGIN="${QAT_MARGIN:-1.0}"
+
 # Resample a fresh batch of windows from the corpus every step instead of
 # reusing one fixed small set (the fix for under-training on ~256 tokens).
 RESAMPLE="${QAT_RESAMPLE:-0}"
@@ -88,7 +92,7 @@ cargo build --release -p bitllm-benchmarks --bin run_benchmarks
 
 echo "=== Real-model KL-QAT long run ==="
 echo "  corpus : $CORPUS_FILE"
-echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K resample=$RESAMPLE"
+echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K resample=$RESAMPLE margin=$MARGIN"
 echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE log=$LOG_INTERVAL"
 echo "  start  : $(date)"
 
@@ -112,6 +116,7 @@ QAT_COSINE="$COSINE" \
 QAT_TOP_K="$TOP_K" \
 QAT_RESAMPLE="$RESAMPLE" \
 QAT_LOG_INTERVAL="$LOG_INTERVAL" \
+QAT_MARGIN="$MARGIN" \
 ./target/release/run_benchmarks real-qat
 
 echo "  done   : $(date)"

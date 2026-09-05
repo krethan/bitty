@@ -52,6 +52,13 @@ pub enum QATLoss {
     /// probability the student assigns to tokens the teacher favors — the
     /// perplexity-relevant objective.
     Kl,
+    /// Argmax-margin hinge loss that directly targets top-1 agreement. The
+    /// loss is positive only when the student's logit for the teacher's
+    /// argmax token fails to outrank every other logit by `margin`:
+    /// `L = (1/t) Σ_t max(0, margin - (z_s[argmax_t] - max_{j≠argmax_t} z_s[j]))`.
+    /// Gradient pushes the teacher's top token up and the current offending
+    /// argmax down, attacking the top-1 ceiling that MSE/KL cannot move.
+    Margin,
 }
 
 /// Hyperparameters for end-to-end STE-QAT. The quantization config also
@@ -88,6 +95,11 @@ pub struct QATConfig {
     /// loss is otherwise dominated by the low-ranked bulk, which contributes
     /// little to top-1 agreement or generation quality.
     pub top_k: Option<usize>,
+    /// Required gap (in logits) between the teacher's top-1 token and all other
+    /// student logits for the [`QATLoss::Margin`] loss to be zero. Larger values
+    /// demand more confidence; too large can over-train. Ignored unless
+    /// `loss == QATLoss::Margin`.
+    pub margin: f32,
     /// When `Some`, training does NOT reuse the fixed `windows[]` every step:
     /// each step draws a fresh batch of windows (same count / length) randomly
     /// from this token corpus, so the model sees the corpus's diversity
@@ -124,6 +136,7 @@ impl Default for QATConfig {
             warmup_steps: 0,
             cosine_decay: false,
             top_k: None,
+            margin: 1.0,
             resample_corpus: None,
             log_interval: None,
             eval_window: None,
@@ -186,6 +199,11 @@ impl QATConfig {
 
     pub fn with_top_k(mut self, k: usize) -> Self {
         self.top_k = Some(k);
+        self
+    }
+
+    pub fn with_margin(mut self, margin: f32) -> Self {
+        self.margin = margin;
         self
     }
 
@@ -880,6 +898,7 @@ fn forward_backward_window(
     teacher: &Tensor,
     loss_kind: QATLoss,
     top_k: Option<usize>,
+    margin: f32,
 ) -> f32 {
     let cfg = &model.config;
 
@@ -896,6 +915,7 @@ fn forward_backward_window(
     let loss = match loss_kind {
         QATLoss::Mse => mse_grad_inplace(&mut logits, teacher, top_k),
         QATLoss::Kl => kl_div_loss(&mut logits, teacher, top_k),
+        QATLoss::Margin => margin_grad_inplace(&mut logits, teacher, top_k, margin),
     };
 
     // The lost function above has replaced the student logits slice with the
@@ -951,6 +971,90 @@ fn mse_grad_inplace(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>) -> f
         Some(k) => loss / (t * k) as f32,
         None => loss / (t * v) as f32,
     }
+}
+
+/// Argmax-margin hinge loss that directly targets top-1 agreement — the metric
+/// full-vocab MSE and KL both failed to move. For each position, let `a_t` be
+/// the teacher's argmax token. The student pays
+/// `max(0, margin - (z_s[a_t] - max_{j≠a_t} z_s[j]))`, a hinge that is zero
+/// only when the student already ranks the teacher's top token first by at
+/// least `margin` logits. Gradient is the hinge derivative: `-1` on the
+/// teacher's argmax token (so SGD, which subtracts lr·grad, RAISES it) and
+/// `+1` on the student's current top-scoring competing token (so SGD LOWERS
+/// it). With `top_k` the competition is restricted to the teacher's top-`k`
+/// set (the long tail is not a rival). On return `g` is overwritten in place
+/// with the `[t, v]` logits-shaped gradient. Returns the mean hinge loss.
+fn margin_grad_inplace(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>, margin: f32) -> f32 {
+    let t = g.shape()[0];
+    let v = g.shape()[1];
+    let grad = g.as_f32_slice_mut();
+    let ts = teacher.as_f32_slice();
+    let mut total = 0.0f32;
+
+    for row in 0..t {
+        let base = row * v;
+
+        // Snapshot the student's row before overwriting: forward_backward_window
+        // treats this tensor AS the gradient vector, so any entry left holding a
+        // logit value would inject stale signal into backward.
+        let zs: Vec<f32> = grad[base..base + v].to_vec();
+
+        // Teacher's argmax token.
+        let mut a_t = 0;
+        for j in 1..v {
+            if ts[base + j] > ts[base + a_t] {
+                a_t = j;
+            }
+        }
+
+        // Highest-scoring competing student token: the offender the gradient
+        // must suppress. With `top_k`, competitors are the teacher's top-k set.
+        let mut offender = None;
+        let mut max_other = f32::NEG_INFINITY;
+        let consider: Vec<usize> = match top_k {
+            Some(k) => {
+                let mut idx: Vec<usize> = (0..v).collect();
+                let kk = k.max(1).min(v);
+                idx.select_nth_unstable_by(kk - 1, |&a, &b| ts[base + b].total_cmp(&ts[base + a]));
+                idx.truncate(kk);
+                idx
+            }
+            None => (0..v).collect(),
+        };
+        for &j in consider.iter() {
+            if j == a_t {
+                continue;
+            }
+            let z = zs[j];
+            if z > max_other {
+                max_other = z;
+                offender = Some(j);
+            }
+        }
+        // Degenerate single-considered-token case (a_t has no competitor).
+        if offender.is_none() {
+            continue;
+        }
+
+        let gap = zs[a_t] - max_other;
+        if gap < margin {
+            total += margin - gap;
+            for z in grad[base..base + v].iter_mut() {
+                *z = 0.0;
+            }
+            // True hinge derivatives: dL/dz_a = -1, dL/dz_o = +1. SGD does
+            // `w -= lr * grad`, which raises the teacher's token and lowers
+            // the offender.
+            grad[base + a_t] = -1.0;
+            grad[base + offender.unwrap()] = 1.0;
+        } else {
+            // Satisfied margin => zero gradient and zero loss.
+            for z in grad[base..base + v].iter_mut() {
+                *z = 0.0;
+            }
+        }
+    }
+    total / t as f32
 }
 
 /// Teacher soft-target distillation loss (reverse KL, logit distillation).
@@ -1217,6 +1321,7 @@ impl QATModel {
                     teacher,
                     self.config.loss,
                     self.config.top_k,
+                    self.config.margin,
                 );
             }
             end = total * inv_n;
@@ -1612,6 +1717,7 @@ mod tests {
             &teacher_logits,
             QATLoss::Mse,
             None,
+            1.0,
         );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
@@ -1696,6 +1802,7 @@ mod tests {
             &teacher_logits,
             QATLoss::Kl,
             None,
+            1.0,
         );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
@@ -1756,6 +1863,109 @@ mod tests {
                 "layer {li} proj {pi} idx {idx}: fd {fd:.6} analytic {analytic:.6}"
             );
         }
+    }
+
+    #[test]
+    fn margin_loss_gradient_pushes_teacher_argmax_to_top() {
+        // Single position, small vocab. The student currently ranks a competing
+        // token above the teacher's argmax, so the hinge must fire: gradient
+        // +1 on the teacher's token, -1 on the current offender.
+        let (t, v) = (1usize, 16usize);
+        let teacher_data: Vec<f32> = (0..v).map(|i| (i as f32).cos() * 3.0).collect();
+        let teacher = tensor2d(&teacher_data, t, v);
+        let mut student_data: Vec<f32> = teacher_data.clone();
+        student_data[7] += 4.0; // make the student prefer token 7
+        let teacher_argmax = teacher_data
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_ne!(
+            teacher_argmax, 7,
+            "test setup: teacher must prefer a different token than the student"
+        );
+
+        let mut g = tensor2d(&student_data, t, v);
+        let loss = margin_grad_inplace(&mut g, &teacher, None, 1.0);
+        let gs = g.as_f32_slice();
+        assert!(
+            loss > 0.0,
+            "student argmax != teacher argmax, hinge must be positive"
+        );
+        // The tensor is the GRADIENT (not logits + gradient): everything zeroed
+        // except -1 on the teacher's token and +1 on the offending token. SGD
+        // does `w -= lr*grad`, so this raises the teacher's token and lowers
+        // the offender.
+        assert_eq!(
+            gs[teacher_argmax], -1.0,
+            "gradient must RAISE the teacher's argmax logit (dL/dz = -1)"
+        );
+        assert_eq!(gs[7], 1.0, "gradient must LOWER the offending token (dL/dz = +1)");
+        let nonzero = gs.iter().filter(|&&x| x != 0.0).count();
+        assert_eq!(nonzero, 2, "hinge gradient is exactly two nonzeros");
+    }
+
+    #[test]
+    fn margin_loss_zero_when_already_satisfied() {
+        // If the teacher's argmax already leads by more than the margin, the
+        // hinge contributes neither loss nor gradient.
+        let (t, v) = (1usize, 8usize);
+        let teacher_data: Vec<f32> = vec![0.0, 1.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0];
+        let teacher = tensor2d(&teacher_data, t, v);
+        let mut student_data = teacher_data.clone();
+        student_data[2] = 5.0; // student overconfident but correct
+        let mut g = tensor2d(&student_data, t, v);
+        let loss = margin_grad_inplace(&mut g, &teacher, None, 1.0);
+        assert_eq!(loss, 0.0, "satisfied margin must have zero hinge loss");
+        let gs = g.as_f32_slice();
+        for (i, &x) in gs.iter().enumerate() {
+            assert_eq!(
+                x, 0.0,
+                "satisfied margin must leave gradient at zero (entry {i})"
+            );
+        }
+    }
+
+    #[test]
+    fn margin_loss_training_improves_top1() {
+        // End-to-end on the tiny model: a margin-loss run should move the
+        // student's top-1 agreement toward the teacher — the metric that
+        // MSE/KL alone have failed to move in real-model runs. The student is
+        // the ternary-quantized graph, so naive top-1 vs the FP32 teacher has
+        // real headroom to gain. Both the baseline and the recorded trace use
+        // train()'s own pre-training model as the frozen teacher, so before and
+        // after are measured against the SAME teacher.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let eval_window: Vec<u32> = (0..16).collect();
+        let mut qat = QATModel::new(
+            random_model(&config, 2024),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(40)
+                .with_loss(QATLoss::Margin)
+                .with_margin(1.0)
+                .with_log_interval(5)
+                .with_eval_window(eval_window.clone())
+                .with_patience(100_000),
+        );
+
+        // The frozen teacher train() will distill against.
+        let mut frozen = qat.model.deep_clone();
+        frozen.clear_cache();
+        let teacher = frozen.forward(&eval_window);
+
+        let top1_before = {
+            let (_, top1) =
+                eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, false);
+            top1 as f32
+        };
+        qat.train(&[(0..16).collect()]);
+        let top1_after = qat.eval_trace.last().map(|&(_, _, top1)| top1).unwrap_or(0.0);
+        assert!(
+            top1_after > top1_before,
+            "margin training must raise eval top-1: {top1_before} -> {top1_after}"
+        );
     }
 
     #[test]
