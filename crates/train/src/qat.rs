@@ -1171,6 +1171,11 @@ impl QATModel {
         let inv_n = 1.0 / n_win as f32;
         let mut best_eval_mse = f32::MAX;
         let mut patience_counter = 0usize;
+        // Best-eval checkpoint: deep snapshot of the model taken whenever
+        // eval-MSE improves, so early stopping restores the best weights
+        // instead of returning 200+ steps of post-peak degradation. Empty when
+        // no eval window is configured (then the final weights stand).
+        let mut best_checkpoint: Option<Model> = None;
 
         for step in 0..self.config.steps {
             let mut layers = build_layers(&self.model, &self.config.quant, self.config.identity);
@@ -1342,9 +1347,17 @@ impl QATModel {
                     if eval_mse < best_eval_mse - self.config.min_delta {
                         best_eval_mse = eval_mse;
                         patience_counter = 0;
+                        best_checkpoint = Some(self.model.deep_clone());
                     } else {
                         patience_counter += 1;
                         if patience_counter >= self.config.patience {
+                            // Restore the best-checkpoint weights so the caller
+                            // deploys the peak model, not post-peak degraded
+                            // weights. Only restore when an eval window exists
+                            // (otherwise no checkpoint was taken).
+                            if let Some(best) = best_checkpoint.take() {
+                                self.model = best;
+                            }
                             break;
                         }
                     }
@@ -1371,6 +1384,13 @@ impl QATModel {
                     }
                 }
             }
+        }
+
+        // Deploy the peak model: if any eval checkpoint was saved, restore it so
+        // the returned weights reflect the best eval-MSE, even when the run ran
+        // to the full step budget without early stopping.
+        if let Some(best) = best_checkpoint.take() {
+            self.model = best;
         }
         (start, end)
     }
@@ -2023,6 +2043,54 @@ mod tests {
             "early stopping training should reduce loss: {} -> {}",
             start,
             end
+        );
+    }
+
+    #[test]
+    fn best_checkpoint_restored_after_early_stop() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let train_windows = vec![(0..16).collect()];
+        let eval_window: Vec<u32> = (16..32).collect();
+
+        let mut qat = QATModel::new(
+            random_model(&config, 4242),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(100)
+                .with_log_interval(1)
+                .with_eval_window(eval_window.clone())
+                .with_patience(8)
+                .with_min_delta(1e-6),
+        );
+        // Frozen pre-training teacher for the eval window (matches the in-train
+        // eval_teacher that produced eval_trace).
+        let mut frozen = qat.model.deep_clone();
+        frozen.clear_cache();
+        let teacher = frozen.forward(&eval_window);
+        qat.train(&train_windows);
+
+        // Early-stopped long after the peak: the restored model must reproduce
+        // (no better than) the best eval-MSE seen on the trace — NOT 8+ steps
+        // of post-peak degradation.
+        assert!(
+            qat.eval_trace.len() >= 4,
+            "expected a multi-step eval trace, got {}",
+            qat.eval_trace.len()
+        );
+        let best_seen = qat
+            .eval_trace
+            .iter()
+            .map(|&(_, mse, _)| mse)
+            .fold(f32::MAX, f32::min);
+        let final_seen = qat.eval_trace.last().unwrap().1;
+        let (restored_mse, _) =
+            eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, qat.config.identity);
+        assert!(
+            restored_mse <= best_seen + 1e-3,
+            "best checkpoint not restored: restored={} best_seen={} final_seen={}",
+            restored_mse,
+            best_seen,
+            final_seen
         );
     }
 }
