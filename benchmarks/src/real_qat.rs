@@ -267,6 +267,14 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // Resample a fresh batch of windows from the corpus every step instead of
+    // reusing one fixed small set (the fix for under-training on ~256 tokens).
+    let resample: bool = std::env::var("QAT_RESAMPLE").as_deref() == Ok("1");
+    // Log a progress line every N steps (step, train-MSE, eval-MSE, eval top-1).
+    let log_interval: usize = std::env::var("QAT_LOG_INTERVAL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     let tokenizer =
         Tokenizer::load(&format!("{}/tokenizer.json", MODEL_DIR)).expect("load tokenizer");
@@ -358,6 +366,13 @@ pub fn bench_real_qat() {
         .with_identity(identity);
     if top_k > 0 {
         qat_cfg = qat_cfg.with_top_k(top_k);
+    }
+    if resample {
+        // Resample fresh windows from the post-eval training scope every step.
+        qat_cfg = qat_cfg.with_resample_corpus(train_scope.to_vec());
+    }
+    if log_interval > 0 {
+        qat_cfg = qat_cfg.with_log_interval(log_interval);
     }
     if warmup > 0 {
         qat_cfg = qat_cfg.with_warmup(warmup);

@@ -71,6 +71,13 @@ COSINE="${QAT_COSINE:-0}"
 # per position, masking the low-ranked long tail. 0 = full vocab (default).
 TOP_K="${QAT_TOP_K:-0}"
 
+# Resample a fresh batch of windows from the corpus every step instead of
+# reusing one fixed small set (the fix for under-training on ~256 tokens).
+RESAMPLE="${QAT_RESAMPLE:-0}"
+
+# Log a progress line every N steps (step, train-MSE, eval-MSE, eval top-1).
+LOG_INTERVAL="${QAT_LOG_INTERVAL:-0}"
+
 if [[ ! -f "$CORPUS_FILE" ]]; then
     echo "error: corpus not found at $CORPUS_FILE (set QAT_CORPUS)" >&2
     exit 1
@@ -81,8 +88,8 @@ cargo build --release -p bitllm-benchmarks --bin run_benchmarks
 
 echo "=== Real-model KL-QAT long run ==="
 echo "  corpus : $CORPUS_FILE"
-echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K"
-echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE"
+echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K resample=$RESAMPLE"
+echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE log=$LOG_INTERVAL"
 echo "  start  : $(date)"
 
 QAT_CORPUS="$CORPUS_FILE" \
@@ -102,6 +109,9 @@ QAT_MIN_DELTA="$MIN_DELTA" \
 QAT_EARLY="$EARLY" \
 QAT_WARMUP="$WARMUP" \
 QAT_COSINE="$COSINE" \
+QAT_TOP_K="$TOP_K" \
+QAT_RESAMPLE="$RESAMPLE" \
+QAT_LOG_INTERVAL="$LOG_INTERVAL" \
 ./target/release/run_benchmarks real-qat
 
 echo "  done   : $(date)"

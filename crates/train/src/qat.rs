@@ -88,6 +88,16 @@ pub struct QATConfig {
     /// loss is otherwise dominated by the low-ranked bulk, which contributes
     /// little to top-1 agreement or generation quality.
     pub top_k: Option<usize>,
+    /// When `Some`, training does NOT reuse the fixed `windows[]` every step:
+    /// each step draws a fresh batch of windows (same count / length) randomly
+    /// from this token corpus, so the model sees the corpus's diversity
+    /// instead of overfitting ~a few hundred fixed tokens. Teacher logits are
+    /// recomputed per window. This is the fix for the tiny 256-token training
+    /// sets used by the earlier runs.
+    pub resample_corpus: Option<Vec<u32>>,
+    /// Log a per-step progress line (step, train-MSE, eval-MSE, eval top-1)
+    /// every `log_interval` steps. `None` disables progress logging.
+    pub log_interval: Option<usize>,
     /// If set, evaluate on this window each step for early stopping. Training
     /// stops if MSE hasn't improved by `min_delta` for `patience` consecutive
     /// steps.
@@ -114,6 +124,8 @@ impl Default for QATConfig {
             warmup_steps: 0,
             cosine_decay: false,
             top_k: None,
+            resample_corpus: None,
+            log_interval: None,
             eval_window: None,
             patience: 10,
             min_delta: 1e-4,
@@ -174,6 +186,16 @@ impl QATConfig {
 
     pub fn with_top_k(mut self, k: usize) -> Self {
         self.top_k = Some(k);
+        self
+    }
+
+    pub fn with_resample_corpus(mut self, corpus: Vec<u32>) -> Self {
+        self.resample_corpus = Some(corpus);
+        self
+    }
+
+    pub fn with_log_interval(mut self, n: usize) -> Self {
+        self.log_interval = Some(n);
         self
     }
 
@@ -1038,9 +1060,18 @@ fn apply_grad(weight: &mut Tensor, grad: &[f32], lr: f32, clip: Option<f32>) {
     }
 }
 
-/// Evaluate MSE on a held-out window (forward pass only, no gradient accumulation).
-/// Used for early stopping.
-fn eval_mse_on_window(model: &Model, quant: &QuantConfig, window: &[u32], teacher: &Tensor, identity: bool) -> f32 {
+/// Forward the quantized student on the eval window and compute both the logit
+/// MSE vs the frozen FP32 teacher AND the top-1 argmax agreement (fraction of
+/// positions where the quantized model's argmax matches the teacher). The
+/// top-1 agreement is the load-bearing generation-quality metric — it is what
+/// full-vocab MSE consistently failed to move.
+fn eval_window_metrics(
+    model: &Model,
+    quant: &QuantConfig,
+    window: &[u32],
+    teacher: &Tensor,
+    identity: bool,
+) -> (f32, f64) {
     let layers = build_layers(model, quant, identity);
     let cfg = &model.config;
 
@@ -1052,7 +1083,28 @@ fn eval_mse_on_window(model: &Model, quant: &QuantConfig, window: &[u32], teache
     let (normed, _) = rmsnorm_forward(&h, &model.norm.weight, cfg.norm_eps);
     let logits = model.lm_head.forward(&normed);
 
-    mean_sq_error(&logits, teacher)
+    let v = model.config.vocab_size;
+    let mse = mean_sq_error(&logits, teacher);
+    let t = window.len();
+    let ms = logits.as_f32_slice();
+    let ts = teacher.as_f32_slice();
+    let mut hits = 0usize;
+    for row in 0..t {
+        let mut mr = 0usize;
+        let mut tr = 0usize;
+        for j in 0..v {
+            if ms[row * v + j] > ms[row * v + mr] {
+                mr = j;
+            }
+            if ts[row * v + j] > ts[row * v + tr] {
+                tr = j;
+            }
+        }
+        if mr == tr {
+            hits += 1;
+        }
+    }
+    (mse, hits as f64 / t.max(1) as f64)
 }
 
 /// Quantization-aware trainer over a [`Model`]'s latent FP32 weights.
@@ -1082,7 +1134,15 @@ impl QATModel {
     /// student-vs-teacher logit MSE at the start and end of training.
     pub fn train(&mut self, windows: &[Vec<u32>]) -> (f32, f32) {
         assert!(!windows.is_empty(), "qat needs training windows");
-        let mut teachers = Vec::with_capacity(windows.len());
+        let n_win = windows.len();
+        let win_len = windows[0].len();
+
+        // Training corpus when resampling per-step windows: the teacher logits
+        // must be recomputed for each fresh window, so they can't be cached up
+        // front the way fixed windows are.
+        let resample = self.config.resample_corpus.as_ref();
+        let mut rng = crate::training::SeededRng::new(0xC0FFEE);
+        let mut teachers = Vec::with_capacity(n_win);
         for w in windows {
             self.model.clear_cache();
             teachers.push(self.model.forward(w));
@@ -1096,14 +1156,44 @@ impl QATModel {
 
         let mut start = 0.0f32;
         let mut end = 0.0f32;
-        let inv_n = 1.0 / windows.len() as f32;
+        let inv_n = 1.0 / n_win as f32;
         let mut best_eval_mse = f32::MAX;
         let mut patience_counter = 0usize;
 
         for step in 0..self.config.steps {
             let mut layers = build_layers(&self.model, &self.config.quant, self.config.identity);
+
+            // Pick the windows for this step: either the fixed set (teacher
+            // logits cached once) or a fresh random draw from the corpus.
+            let step_windows: &[Vec<u32>];
+            let mut fresh: Vec<Vec<u32>>;
+            let mut fresh_teachers: Vec<bitllm_tensor::Tensor>;
+            match resample {
+                None => {
+                    step_windows = windows;
+                }
+                Some(corpus) => {
+                    fresh = Vec::with_capacity(n_win);
+                    fresh_teachers = Vec::with_capacity(n_win);
+                    let max_start = corpus.len().saturating_sub(win_len).max(1);
+                    for _ in 0..n_win {
+                        let start_off = (rng.next_unit() * max_start as f64) as usize;
+                        let start_off = start_off.min(corpus.len().saturating_sub(win_len));
+                        let win: Vec<u32> =
+                            corpus[start_off..start_off + win_len].to_vec();
+                        self.model.clear_cache();
+                        let t = self.model.forward(&win);
+                        fresh.push(win);
+                        fresh_teachers.push(t);
+                    }
+                    step_windows = &fresh;
+                    teachers.clear();
+                    teachers.extend(fresh_teachers);
+                }
+            }
+
             let mut total = 0.0f32;
-            for (w, teacher) in windows.iter().zip(teachers.iter()) {
+            for (w, teacher) in step_windows.iter().zip(teachers.iter()) {
                 total += forward_backward_window(
                     &self.model,
                     &mut layers,
@@ -1221,18 +1311,49 @@ impl QATModel {
                 }
             }
 
-            // Early stopping check
-            if let (Some(eval_window), Some(teacher)) = (&self.config.eval_window, &eval_teacher) {
-                let eval_mse =
-                    eval_mse_on_window(&self.model, &self.config.quant, eval_window, teacher, self.config.identity);
-
-                if eval_mse < best_eval_mse - self.config.min_delta {
-                    best_eval_mse = eval_mse;
-                    patience_counter = 0;
+            // Early stopping check + periodic progress logging on the held-out
+            // eval window (student logits recalculated fresh each time).
+            let log_now = self
+                .config
+                .log_interval
+                .map(|n| (step + 1) % n == 0)
+                .unwrap_or(false);
+            let step_eval = log_now || eval_teacher.is_some();
+            if step_eval {
+                let (eval_mse, eval_top1) = if let (Some(win), Some(t)) =
+                    (&self.config.eval_window, eval_teacher.as_ref())
+                {
+                    eval_window_metrics(&self.model, &self.config.quant, win, t, self.config.identity)
                 } else {
-                    patience_counter += 1;
-                    if patience_counter >= self.config.patience {
-                        break;
+                    (f32::MAX, 0.0)
+                };
+                if eval_teacher.is_some() {
+                    if eval_mse < best_eval_mse - self.config.min_delta {
+                        best_eval_mse = eval_mse;
+                        patience_counter = 0;
+                    } else {
+                        patience_counter += 1;
+                        if patience_counter >= self.config.patience {
+                            break;
+                        }
+                    }
+                }
+                if log_now {
+                    match (self.config.eval_window.as_ref(), eval_teacher.as_ref()) {
+                        (Some(_), Some(_)) => eprintln!(
+                            "[qat] step {:>4}/{}  train-MSE {:>9.4}  eval-MSE {:>9.4}  eval top-1 {:>5.1}%",
+                            step + 1,
+                            self.config.steps,
+                            end,
+                            eval_mse,
+                            eval_top1 * 100.0
+                        ),
+                        _ => eprintln!(
+                            "[qat] step {:>4}/{}  train-MSE {:>9.4}",
+                            step + 1,
+                            self.config.steps,
+                            end
+                        ),
                     }
                 }
             }
@@ -1642,6 +1763,49 @@ mod tests {
             top_nonzero < full_nonzero,
             "top-k should sparsify gradients ({top_nonzero} vs {full_nonzero})"
         );
+    }
+
+    #[test]
+    fn resample_training_reduces_loss() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        // A longer corpus so each step can draw fresh, non-overlapping windows.
+        let corpus: Vec<u32> = (0..200).map(|i| (i % config.vocab_size) as u32).collect();
+
+        // RESAMPLE mode: every step draws a fresh batch of windows from the
+        // corpus. Should reduce loss like fixed-window training does.
+        let mut qat = QATModel::new(
+            random_model(&config, 123),
+            QATConfig::new()
+                .with_lr(0.02)
+                .with_steps(30)
+                .with_resample_corpus(corpus.clone()),
+        );
+        let (start, end) = qat.train(&[(0..16).collect()]);
+        assert!(
+            end < start,
+            "resample training should reduce loss: {} -> {}",
+            start,
+            end
+        );
+    }
+
+    #[test]
+    fn resample_training_has_progress_log() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let corpus: Vec<u32> = (0..200).map(|i| (i % config.vocab_size) as u32).collect();
+        let eval_window: Vec<u32> = (0..16).collect();
+
+        let mut qat = QATModel::new(
+            random_model(&config, 321),
+            QATConfig::new()
+                .with_lr(0.02)
+                .with_steps(20)
+                .with_resample_corpus(corpus.clone())
+                .with_log_interval(5)
+                .with_eval_window(eval_window.clone())
+                .with_patience(100_000), // do not early-stop the diagnostics
+        );
+        qat.train(&[(0..16).collect()]);
     }
 
     #[test]
