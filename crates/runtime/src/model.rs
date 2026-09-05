@@ -266,6 +266,61 @@ impl Model {
         }
     }
 
+    /// Deep-copy all weights into a fresh model sharing no tensor storage with
+    /// `self`. Used to hold a FROZEN teacher during distillation checks (the
+    /// training model's projection weights must not drift the teacher).
+    pub fn deep_clone(&self) -> Model {
+        let clone_linear = |l: &Linear| Linear::new(l.weight.clone(), l.bias.clone());
+        let clone_norm = |n: &RmsNorm| RmsNorm {
+            weight: n.weight.clone(),
+            bias: n.bias.clone(),
+            eps: n.eps,
+            kind: n.kind,
+            one_centered: n.one_centered,
+        };
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let attn = l.attention.clone_frozen();
+                let cfg = l.config.clone();
+                TransformerLayer {
+                    attention: attn,
+                    attn_norm: clone_norm(&l.attn_norm),
+                    ffn_up: clone_linear(&l.ffn_up),
+                    ffn_gate: clone_linear(&l.ffn_gate),
+                    ffn_down: clone_linear(&l.ffn_down),
+                    ffn_norm: clone_norm(&l.ffn_norm),
+                    post_ffn_norm: l.post_ffn_norm.as_ref().map(clone_norm),
+                    config: cfg,
+                }
+            })
+            .collect();
+        let embedding = Embedding::new(
+            self.embedding.weight.clone(),
+            self.embedding.vocab_size,
+            self.embedding.embed_dim,
+        );
+        let norm = clone_norm(&self.norm);
+        let lm_head = clone_linear(&self.lm_head);
+        let cache = self.cache.clone();
+        let rope_cache = self.rope_cache.clone();
+        Model {
+            config: self.config.clone(),
+            embedding,
+            pos_embedding: self.pos_embedding.clone(),
+            layers,
+            bit_layers: None,
+            lm_head_q: None,
+            norm,
+            lm_head,
+            cache,
+            rope_cache,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+        }
+    }
+
     /// Convert all transformer layers to packed ternary BitLinear weights.
     /// Embeddings, norms, and lm_head stay F32 (call
     /// [`quantize_lm_head`](Self::quantize_lm_head) to also quantize the head).

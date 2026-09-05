@@ -1116,6 +1116,9 @@ fn eval_window_metrics(
 pub struct QATModel {
     pub config: QATConfig,
     pub model: Model,
+    /// Eval-window (MSE, top-1) history from the most recent [`train`](Self::train)
+    /// call, one entry per logged step when an eval window is configured.
+    pub eval_trace: Vec<(usize, f32, f32)>,
 }
 
 impl QATModel {
@@ -1124,7 +1127,7 @@ impl QATModel {
             !model.config.sub_ln,
             "QAT requires sub_ln = false (the FP32 teacher graph has no SubLN)"
         );
-        Self { config, model }
+        Self { config, model, eval_trace: Vec::new() }
     }
 
     /// End-to-end STE-QAT. Computes frozen FP32 teacher logits for `windows`
@@ -1141,17 +1144,26 @@ impl QATModel {
         // must be recomputed for each fresh window, so they can't be cached up
         // front the way fixed windows are.
         let resample = self.config.resample_corpus.as_ref();
+
+        // FROZEN teacher: resampled windows must see the original FP32 weights,
+        // never the training model whose projection weights drift every step.
+        // `self.model` is the training model; forward it through a deep copy so
+        // the teacher can't converge toward the student. `clear_cache` guards
+        // against stale KV between windows (cache is shared inside the model).
+        let mut frozen = self.model.deep_clone();
+        let teacher_forward = |model: &mut Model, win: &[u32]| -> bitllm_tensor::Tensor {
+            model.clear_cache();
+            model.forward(win)
+        };
         let mut rng = crate::training::SeededRng::new(0xC0FFEE);
         let mut teachers = Vec::with_capacity(n_win);
         for w in windows {
-            self.model.clear_cache();
-            teachers.push(self.model.forward(w));
+            teachers.push(teacher_forward(&mut frozen, w));
         }
 
         // Pre-compute teacher logits for eval window if early stopping is enabled
         let eval_teacher = self.config.eval_window.as_ref().map(|eval_window| {
-            self.model.clear_cache();
-            self.model.forward(eval_window)
+            teacher_forward(&mut frozen, eval_window)
         });
 
         let mut start = 0.0f32;
@@ -1181,8 +1193,7 @@ impl QATModel {
                         let start_off = start_off.min(corpus.len().saturating_sub(win_len));
                         let win: Vec<u32> =
                             corpus[start_off..start_off + win_len].to_vec();
-                        self.model.clear_cache();
-                        let t = self.model.forward(&win);
+                        let t = teacher_forward(&mut frozen, &win);
                         fresh.push(win);
                         fresh_teachers.push(t);
                     }
@@ -1340,14 +1351,17 @@ impl QATModel {
                 }
                 if log_now {
                     match (self.config.eval_window.as_ref(), eval_teacher.as_ref()) {
-                        (Some(_), Some(_)) => eprintln!(
-                            "[qat] step {:>4}/{}  train-MSE {:>9.4}  eval-MSE {:>9.4}  eval top-1 {:>5.1}%",
-                            step + 1,
-                            self.config.steps,
-                            end,
-                            eval_mse,
-                            eval_top1 * 100.0
-                        ),
+                        (Some(_), Some(_)) => {
+                            self.eval_trace.push((step, eval_mse, eval_top1 as f32));
+                            eprintln!(
+                                "[qat] step {:>4}/{}  train-MSE {:>9.4}  eval-MSE {:>9.4}  eval top-1 {:>5.1}%",
+                                step + 1,
+                                self.config.steps,
+                                end,
+                                eval_mse,
+                                eval_top1 * 100.0
+                            );
+                        }
                         _ => eprintln!(
                             "[qat] step {:>4}/{}  train-MSE {:>9.4}",
                             step + 1,
@@ -1806,6 +1820,53 @@ mod tests {
                 .with_patience(100_000), // do not early-stop the diagnostics
         );
         qat.train(&[(0..16).collect()]);
+    }
+
+    #[test]
+    fn resample_teacher_is_frozen_across_steps() {
+        // The resample teacher must come from the ORIGINAL FP32 weights. If it
+        // were computed from the training model (`self.model`) each step, the
+        // teacher would drift toward the student: eval-MSE on the fixed eval
+        // window (computed against the pre-baked frozen teacher) would RISE
+        // instead of falling. Regression guard for the drifting-teacher bug.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let corpus: Vec<u32> = (0..200).map(|i| (i % config.vocab_size) as u32).collect();
+        let eval_window: Vec<u32> = (0..16).collect();
+
+        let mut qat = QATModel::new(
+            random_model(&config, 7777),
+            QATConfig::new()
+                .with_lr(0.02)
+                .with_steps(30)
+                .with_resample_corpus(corpus)
+                .with_log_interval(2)
+                .with_eval_window(eval_window)
+                .with_patience(100_000),
+        );
+        let before = qat.model.deep_clone(); // MUST be a true copy
+        qat.train(&[(0..16).collect()]);
+
+        // Live weights moved with training...
+        assert_ne!(
+            qat.model.layers[0].attention.q_proj.weight.as_f32_slice().to_vec(),
+            before.layers[0].attention.q_proj.weight.as_f32_slice().to_vec(),
+            "training should have updated the live weights"
+        );
+        // eval-MSE vs the frozen teacher must strictly improve over the run.
+        assert!(
+            qat.eval_trace.len() >= 3,
+            "expected logged eval steps, got {:?}",
+            qat.eval_trace.len()
+        );
+        let first_mse = qat.eval_trace[0].1;
+        let last_mse = qat.eval_trace.last().unwrap().1;
+        assert!(
+            last_mse < first_mse,
+            "resample eval-MSE versus the FROZEN teacher should improve over \
+             the run, got {} -> {} (drifting teacher regression?)",
+            first_mse,
+            last_mse
+        );
     }
 
     #[test]

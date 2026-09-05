@@ -6,6 +6,7 @@ use bitllm_tensor::{DType, Tensor};
 use std::cell::RefCell;
 
 /// Precomputed RoPE cos/sin table for efficient lookups.
+#[derive(Clone)]
 pub struct RoPECache {
     pub cos: Vec<f32>,
     pub sin: Vec<f32>,
@@ -60,6 +61,17 @@ pub struct KvCache {
     pub v: Vec<Tensor>,
     pub batch: usize,
     pub seq_lens: Vec<usize>,
+}
+
+impl Clone for KvCache {
+    fn clone(&self) -> Self {
+        Self {
+            k: self.k.clone(),
+            v: self.v.clone(),
+            batch: self.batch,
+            seq_lens: self.seq_lens.clone(),
+        }
+    }
 }
 
 impl KvCache {
@@ -244,6 +256,24 @@ impl Attention {
             q_norm,
             k_norm,
             config,
+            scores: RefCell::new(Vec::with_capacity(max_seq_len)),
+            acc: RefCell::new(Vec::with_capacity(head_dim)),
+        }
+    }
+
+    /// Deep-copy the trained projection weights into a fresh [`Attention`] with
+    /// empty scratch buffers. Used for a frozen teacher that must not drift.
+    pub fn clone_frozen(&self) -> Attention {
+        let max_seq_len = self.config.max_seq_len;
+        let head_dim = self.config.head_dim();
+        Attention {
+            q_proj: Linear::new(self.q_proj.weight.clone(), self.q_proj.bias.clone()),
+            k_proj: Linear::new(self.k_proj.weight.clone(), self.k_proj.bias.clone()),
+            v_proj: Linear::new(self.v_proj.weight.clone(), self.v_proj.bias.clone()),
+            o_proj: Linear::new(self.o_proj.weight.clone(), self.o_proj.bias.clone()),
+            q_norm: self.q_norm.clone(),
+            k_norm: self.k_norm.clone(),
+            config: self.config.clone(),
             scores: RefCell::new(Vec::with_capacity(max_seq_len)),
             acc: RefCell::new(Vec::with_capacity(head_dim)),
         }
