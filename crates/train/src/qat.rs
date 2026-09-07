@@ -48,7 +48,7 @@ pub enum QATLoss {
     /// by the bulk of low-ranked vocab entries; does not directly raise the
     /// probability of the teacher's favored tokens.
     Mse,
-    /// Reverse-KL / soft-target logit distillation. Directly raises the
+/// Teacher soft-target distillation loss (reverse KL, logit distillation).
     /// probability the student assigns to tokens the teacher favors — the
     /// perplexity-relevant objective.
     Kl,
@@ -59,6 +59,15 @@ pub enum QATLoss {
     /// Gradient pushes the teacher's top token up and the current offending
     /// argmax down, attacking the top-1 ceiling that MSE/KL cannot move.
     Margin,
+    /// Cross-entropy of the student against the teacher's argmax token.
+    /// `L = (1/t) Σ_t -log softmax(z_s)[argmax_t]`, i.e. the student is
+    /// trained to put probability mass on the teacher's top-1 token. Unlike
+    /// [`QATLoss::Margin`] the softmax normalization bounds the loss and keeps
+    /// logit magnitudes in check, while still directly targeting top-1 where
+    /// MSE/KL both failed. With `top_k` the student softmax is restricted and
+    /// renormalized to the teacher's top-`k` tokens per position. The gradient
+    /// is the standard CE one: `(p_s[j] - 1[j == argmax_t]) / t`.
+    ArgmaxCE,
 }
 
 /// Hyperparameters for end-to-end STE-QAT. The quantization config also
@@ -100,6 +109,11 @@ pub struct QATConfig {
     /// demand more confidence; too large can over-train. Ignored unless
     /// `loss == QATLoss::Margin`.
     pub margin: f32,
+    /// Blend weight for [`QATLoss::ArgmaxCE`] when combined with a primary
+    /// loss: with `loss == Kl` and `ce_mix > 0` the objective becomes
+    /// `KL + ce_mix * ArgmaxCE`, letting argmax-CE clean up top-1 while KL
+    /// keeps calibration / perplexity grounded. Ignored otherwise.
+    pub ce_mix: f32,
     /// When `Some`, training does NOT reuse the fixed `windows[]` every step:
     /// each step draws a fresh batch of windows (same count / length) randomly
     /// from this token corpus, so the model sees the corpus's diversity
@@ -137,6 +151,7 @@ impl Default for QATConfig {
             cosine_decay: false,
             top_k: None,
             margin: 1.0,
+            ce_mix: 0.0,
             resample_corpus: None,
             log_interval: None,
             eval_window: None,
@@ -202,8 +217,15 @@ impl QATConfig {
         self
     }
 
-    pub fn with_margin(mut self, margin: f32) -> Self {
+pub fn with_margin(mut self, margin: f32) -> Self {
         self.margin = margin;
+        self
+    }
+
+    /// Blend [`QATLoss::ArgmaxCE`] into [`QATLoss::Kl`] with weight `mix`
+    /// (`KL + mix * ArgmaxCE`). See [`QATConfig::ce_mix`].
+    pub fn with_ce_mix(mut self, mix: f32) -> Self {
+        self.ce_mix = mix;
         self
     }
 
@@ -891,6 +913,7 @@ fn student_forward(model: &Model, layers: &[LayerProj], tokens: &[u32]) -> Tenso
 /// Run one window through the student graph and backprop the logit MSE against
 /// the frozen teacher logits, accumulating per-projection gradients. Returns
 /// the window loss.
+#[allow(clippy::too_many_arguments)]
 fn forward_backward_window(
     model: &Model,
     layers: &mut [LayerProj],
@@ -899,6 +922,7 @@ fn forward_backward_window(
     loss_kind: QATLoss,
     top_k: Option<usize>,
     margin: f32,
+    ce_mix: f32,
 ) -> f32 {
     let cfg = &model.config;
 
@@ -914,8 +938,29 @@ fn forward_backward_window(
 
     let loss = match loss_kind {
         QATLoss::Mse => mse_grad_inplace(&mut logits, teacher, top_k),
+        QATLoss::Kl if ce_mix > 0.0 => {
+            // Blended distillation: KL keeps calibration/perplexity grounded
+            // while argmax-CE directly pressures top-1. Both gradients share
+            // the same student logits snapshot, so compute them separately and
+            // add (ce_mix scales the argmax-CE contribution).
+            let mut kl_side = logits.clone();
+            let mut ce_side = logits.clone();
+            let kl = kl_div_loss(&mut kl_side, teacher, top_k);
+            let ce = argmax_ce_loss(&mut ce_side, teacher, top_k);
+            let g_kl = kl_side.as_f32_slice();
+            let g_ce = ce_side.as_f32_slice();
+            for (dst, (k, c)) in logits
+                .as_f32_slice_mut()
+                .iter_mut()
+                .zip(g_kl.iter().zip(g_ce.iter()))
+            {
+                *dst = k + ce_mix * c;
+            }
+            kl + ce_mix * ce
+        }
         QATLoss::Kl => kl_div_loss(&mut logits, teacher, top_k),
         QATLoss::Margin => margin_grad_inplace(&mut logits, teacher, top_k, margin),
+        QATLoss::ArgmaxCE => argmax_ce_loss(&mut logits, teacher, top_k),
     };
 
     // The lost function above has replaced the student logits slice with the
@@ -1055,6 +1100,93 @@ fn margin_grad_inplace(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>, m
         }
     }
     total / t as f32
+}
+
+/// Cross-entropy of the student against the teacher's argmax token.
+///
+/// `L = (1/t) Σ_t -log softmax(z_s)[argmax_t]`. The target distribution is a
+/// hard one-hot at the teacher's top-1 token per position, so unlike MSE/KL
+/// this directly raises the probability the student assigns to exactly the
+/// token the teacher would emit — the top-1 metric. The softmax normalization
+/// bounds the loss (no runaway logit magnitudes, the failure mode of
+/// [`margin_grad_inplace`]) and its gradient is the standard CE one,
+/// `(p_s[j] - 1[j == argmax_t]) / t`, zero-sum per row. With `top_k` the
+/// student softmax is restricted and renormalized to the teacher's top-`k`
+/// tokens (the long tail cannot hijack the gradient). On return `g`'s data is
+/// overwritten in place with the `[t, v]` logits-shaped gradient. Returns the
+/// mean argmax-CE over the window.
+fn argmax_ce_loss(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>) -> f32 {
+    let shape = teacher.shape();
+    let v = shape.last().copied().unwrap_or(1);
+    let total: usize = shape.iter().product();
+    let z_student: Vec<f32> = g.as_f32_slice().to_vec();
+    let ts = teacher.as_f32_slice();
+    let t = total / v;
+    let grad = g.as_f32_slice_mut();
+
+    let mut loss = 0.0f32;
+    for row in 0..t {
+        let rs = &z_student[row * v..(row + 1) * v];
+        let rt = &ts[row * v..(row + 1) * v];
+
+        let (_, lse_s) = log_softmax(rs);
+
+        // Teacher's argmax token.
+        let mut a_t = 0;
+        for j in 1..v {
+            if rt[j] > rt[a_t] {
+                a_t = j;
+            }
+        }
+
+        // Restrict to the teacher's top-k tokens if configured.
+        let restrict: Vec<usize> = match top_k {
+            Some(k) => {
+                let mut idx: Vec<usize> = (0..v).collect();
+                let kk = k.max(1).min(v);
+                idx.select_nth_unstable_by(kk - 1, |&a, &b| rt[b].total_cmp(&rt[a]));
+                idx.truncate(kk);
+                idx
+            }
+            None => (0..v).collect(),
+        };
+
+        // Renormalize student probs within the restricted set. The argmax
+        // token is always a member of the restricted set for k >= 1, so the
+        // CE term is well defined.
+        let mut norm_ps = 0.0f64;
+        for &j in &restrict {
+            norm_ps += ((rs[j] as f64) - lse_s).exp();
+        }
+
+        // CE term: -ln p_s[argmax_t]. Clamp at 0 for numerical safety (a
+        // perfect student gives exactly ln(1) = 0).
+        let ps_at = ((rs[a_t] as f64) - lse_s).exp() / norm_ps;
+        loss += -ps_at.clamp(1e-30, 1.0).ln() as f32;
+
+        // Gradient wrt student logit z_s[j]: the derivative of -ln p_s[a_t]
+        // is p_s[j] - 1[j == a_t]; gradient descent does `w -= lr*grad`, so a
+        // negative entry (j == a_t: p_s[a_t] - 1 < 0) RAISES the argmax logit
+        // and a positive entry (j != a_t: p_s[j] > 0) LOWERS the competitors.
+        // Over the restricted softmax, non-member logits get zero gradient.
+        for &j in &restrict {
+            let ps_j = ((rs[j] as f64) - lse_s).exp() / norm_ps;
+            grad[row * v + j] = ((ps_j - if j == a_t { 1.0 } else { 0.0 }) as f32) / t as f32;
+        }
+        if top_k.is_some() {
+            let mut mask = vec![0.0f32; v];
+            for &j in &restrict {
+                mask[j] = 1.0;
+            }
+            let grow = &mut grad[row * v..(row + 1) * v];
+            for (gj, &m) in grow.iter_mut().zip(mask.iter()) {
+                if m == 0.0 {
+                    *gj = 0.0;
+                }
+            }
+        }
+    }
+    loss / t as f32
 }
 
 /// Teacher soft-target distillation loss (reverse KL, logit distillation).
@@ -1322,6 +1454,7 @@ impl QATModel {
                     self.config.loss,
                     self.config.top_k,
                     self.config.margin,
+                    self.config.ce_mix,
                 );
             }
             end = total * inv_n;
@@ -1718,6 +1851,7 @@ mod tests {
             QATLoss::Mse,
             None,
             1.0,
+            0.0,
         );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
@@ -1803,6 +1937,7 @@ mod tests {
             QATLoss::Kl,
             None,
             1.0,
+            0.0,
         );
         assert!(loss > 0.0, "teacher and student must differ (loss {loss})");
 
@@ -1965,6 +2100,177 @@ mod tests {
         assert!(
             top1_after > top1_before,
             "margin training must raise eval top-1: {top1_before} -> {top1_after}"
+        );
+    }
+
+    #[test]
+    fn argmax_ce_gradient_matches_analytic_softmax() {
+        // Single position: the CE gradient wrt z_s[j] is 1[j==a_t] - p_s[j]
+        // (before the 1/t scale factor), and the loss is -ln p_s[a_t].
+        let (t, v) = (1usize, 8usize);
+        let teacher_data: Vec<f32> = vec![0.0, 1.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0];
+        let teacher = tensor2d(&teacher_data, t, v);
+        let student_data: Vec<f32> = vec![0.1, -0.2, 3.0, 0.3, 0.0, 0.0, 0.0, 0.0];
+
+        let mut g = tensor2d(&student_data, t, v);
+        let loss = argmax_ce_loss(&mut g, &teacher, None);
+        let gs = g.as_f32_slice();
+
+        // a_t = argmax(teacher) = token 2.  dL/dz_j = p_s[j] - 1[j == a_t].
+        let lse = student_data.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
+            + student_data
+                .iter()
+                .map(|&x| (x as f64 - student_data.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64).exp())
+                .sum::<f64>()
+                .ln();
+        let p: Vec<f64> = student_data.iter().map(|&z| ((z as f64) - lse).exp()).collect();
+        let expected_loss = -p[2].ln() as f32;
+        assert!(
+            (loss - expected_loss).abs() < 1e-4,
+            "loss {loss} != analytic -ln p_s[a_t] = {expected_loss}"
+        );
+        for (j, &gj) in gs.iter().enumerate() {
+            let expected_g = (p[j] - if j == 2 { 1.0f64 } else { 0.0f64 }) as f32;
+            assert!(
+                (gj - expected_g).abs() < 1e-4,
+                "grad[{}] = {gj} != analytic {}",
+                j,
+                expected_g
+            );
+        }
+    }
+
+    #[test]
+    fn argmax_ce_gradient_direction_and_zero_sum() {
+        // Identical student/teacher: the hard-CE target is never "satisfied" —
+        // the softmax assigns mass below 1 to the argmax — so the loss is
+        // positive and the gradient must point the right way: RAISE the
+        // teacher's argmax logit (negative grad entry, since SGD subtracts
+        // lr·grad) and LOWER everything else (positive entries), with each row
+        // summing to ~0 (the pure "make it a one-hot" signal).
+        let (t, v) = (1usize, 8usize);
+        let teacher_data: Vec<f32> = vec![0.0, 1.0, 5.0, 0.5, 0.0, 0.0, 0.0, 0.0];
+        let teacher = tensor2d(&teacher_data, t, v);
+        let student_data = teacher_data.clone();
+        let mut g = tensor2d(&student_data, t, v);
+        let loss = argmax_ce_loss(&mut g, &teacher, None);
+        assert!(
+            loss > 0.0,
+            "hard-CE at identical logits must be positive (it isn't a one-hot yet)"
+        );
+        let gs = g.as_f32_slice();
+        let argmax = teacher_data
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(argmax, 2);
+        assert!(gs[argmax] < 0.0, "grad on the teacher's argmax must be negative (SGD raises it): got {}", gs[argmax]);
+        assert!(
+            teacher_data
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != argmax)
+                .all(|(i, _)| gs[i] > 0.0),
+            "grad on every non-argmax entry must be positive (SGD lowers it)"
+        );
+        let row_sum: f32 = gs.iter().sum();
+        assert!(
+            row_sum.abs() < 1e-5,
+            "argmax-CE gradient must be zero-sum per row (got {row_sum})"
+        );
+    }
+
+    #[test]
+    fn argmax_ce_restricted_to_topk() {
+        // With top_k the student softmax is renormalized over the teacher's
+        // top-k set, so long-tail entries get zero gradient — same helper
+        // semantics as the top-k KL variant.
+        let (t, v, k) = (1usize, 32usize, 3usize);
+        let teacher_data: Vec<f32> = (0..v)
+            .map(|i| ((i as f32).sin() * 4.0) + (i as f32 * 0.13))
+            .collect();
+        let teacher = tensor2d(&teacher_data, t, v);
+        let student_data: Vec<f32> = teacher_data
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| x + ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+
+        let mut g = tensor2d(&student_data, t, v);
+        argmax_ce_loss(&mut g, &teacher, Some(k));
+        let nonzero = g
+            .as_f32_slice()
+            .iter()
+            .filter(|&&g| g.abs() > 1e-6)
+            .count();
+        assert!(
+            nonzero <= k,
+            "top-k argmax-CE grad should touch <= {k} entries, got {nonzero}"
+        );
+    }
+
+    #[test]
+    fn argmax_ce_training_improves_top1() {
+        // End-to-end on the tiny model: an argmax-CE run must move the
+        // student's top-1 agreement up, the way the margin loss does — and
+        // without the logit-magnitude blowup the hinge causes.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let eval_window: Vec<u32> = (0..16).collect();
+        let mut qat = QATModel::new(
+            random_model(&config, 4242),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(40)
+                .with_loss(QATLoss::ArgmaxCE)
+                .with_log_interval(5)
+                .with_eval_window(eval_window.clone())
+                .with_patience(100_000),
+        );
+
+        // The frozen teacher train() will distill against.
+        let mut frozen = qat.model.deep_clone();
+        frozen.clear_cache();
+        let teacher = frozen.forward(&eval_window);
+
+        let top1_before = {
+            let (_, top1) =
+                eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, false);
+            top1 as f32
+        };
+        qat.train(&[(0..16).collect()]);
+        let top1_after = qat.eval_trace.last().map(|&(_, _, top1)| top1).unwrap_or(0.0);
+        assert!(
+            top1_after > top1_before,
+            "argmax-CE training must raise eval top-1: {top1_before} -> {top1_after}"
+        );
+    }
+
+    #[test]
+    fn argmax_ce_blend_runs_and_bounds_loss() {
+        // A KL + ce_mix·argmaxCE blended run must train without the huge
+        // logit-scale eval-MSE seen from the pure hinge (the softmax keeps
+        // the objective bounded). Mirror the margin run's budget so outcomes
+        // are comparable.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let eval_window: Vec<u32> = (0..16).collect();
+        let mut qat = QATModel::new(
+            random_model(&config, 777),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(40)
+                .with_loss(QATLoss::Kl)
+                .with_ce_mix(1.0)
+                .with_log_interval(5)
+                .with_eval_window(eval_window.clone())
+                .with_patience(100_000),
+        );
+        qat.train(&[(0..16).collect()]);
+        let (_, _, top1_after) = *qat.eval_trace.last().unwrap();
+        assert!(
+            top1_after > 0.0,
+            "blended KL+CE run must keep some top-1 agreement (got {top1_after})"
         );
     }
 

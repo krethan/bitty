@@ -260,6 +260,7 @@ pub fn bench_real_qat() {
     let loss_kind = match std::env::var("QAT_LOSS").as_deref() {
         Ok("mse") => QATLoss::Mse,
         Ok("margin") => QATLoss::Margin,
+        Ok("argmaxce") | Ok("ce") => QATLoss::ArgmaxCE,
         _ => QATLoss::Kl,
     };
     // Hinge margin for [[QATLoss::Margin]] (required logit gap for the
@@ -268,6 +269,12 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1.0);
+    // Blend weight for argmax-CE into [[QATLoss::Kl]]: KL + ce_mix * ArgmaxCE.
+    // Keep 0.0 unless deliberately blending so pure KL runs are unchanged.
+    let ce_mix: f32 = std::env::var("QAT_CE_MIX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
     // Restrict the distillation loss to the teacher's top-K tokens per
     // position (masking out the low-ranked long tail). 0 = full vocab.
     let top_k: usize = std::env::var("QAT_TOP_K")
@@ -369,6 +376,7 @@ pub fn bench_real_qat() {
         .with_quant(qcfg)
         .with_loss(loss_kind)
         .with_margin(margin)
+        .with_ce_mix(ce_mix)
         .with_lr(lr)
         .with_steps(steps)
         .with_identity(identity);
