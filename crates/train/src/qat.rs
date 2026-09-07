@@ -114,6 +114,13 @@ pub struct QATConfig {
     /// `KL + ce_mix * ArgmaxCE`, letting argmax-CE clean up top-1 while KL
     /// keeps calibration / perplexity grounded. Ignored otherwise.
     pub ce_mix: f32,
+    /// Select the best-checkpoint (and the early-stopping patience metric) by
+    /// eval-window **top-1** instead of eval-MSE. MSE-based selection prefers
+    /// "confidently-wrong" checkpoints (low MSE, wrong argmax), which is what
+    /// has been collapsing deployed top-1 to 0% on the blend runs. With this
+    /// flag the checkpoint is the step that maximized held-out top-1. The
+    /// logged eval-MSE is still computed every eval step either way.
+    pub select_top1: bool,
     /// When `Some`, training does NOT reuse the fixed `windows[]` every step:
     /// each step draws a fresh batch of windows (same count / length) randomly
     /// from this token corpus, so the model sees the corpus's diversity
@@ -152,6 +159,7 @@ impl Default for QATConfig {
             top_k: None,
             margin: 1.0,
             ce_mix: 0.0,
+            select_top1: false,
             resample_corpus: None,
             log_interval: None,
             eval_window: None,
@@ -226,6 +234,13 @@ pub fn with_margin(mut self, margin: f32) -> Self {
     /// (`KL + mix * ArgmaxCE`). See [`QATConfig::ce_mix`].
     pub fn with_ce_mix(mut self, mix: f32) -> Self {
         self.ce_mix = mix;
+        self
+    }
+
+    /// Select the best-checkpoint by eval-window top-1 instead of eval-MSE
+    /// (see [`QATConfig::select_top1`]).
+    pub fn with_select_top1(mut self, select: bool) -> Self {
+        self.select_top1 = select;
         self
     }
 
@@ -1406,11 +1421,15 @@ impl QATModel {
         let mut end = 0.0f32;
         let inv_n = 1.0 / n_win as f32;
         let mut best_eval_mse = f32::MAX;
+        let mut best_eval_top1 = 0.0f64;
         let mut patience_counter = 0usize;
-        // Best-eval checkpoint: deep snapshot of the model taken whenever
-        // eval-MSE improves, so early stopping restores the best weights
-        // instead of returning 200+ steps of post-peak degradation. Empty when
-        // no eval window is configured (then the final weights stand).
+        // Best-eval checkpoint: deep snapshot of the model taken whenever the
+        // selection metric improves, so early stopping restores the best
+        // weights instead of returning 200+ steps of post-peak degradation.
+        // Empty when no eval window is configured (then the final weights
+        // stand). By default the metric is eval-MSE; with `select_top1` it is
+        // eval top-1 (maximized), which avoids restoring confidently-wrong
+        // low-MSE checkpoints.
         let mut best_checkpoint: Option<Model> = None;
 
         for step in 0..self.config.steps {
@@ -1582,8 +1601,17 @@ impl QATModel {
                     (f32::MAX, 0.0)
                 };
                 if eval_teacher.is_some() {
-                    if eval_mse < best_eval_mse - self.config.min_delta {
-                        best_eval_mse = eval_mse;
+                    // Improvement metric: maximize eval top-1 when selected,
+                    // otherwise minimize eval-MSE (top-1 is a discrete count so
+                    // the MSE min_delta notion does not apply to it).
+                    let improved = if self.config.select_top1 {
+                        eval_top1 > best_eval_top1
+                    } else {
+                        eval_mse < best_eval_mse - self.config.min_delta
+                    };
+                    if improved {
+                        best_eval_mse = best_eval_mse.min(eval_mse);
+                        best_eval_top1 = best_eval_top1.max(eval_top1);
                         patience_counter = 0;
                         best_checkpoint = Some(self.model.deep_clone());
                     } else {
@@ -1625,8 +1653,9 @@ impl QATModel {
         }
 
         // Deploy the peak model: if any eval checkpoint was saved, restore it so
-        // the returned weights reflect the best eval-MSE, even when the run ran
-        // to the full step budget without early stopping.
+        // the returned weights reflect the best selection metric (eval-MSE by
+        // default, eval top-1 with `select_top1`), even when the run ran to the
+        // full step budget without early stopping.
         if let Some(best) = best_checkpoint.take() {
             self.model = best;
         }
@@ -2607,6 +2636,54 @@ mod tests {
             restored_mse,
             best_seen,
             final_seen
+        );
+    }
+
+    #[test]
+    fn select_top1_restores_peak_top1_checkpoint() {
+        // Argmax-CE top-1 recruitment (mirror argmax_ce_training_improves_top1)
+        // with a tight patience so the run early-stops, and the top-1-selected
+        // checkpoint must be restored at the peak — NOT the MSE-best.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let eval_window: Vec<u32> = (0..16).collect();
+        let mut qat = QATModel::new(
+            random_model(&config, 4242),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(40)
+                .with_loss(QATLoss::ArgmaxCE)
+                .with_log_interval(1)
+                .with_eval_window(eval_window.clone())
+                .with_patience(8)
+                .with_min_delta(1e-6)
+                .with_select_top1(true),
+        );
+        let mut frozen = qat.model.deep_clone();
+        frozen.clear_cache();
+        let teacher = frozen.forward(&eval_window);
+        qat.train(&[(0..16).collect()]);
+
+        assert!(
+            qat.eval_trace.len() >= 4,
+            "expected a multi-step eval trace, got {}",
+            qat.eval_trace.len()
+        );
+        // The restored model must reproduce the peak top-1 seen on the trace
+        // (MSE selection restores confidently-wrong low-MSE checkpoints with
+        // poor top-1; top-1 selection must not).
+        let peak_top1 = qat
+            .eval_trace
+            .iter()
+            .map(|&(_, _, top1)| top1)
+            .fold(0.0f32, f32::max);
+        assert!(peak_top1 > 0.0, "expected a non-zero top-1 peak on the trace");
+        let (_, restored_top1) =
+            eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, qat.config.identity);
+        assert!(
+            (restored_top1 as f32 - peak_top1).abs() < 1e-3,
+            "top-1 selection did not restore the peak-top-1 checkpoint: restored={} peak={}",
+            restored_top1,
+            peak_top1
         );
     }
 }

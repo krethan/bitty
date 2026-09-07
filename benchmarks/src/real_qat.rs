@@ -275,6 +275,10 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0);
+    // Select the best-checkpoint (and early-stop patience metric) by eval
+    // top-1 instead of eval-MSE — avoids restoring confidently-wrong low-MSE
+    // checkpoints that collapse deployed top-1 (see run #16).
+    let select_top1: bool = std::env::var("QAT_SELECT_TOP1").as_deref() == Ok("1");
     // Restrict the distillation loss to the teacher's top-K tokens per
     // position (masking out the low-ranked long tail). 0 = full vocab.
     let top_k: usize = std::env::var("QAT_TOP_K")
@@ -377,6 +381,7 @@ pub fn bench_real_qat() {
         .with_loss(loss_kind)
         .with_margin(margin)
         .with_ce_mix(ce_mix)
+        .with_select_top1(select_top1)
         .with_lr(lr)
         .with_steps(steps)
         .with_identity(identity);
