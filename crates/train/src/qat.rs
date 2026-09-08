@@ -70,6 +70,24 @@ pub enum QATLoss {
     ArgmaxCE,
 }
 
+/// How the best-checkpoint (and the early-stopping patience metric) is picked
+/// from the per-step held-out eval.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SelectMetric {
+    /// Minimize eval-MSE. Prefers low-MSE "confidently-wrong" checkpoints
+    /// (low squared error, wrong argmax) — that is what collapsed deployed
+    /// top-1 to 0.0% on the blend runs (#15/#16).
+    Mse,
+    /// Maximize eval top-1. Recovers top-1 (run #17 deployed 5.9%) but at the
+    /// cost of calibration: the top-1-optimal checkpoint can have much worse
+    /// MSE/perplexity than the run's low-MSE peak.
+    Top1,
+    /// Maximize eval top-1 **among checkpoints whose eval-MSE stays within
+    /// `mse_ratio` × the run's best eval-MSE**: exclude high-MSE top-1 spikes
+    /// (logit-explosion checkpoints) so the selected point keeps calibration.
+    Hybrid { mse_ratio: f32 },
+}
+
 /// Hyperparameters for end-to-end STE-QAT. The quantization config also
 /// selects the deployment format used by [`QATModel::deploy`].
 #[derive(Debug, Clone)]
@@ -114,13 +132,9 @@ pub struct QATConfig {
     /// `KL + ce_mix * ArgmaxCE`, letting argmax-CE clean up top-1 while KL
     /// keeps calibration / perplexity grounded. Ignored otherwise.
     pub ce_mix: f32,
-    /// Select the best-checkpoint (and the early-stopping patience metric) by
-    /// eval-window **top-1** instead of eval-MSE. MSE-based selection prefers
-    /// "confidently-wrong" checkpoints (low MSE, wrong argmax), which is what
-    /// has been collapsing deployed top-1 to 0% on the blend runs. With this
-    /// flag the checkpoint is the step that maximized held-out top-1. The
-    /// logged eval-MSE is still computed every eval step either way.
-    pub select_top1: bool,
+    /// Selection strategy for the best-checkpoint / early-stop patience metric.
+    /// See [`SelectMetric`]. [`SelectMetric::Hybrid`] uses its `mse_ratio`.
+    pub selection: SelectMetric,
     /// When `Some`, training does NOT reuse the fixed `windows[]` every step:
     /// each step draws a fresh batch of windows (same count / length) randomly
     /// from this token corpus, so the model sees the corpus's diversity
@@ -159,7 +173,7 @@ impl Default for QATConfig {
             top_k: None,
             margin: 1.0,
             ce_mix: 0.0,
-            select_top1: false,
+            selection: SelectMetric::Mse,
             resample_corpus: None,
             log_interval: None,
             eval_window: None,
@@ -238,9 +252,20 @@ pub fn with_margin(mut self, margin: f32) -> Self {
     }
 
     /// Select the best-checkpoint by eval-window top-1 instead of eval-MSE
-    /// (see [`QATConfig::select_top1`]).
+    /// (see [`SelectMetric::Top1`]).
     pub fn with_select_top1(mut self, select: bool) -> Self {
-        self.select_top1 = select;
+        self.selection = if select {
+            SelectMetric::Top1
+        } else {
+            SelectMetric::Mse
+        };
+        self
+    }
+
+    /// Set the best-checkpoint selection strategy explicitly (see
+    /// [`SelectMetric`]).
+    pub fn with_selection(mut self, selection: SelectMetric) -> Self {
+        self.selection = selection;
         self
     }
 
@@ -1427,9 +1452,10 @@ impl QATModel {
         // selection metric improves, so early stopping restores the best
         // weights instead of returning 200+ steps of post-peak degradation.
         // Empty when no eval window is configured (then the final weights
-        // stand). By default the metric is eval-MSE; with `select_top1` it is
-        // eval top-1 (maximized), which avoids restoring confidently-wrong
-        // low-MSE checkpoints.
+        // stand). Selection follows `self.config.selection` (see
+        // [`SelectMetric`]): Mse minimizes eval-MSE, Top1 maximizes eval top-1,
+        // Hybrid maximizes top-1 only among checkpoints whose eval-MSE is within
+        // `mse_ratio` of the run's best eval-MSE.
         let mut best_checkpoint: Option<Model> = None;
 
         for step in 0..self.config.steps {
@@ -1601,13 +1627,22 @@ impl QATModel {
                     (f32::MAX, 0.0)
                 };
                 if eval_teacher.is_some() {
-                    // Improvement metric: maximize eval top-1 when selected,
-                    // otherwise minimize eval-MSE (top-1 is a discrete count so
-                    // the MSE min_delta notion does not apply to it).
-                    let improved = if self.config.select_top1 {
-                        eval_top1 > best_eval_top1
-                    } else {
-                        eval_mse < best_eval_mse - self.config.min_delta
+                    // Improvement metric: maximize eval top-1 when selected
+                    // (top-1 is a discrete count so the MSE min_delta notion
+                    // does not apply to it), otherwise minimize eval-MSE.
+                    let improved = match self.config.selection {
+                        SelectMetric::Mse => {
+                            eval_mse < best_eval_mse - self.config.min_delta
+                        }
+                        SelectMetric::Top1 => eval_top1 > best_eval_top1,
+                        SelectMetric::Hybrid { mse_ratio } => {
+                            // Track the run's true low-MSE peak, then only let
+                            // top-1 recruit within a factor of it — excludes
+                            // high-MSE top-1 spikes (logit-explosion steps).
+                            best_eval_mse = best_eval_mse.min(eval_mse);
+                            let cap = best_eval_mse * mse_ratio;
+                            eval_mse <= cap.max(f32::MIN_POSITIVE) && eval_top1 > best_eval_top1
+                        }
                     };
                     if improved {
                         best_eval_mse = best_eval_mse.min(eval_mse);
@@ -1654,8 +1689,8 @@ impl QATModel {
 
         // Deploy the peak model: if any eval checkpoint was saved, restore it so
         // the returned weights reflect the best selection metric (eval-MSE by
-        // default, eval top-1 with `select_top1`), even when the run ran to the
-        // full step budget without early stopping.
+        // default, eval top-1 with a top-1 / hybrid selection), even when the
+        // run ran to the full step budget without early stopping.
         if let Some(best) = best_checkpoint.take() {
             self.model = best;
         }
@@ -2684,6 +2719,54 @@ mod tests {
             "top-1 selection did not restore the peak-top-1 checkpoint: restored={} peak={}",
             restored_top1,
             peak_top1
+        );
+    }
+
+    #[test]
+    fn hybrid_selection_bounds_restored_mse() {
+        // mse_ratio=1.0 admits only steps AT the run's best eval-MSE, so the
+        // hybrid-restored checkpoint must sit at the low-MSE peak — proving the
+        // gate excludes the high-MSE top-1 spike that pure top-1 selection
+        // (run #17) happily restores.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let eval_window: Vec<u32> = (0..16).collect();
+        let mut qat = QATModel::new(
+            random_model(&config, 4242),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(40)
+                .with_loss(QATLoss::ArgmaxCE)
+                .with_log_interval(1)
+                .with_eval_window(eval_window.clone())
+                .with_patience(100_000)
+                .with_selection(SelectMetric::Hybrid { mse_ratio: 1.0 }),
+        );
+        let mut frozen = qat.model.deep_clone();
+        frozen.clear_cache();
+        let teacher = frozen.forward(&eval_window);
+        qat.train(&[(0..16).collect()]);
+
+        assert!(
+            qat.eval_trace.len() >= 4,
+            "expected a multi-step eval trace, got {}",
+            qat.eval_trace.len()
+        );
+        let best_seen = qat
+            .eval_trace
+            .iter()
+            .map(|&(_, mse, _)| mse)
+            .fold(f32::MAX, f32::min);
+        let (restored_mse, _) =
+            eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, qat.config.identity);
+        // Relative tolerance: rayon-parallel reductions are ~0.25% nondeterministic
+        // between the in-train eval and the post-restore re-measurement. 5% still
+        // proves the gate kept the checkpoint at the low-MSE peak (vs run #17's
+        // top-1 spike at >2x the best MSE).
+        assert!(
+            restored_mse <= best_seen * 1.05 + 1e-3,
+            "hybrid(1.0) must restore a checkpoint near the run's best MSE: restored={} best_seen={}",
+            restored_mse,
+            best_seen
         );
     }
 }

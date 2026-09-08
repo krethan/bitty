@@ -78,9 +78,12 @@ MARGIN="${QAT_MARGIN:-1.0}"
 # Blend weight for argmax-CE into KL (QAT_LOSS=kl + QAT_CE_MIX>0): KL + mix*CE.
 CE_MIX="${QAT_CE_MIX:-0.0}"
 
-# Select the best-checkpoint by eval top-1 instead of eval-MSE (avoids restoring
-# confidently-wrong low-MSE checkpoints that collapse deployed top-1).
+# Best-checkpoint selection: QAT_SELECT_TOP1=1 maximizes eval top-1;
+# QAT_SELECT_HYBRID=1 selects max top-1 among checkpoints within QAT_MSE_RATIO
+# x the run's best eval-MSE (defaults to pure eval-MSE selection).
 SELECT_TOP1="${QAT_SELECT_TOP1:-0}"
+SELECT_HYBRID="${QAT_SELECT_HYBRID:-0}"
+MSE_RATIO="${QAT_MSE_RATIO:-1.25}"
 
 # Resample a fresh batch of windows from the corpus every step instead of
 # reusing one fixed small set (the fix for under-training on ~256 tokens).
@@ -99,7 +102,7 @@ cargo build --release -p bitllm-benchmarks --bin run_benchmarks
 
 echo "=== Real-model KL-QAT long run ==="
 echo "  corpus : $CORPUS_FILE"
-echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K resample=$RESAMPLE margin=$MARGIN ce_mix=$CE_MIX select_top1=$SELECT_TOP1"
+echo "  budget : steps=$STEPS windows=$WINDOWS win=$WIN_LEN lr=$LR gs=$GS loss=$LOSS a8=$A8 identity=$IDENTITY bits=$BITS top_k=$TOP_K resample=$RESAMPLE margin=$MARGIN ce_mix=$CE_MIX select_top1=$SELECT_TOP1 select_hybrid=$SELECT_HYBRID mse_ratio=$MSE_RATIO"
 echo "  stab   : grad_clip=$GRAD_CLIP early_stop=$EARLY patience=$PATIENCE min_delta=$MIN_DELTA warmup=$WARMUP cosine=$COSINE log=$LOG_INTERVAL"
 echo "  start  : $(date)"
 
@@ -126,6 +129,8 @@ QAT_LOG_INTERVAL="$LOG_INTERVAL" \
 QAT_MARGIN="$MARGIN" \
 QAT_CE_MIX="$CE_MIX" \
 QAT_SELECT_TOP1="$SELECT_TOP1" \
+QAT_SELECT_HYBRID="$SELECT_HYBRID" \
+QAT_MSE_RATIO="$MSE_RATIO" \
 ./target/release/run_benchmarks real-qat
 
 echo "  done   : $(date)"

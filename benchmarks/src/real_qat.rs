@@ -12,7 +12,7 @@ use std::fs;
 use bitllm_runtime::loader::{load_safetensors_weights, SafeTensorsLoader};
 use bitllm_runtime::{Model, Sampler};
 use bitllm_tokenizer::BpeTokenizer as Tokenizer;
-use bitllm_train::{mean_sq_error, QATConfig, QATLoss, QATModel};
+use bitllm_train::{mean_sq_error, QATConfig, QATLoss, QATModel, SelectMetric};
 
 use crate::real_inference::{LONG_PROMPT, MODEL_DIR, PROMPT};
 
@@ -275,10 +275,21 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0);
-    // Select the best-checkpoint (and early-stop patience metric) by eval
-    // top-1 instead of eval-MSE — avoids restoring confidently-wrong low-MSE
-    // checkpoints that collapse deployed top-1 (see run #16).
-    let select_top1: bool = std::env::var("QAT_SELECT_TOP1").as_deref() == Ok("1");
+    // Best-checkpoint selection strategy: default eval-MSE. QAT_SELECT_TOP1=1
+    // switches to pure top-1 (avoid restoring confidently-wrong low-MSE
+    // checkpoints); QAT_SELECT_HYBRID=1 selects max top-1 among checkpoints
+    // whose eval-MSE is within QAT_MSE_RATIO × the run's best eval-MSE.
+    let selection = if std::env::var("QAT_SELECT_HYBRID").as_deref() == Ok("1") {
+        let ratio: f32 = std::env::var("QAT_MSE_RATIO")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.25);
+        SelectMetric::Hybrid { mse_ratio: ratio }
+    } else if std::env::var("QAT_SELECT_TOP1").as_deref() == Ok("1") {
+        SelectMetric::Top1
+    } else {
+        SelectMetric::Mse
+    };
     // Restrict the distillation loss to the teacher's top-K tokens per
     // position (masking out the low-ranked long tail). 0 = full vocab.
     let top_k: usize = std::env::var("QAT_TOP_K")
@@ -381,7 +392,7 @@ pub fn bench_real_qat() {
         .with_loss(loss_kind)
         .with_margin(margin)
         .with_ce_mix(ce_mix)
-        .with_select_top1(select_top1)
+        .with_selection(selection)
         .with_lr(lr)
         .with_steps(steps)
         .with_identity(identity);
