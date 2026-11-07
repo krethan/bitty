@@ -325,12 +325,31 @@ pub fn bench_real_qat() {
     let eval_len = eval_len.min(corpus_tokens.len());
     let ppl_tokens: Vec<u32> = corpus_tokens[..eval_len].to_vec();
     let train_scope = &corpus_tokens[eval_len..];
+    // Context length for the sliding-window perplexity report. Longer context
+    // is a more faithful generation-quality metric than the old fixed 16.
+    let ctx: usize = std::env::var("QAT_PPL_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(128)
+        .max(1);
+    // Early-stop/checkpoint-selection window: a cheap prefix of the held-out
+    // slice. The full slice is still used for the final perplexity report, so a
+    // large QAT_EVAL_LEN gives trustworthy numbers without slowing every-step
+    // eval during training.
+    let early_eval_len: usize = std::env::var("QAT_EARLY_EVAL_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| eval_len.min(512))
+        .min(eval_len);
+    let early_tokens: Vec<u32> = ppl_tokens[..early_eval_len].to_vec();
 
     println!(
-        "  corpus: {} chars -> {} tokens (eval held-out {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}\n",
+        "  corpus: {} chars -> {} tokens (eval held-out {}, early-eval {}, ppl ctx {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}\n",
         corpus_text.len(),
         corpus_tokens.len(),
         eval_len,
+        early_eval_len,
+        ctx,
         n_windows,
     );
     let windows: Vec<Vec<u32>> = {
@@ -370,7 +389,6 @@ pub fn bench_real_qat() {
 
     // Perplexity on the corpus against real next-token targets (the honest
     // generation-quality metric QAT is known to improve).
-    let ctx = 16usize;
     let fp32_ppl = {
         let mut m = load_real_model();
         eval_perplexity(&mut m, &ppl_tokens, ctx)
@@ -416,10 +434,10 @@ pub fn bench_real_qat() {
         qat_cfg = qat_cfg.with_grad_clip(c);
     }
     if eval_early {
-        // Early-stop on the held-out ppl slice (already separated from the
+        // Early-stop on the cheap held-out prefix (already separated from the
         // training windows), so a long run stops once it stops improving.
         qat_cfg = qat_cfg
-            .with_eval_window(ppl_tokens.clone())
+            .with_eval_window(early_tokens)
             .with_patience(patience)
             .with_min_delta(min_delta);
     }

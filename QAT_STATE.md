@@ -89,12 +89,15 @@ Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 - Restart-wipe recovery: ArgmaxCE committed `22251f4`; model + corpus restored.
   Run #16 (MSE ckpt): eval MSE 52.29 (0.633x best), top-1 collapsed 0.0%, ppl 91,703.
 
-## Code state (ALL COMMITTED — clean tree)
-- `crates/train/src/qat.rs` — ArgmaxCE + ce_mix blend (`22251f4`); top-1 ckpt
-  select (`27c24aa`); `SelectMetric` enum + hybrid (`0a5499f`).
+## Code state
+- `crates/quantization/src/q4.rs` — int4 step `absmax/7` + per-output-row group
+  scales, legacy fallback (`bc1fa54`).
 - `benchmarks/src/real_qat.rs`, `scripts/qat_long.sh` — `QAT_LOSS=argmaxce|ce`,
   `QAT_CE_MIX`, `QAT_SELECT_TOP1`, `QAT_SELECT_HYBRID`, `QAT_MSE_RATIO`.
-- 36 train tests green, clippy clean (2 pre-existing real_qat.rs warnings).
+- `crates/train/src/qat.rs` — stderr flush (`29e78fb`).
+- Uncommitted: eval hardening (`QAT_PPL_CTX`, `QAT_EARLY_EVAL_LEN`) in
+  `real_qat.rs`, Q4 entries in `real_inference.rs` `quant-quality`.
+- 36 train tests, 43 quantization tests, 102 runtime tests green.
 
 ## Environment
 - Repo: `/home/swilliams/bitty`; release binary `./target/release/run_benchmarks`.
@@ -150,12 +153,27 @@ Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_t
   absolutes are not directly comparable.
 - QAT_STATE.md is a scratch doc, not necessarily committed.
 
+## Eval hardening (2026-11-07)
+- `real_qat.rs`: ppl context is now `QAT_PPL_CTX` (default 128, was fixed 16);
+  `QAT_EVAL_LEN` controls the full held-out report slice, and a new
+  `QAT_EARLY_EVAL_LEN` (default min(len,512)) keeps the every-step early-stop
+  eval cheap. Final FP32/naive/QAT ppl is reported on the full held-out slice.
+- `real_inference.rs` `quant-quality` now includes Q4 body schemes
+  (g128/g64/g32, FP32 head). Q4 g64: logit MSE 29, top-1 75% on the short
+  prompt; ternary is still 0%.
+- Robust baselines (held-out 4096, ctx=256), W4A8 gs=64:
+  FP32 ppl **18.00**, naive **26.08** (1.45x), 1-step QAT 24.71.
+
 ## Active processes
-- NONE. RUN #23 finished 2026-11-07 09:16 CST (early-stopped ~step 700); see
-  result above. Log `/tmp/opencode/qat_q4fix_kl.log`.
+- RUN #24 (FIXED Q4, robust-eval re-validation of #23), log
+  `/tmp/opencode/qat_q4fix_kl_v2.log`, PID 68508, started 2026-11-07 15:28 CST.
+  Same training config as #23 (pure KL, gs=64, W4A8, lr 0.005, MSE selection,
+  early-stop on 512-token prefix, patience 200) but final ppl is measured on
+  4096 held-out tokens at ctx=256 instead of 512 tokens/ctx=16.
+- RUN #23 finished 2026-11-07 09:16 CST (result above; ctx=16 numbers).
 - RUN #22 (broken-quantizer pure KL) was stopped at step 50; its log
   `/tmp/opencode/qat_ce000.log` is from before the fix and is not comparable.
 - Environment restored: corpus at `/tmp/opencode/corpus/corpus_clean.txt`
   (460,507 tokens) and SmolLM2-135M at `/tmp/opencode/models/smollm2/`.
-- `crates/train/src/qat.rs` stderr-flush change committed (`29e78fb`); the Q4
-  quantizer fixes and this doc are currently uncommitted.
+- Committed: Q4 fix `bc1fa54`, stderr-flush `29e78fb`. Eval-hardening changes
+  are uncommitted in `benchmarks/src/real_qat.rs` + `real_inference.rs`.

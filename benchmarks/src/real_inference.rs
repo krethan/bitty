@@ -380,35 +380,41 @@ pub fn bench_quant_quality() {
         "------", "---------", "-------"
     );
 
-    // (label, group_size, outlier_frac, head_scheme)
+    // (label, group_size, outlier_frac, head_scheme, q4)
     // head_scheme: 0 = FP32 head, 1 = ternary (per-neuron), 2 = binary (per-neuron)
     //
     // Note: head_scheme 0 keeps the lm_head fully FP32 while quantizing only
     // the body. This isolates whether the top-1 collapse comes from body
     // quantization alone (even a perfect head can't read garbage hidden states).
-    let schemes: &[(&str, usize, f64, u8)] = &[
-        ("FP32", 0, 0.0, 0),
+    let schemes: &[(&str, usize, f64, u8, bool)] = &[
+        ("FP32", 0, 0.0, 0, false),
         // Body-quantized only, FP32 head: established that even grouped body
         // breaks top-1 entirely, so the lever is the BODY, not the head.
-        ("ternary global (body, FP32 head)", 0, 0.0, 0),
-        ("ternary grouped g64 (body, FP32 head)", 64, 0.0, 0),
+        ("ternary global (body, FP32 head)", 0, 0.0, 0, false),
+        ("ternary grouped g64 (body, FP32 head)", 64, 0.0, 0, false),
         // Body outlier sweep: keep a fraction of body channels exact.
-        ("ternary grouped g64 + 0.5% outliers", 64, 0.005, 0),
-        ("ternary grouped g64 + 1% outliers", 64, 0.01, 0),
-        ("ternary grouped g64 + 2% outliers", 64, 0.02, 0),
+        ("ternary grouped g64 + 0.5% outliers", 64, 0.005, 0, false),
+        ("ternary grouped g64 + 1% outliers", 64, 0.01, 0, false),
+        ("ternary grouped g64 + 2% outliers", 64, 0.02, 0, false),
+        // Q4 (4-bit) body, FP32 head. g64 ~= 7.1x effective compression.
+        ("q4 grouped g128 (body, FP32 head)", 128, 0.0, 0, true),
+        ("q4 grouped g64 (body, FP32 head)", 64, 0.0, 0, true),
+        ("q4 grouped g32 (body, FP32 head)", 32, 0.0, 0, true),
         // Reference: prior head-quantized schemes for context.
-        ("ternary grouped g64 + head(tern,per-neuron)", 64, 0.0, 1),
-        ("ternary global + head(tern,per-neuron)", 0, 0.0, 1),
-        ("ternary grouped g64 + head(binary,per-neuron)", 64, 0.0, 2),
+        ("ternary grouped g64 + head(tern,per-neuron)", 64, 0.0, 1, false),
+        ("ternary global + head(tern,per-neuron)", 0, 0.0, 1, false),
+        ("ternary grouped g64 + head(binary,per-neuron)", 64, 0.0, 2, false),
     ];
 
-    for &(name, gs, ofrac, head) in schemes {
+    for &(name, gs, ofrac, head, q4) in schemes {
         if name == "FP32" {
             let (mse, top1) = scheme_agreement(&mut fp32, &ref_logits, &tokens, vocab);
             println!("  {:<40} {:>12.3e} {:>9.1}%", name, mse, top1 * 100.0);
             continue;
         }
-        let qcfg = if gs == 0 {
+        let qcfg = if q4 {
+            QuantConfig::q4_grouped(gs).without_a8()
+        } else if gs == 0 {
             QuantConfig::ternary_with_outliers(ofrac).without_a8()
         } else {
             QuantConfig::ternary_grouped_with_outliers(ofrac, gs).without_a8()
