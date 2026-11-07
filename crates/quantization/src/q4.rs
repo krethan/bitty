@@ -31,21 +31,29 @@ pub fn quantize_q4_grouped(tensor: &Tensor, group_size: usize) -> QuantizedTenso
     let num_neurons = if tensor.shape().len() >= 2 { n / k } else { 1 };
     let src_slice = src.as_f32_slice();
 
-    // Compute per-group absmax scale.
-    let mut scales = Vec::with_capacity(num_groups);
-    for g in 0..num_groups {
-        let lo = g * group_size;
-        let hi = (lo + group_size).min(k);
-        let mut max_val = 0.0f32;
-        for row in 0..num_neurons {
+    // Compute per-output-row, per-group quantization steps. The step is
+    // absmax / 7 so the largest weight in each row/group maps to the ±7 int4
+    // level (16 levels total). Dividing by the absmax directly would normalize
+    // everything into [-1, 1] and collapse the encoding to {-1, 0, +1}.
+    //
+    // Scales are indexed `row * num_groups + g`: every output neuron gets its
+    // own scale per group. Sharing one scale across all output rows (the old
+    // layout) is far too coarse — rows with smaller weights get crushed by the
+    // global absmax.
+    let mut scales = vec![0.0f32; num_neurons * num_groups];
+    for row in 0..num_neurons {
+        for g in 0..num_groups {
+            let lo = g * group_size;
+            let hi = (lo + group_size).min(k);
+            let mut max_val = 0.0f32;
             for col in lo..hi {
                 let v = src_slice[row * k + col].abs();
                 if v > max_val {
                     max_val = v;
                 }
             }
+            scales[row * num_groups + g] = max_val / 7.0;
         }
-        scales.push(max_val);
     }
 
     // Pack 2 weights per byte (low nibble = first weight, high = second).
@@ -57,7 +65,7 @@ pub fn quantize_q4_grouped(tensor: &Tensor, group_size: usize) -> QuantizedTenso
     for row in 0..num_neurons {
         for col in 0..k {
             let g = col / group_size;
-            let scale = scales[g];
+            let scale = scales[row * num_groups + g];
             let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
             let v = src_slice[row * k + col];
             let nibble = q4_encode(v * inv_scale);
@@ -109,6 +117,21 @@ pub fn q4_decode_nibble(nibble: u8) -> i32 {
     }
 }
 
+/// Look up the quantization step for output row `row`, group `g`.
+///
+/// Current tensors store one scale per output row per group
+/// (`len == num_neurons * num_groups`). Tensors produced by the older layout
+/// stored a single scale per group (`len == num_groups`); support both so any
+/// pre-existing packed weights still dequantize correctly.
+#[inline]
+pub(crate) fn q4_scale(scales: &[f32], num_groups: usize, row: usize, g: usize) -> f32 {
+    if scales.len() == num_groups {
+        scales[g]
+    } else {
+        scales[row * num_groups + g]
+    }
+}
+
 /// Dequantize a 4-bit packed QuantizedTensor back to f32.
 pub fn q4_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     let n = qtensor.num_elements();
@@ -123,11 +146,12 @@ pub fn q4_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     let out_slice = result.as_f32_slice_mut();
 
     let group_size = qtensor.config.group_size;
+    let num_groups = k.div_ceil(group_size);
 
     for row in 0..num_neurons {
         for col in 0..k {
             let g = col / group_size;
-            let scale = qtensor.scales[g];
+            let scale = q4_scale(&qtensor.scales, num_groups, row, g);
             let byte_idx = (col / 2) * num_neurons + row;
             let byte = qtensor.data[byte_idx];
             let nibble = if col % 2 == 0 {
@@ -178,6 +202,45 @@ mod tests {
     }
 
     #[test]
+    fn test_q4_uses_full_int4_range() {
+        // Absmax maps to the ±7 level, so the per-group scale must be
+        // absmax / 7 (the quantization step), not absmax itself. With the
+        // wrong scale every value normalizes into [-1, 1] and only three
+        // levels {-1, 0, +1} survive.
+        let step = 0.125f32;
+        let levels = [
+            -7.0f32, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+            7.0,
+        ];
+        let data: Vec<f32> = levels.iter().map(|l| l * step).collect();
+        let t = Tensor::from_slice(&data, &[16]);
+        let qt = quantize_q4_grouped(&t, 16);
+
+        assert!(
+            (qt.scales[0] - step).abs() < 1e-6,
+            "scale {} should equal absmax/7 = {}",
+            qt.scales[0],
+            step
+        );
+
+        let reconstructed = q4_dequantize(&qt);
+        let mut distinct = std::collections::BTreeSet::new();
+        for (i, &orig) in data.iter().enumerate() {
+            let recon = reconstructed.get_flat_f32(i);
+            assert!(
+                (orig - recon).abs() <= step * 0.5 + 1e-6,
+                "index {i}: orig {orig} reconstructed {recon}"
+            );
+            distinct.insert((recon / step).round() as i32);
+        }
+        assert!(
+            distinct.len() >= 15,
+            "expected the full int4 range, got {} distinct levels",
+            distinct.len()
+        );
+    }
+
+    #[test]
     fn test_q4_compression() {
         let data: Vec<f32> = (0..1024).map(|i| (i as f32 - 512.0) / 512.0).collect();
         let t = Tensor::from_slice(&data, &[1024]);
@@ -204,13 +267,27 @@ mod tests {
         }
         let t = Tensor::from_slice(&data, &[2, 8]);
         let qt = quantize_q4_grouped(&t, 4);
-        assert_eq!(qt.scales.len(), 2);
-        // Group 0 scale should be much larger than group 1.
+        // One scale per output row per group: 2 rows x 2 groups.
+        assert_eq!(qt.scales.len(), 4);
+        // Within each row, group 0 (magnitude ~3) dominates group 1 (~0.3).
         assert!(
             qt.scales[0] > 5.0 * qt.scales[1],
-            "group 0 scale ({}) should dominate group 1 ({})",
+            "row 0 group 0 scale ({}) should dominate group 1 ({})",
             qt.scales[0],
             qt.scales[1]
+        );
+        assert!(
+            qt.scales[2] > 5.0 * qt.scales[3],
+            "row 1 group 0 scale ({}) should dominate group 1 ({})",
+            qt.scales[2],
+            qt.scales[3]
+        );
+        // Rows get independent scales: row 1's group 0 is larger.
+        assert!(
+            qt.scales[2] > qt.scales[0],
+            "row 1 scale ({}) should exceed row 0 scale ({})",
+            qt.scales[2],
+            qt.scales[0]
         );
     }
 }

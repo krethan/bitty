@@ -1,20 +1,81 @@
-# QAT State (updated 2026-09-07 ~19:55 MDT)
+# QAT State (updated 2026-11-06 ~23:20 CST)
 
 Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 
-## RUN #18 (active) — HYBRID CHECKPOINT SELECTION
-- Same deterministic trajectory as #16/#17 (ce_mix=1.0, seed fixed), but
-  selection = [`SelectMetric::Hybrid { mse_ratio: 1.25 }`]: max eval top-1
-  among checkpoints whose eval-MSE ≤ 1.25 × the run's best eval-MSE.
-- Goal: keep #17's top-1 gains (~5%) while restoring #16-class calibration
-  (ppl ~91k → hopefully much lower). Code: committed `0a5499f`.
-- Env: `QAT_SELECT_HYBRID=1`, `QAT_MSE_RATIO=<n>`. Bin has both. Log
-  `/tmp/opencode/qat_hybrid.log`, PID 8492, launch 19:54 MDT. ~6h or early-stop.
-- New config enum `SelectMetric { Mse, Top1, Hybrid{mse_ratio} }` replaces the
-  `select_top1` bool (builder `with_select_top1(bool)` kept for compat; new
-  `with_selection(SelectMetric)`). New test
-  `hybrid_selection_bounds_restored_mse` (mse_ratio=1.0 → restored checkpoint
-  sits at low-MSE peak). 36 train tests green, clippy clean, committed `0a5499f`.
+## CRITICAL FIX (2026-11-06): Q4 QUANTIZER WAS BROKEN — prior conclusions invalid
+- `quantize_q4_grouped` normalized by the group absmax (`inv_scale = 1/max_val`)
+  then rounded to int4, so every value landed in [-1, 1] and only {-1, 0, +1}
+  were ever used. The "4-bit" path was effectively 3-level. Fixed: per-group
+  step is now `absmax / 7`, so absmax maps to the ±7 int4 level.
+- Scales were also a single absmax per column block **shared across all output
+  rows** (the ternary design). Q4 now uses **per-output-row, per-group** scales,
+  indexed `row * num_groups + g` (legacy single-scale tensors still dequantize
+  via a fallback in `q4_scale`). Updated packing, dequant, `fused_q4_matmul`,
+  and `fused_q4_int8_matmul`.
+- Tests: new `test_q4_uses_full_int4_range` (would fail on the old 3-level
+  behavior) + updated 2D per-row-scale test. 43 quantization tests green.
+  Uncommitted in the working tree.
+- New naive Q4 baselines (eval 512, FP32 ppl 61.66), with fixed quantizer:
+  | config | top-1 | ppl | eff. compression |
+  |---|---|---|---|
+  | gs=64 A8=1 | 64.7% | 123.2 | ~7.1x |
+  | gs=64 A8=0 | 68.6% | 108.7 | ~7.1x |
+  | gs=8 A8=0 | 78.4% | 104.5 | ~4.0x (scale overhead) |
+  Generation at gs=64 is now **coherent** ("...very interesting animal. It is a
+  small fox..."), not `"\n\n\n"` spam.
+- Consequence: runs #18–#22 were recovering from a crippled quantizer, so the
+  "quantization is walled / coherence unsolved" conclusions do NOT apply to the
+  fixed Q4 path. Q4 is now in the normal category (naive ~1.7–1.8x FP32 ppl).
+
+## RUN #23 RESULT (FIXED Q4 — BEST RESULT BY FAR)
+- Pure KL, gs=64, W4A8, MSE checkpoint selection, ce_mix=0. Ran 2026-11-06
+  23:20 → 2026-11-07 09:16 CST, early-stopped ~step 700/1500 (best eval-MSE
+  5.81 at step 500, then patience 200). Log `/tmp/opencode/qat_q4fix_kl.log`.
+- **Deployed: eval MSE 9.65 (0.794x naive), top-1 64.7%, ppl 78.86.**
+  Compare: naive W4A8 ppl 123.19 / top-1 64.7%; FP32 ppl 61.66 / top-1 100%.
+  QAT closed naive→FP32 ppl from 2.0x to **1.28x**.
+- Generation is coherent (grammatical, mildly repetitive):
+  "The quick brown fox is a fox that is very fast and can run at a speed of
+  100 miles an hour..." vs the old `"\n\n\n"` spam.
+- Eval-MSE was noisy across steps (5.8–20.6) for a nearly flat train-MSE; the
+  best checkpoint happened to land at step 500. Top-1 stayed ~65–72% throughout.
+
+## RUN #18 RESULT (HYBRID CHECKPOINT SELECTION — BEST CALIBRATION SO FAR)
+- ce_mix=1.0 + `SelectMetric::Hybrid { mse_ratio: 1.25 }`, early-stopped
+  step 350/1500 (~2h, 2026-11-02). Log `/tmp/opencode/qat_hybrid.log`.
+- Eval trace (train window): MSE 80.3 → 81.7 → 84.0 → 81.7 → 79.0 → 96.2 → 70.5;
+  top-1 0 → 2.5 → **10.2** → 10.0 → 10.2 → 3.9 → 9.8.
+- **Deployed: eval MSE 112.28 (1.815x this run's naive 61.87), top-1 5.9%,
+  ppl 17,543.80.** Matches #17's deployed top-1 (5.9%) but ~12x lower ppl
+  (216,668 → 17,544) → hybrid selection achieved its goal.
+- Caveat: this session's baselines differ from 09-07 (naive MSE 61.87 vs 82.63,
+  naive top-1 0.0% vs 3.9%, FP32 ppl 61.66 vs 116.04) because the regenerated
+  corpus's held-out slice differs; cross-session absolutes are only approximate.
+- Generation still degenerate (`"\n\n\n"` spam). Coherence remains unsolved.
+- Code: `SelectMetric { Mse, Top1, Hybrid{mse_ratio} }` committed `0a5499f`.
+  Env `QAT_SELECT_HYBRID=1`, `QAT_MSE_RATIO=<n>`. 36 train tests green.
+
+## RUN #21 RESULT (ce_mix=0.10 — WORSE THAN #19)
+- Hybrid(1.25), early-stopped ~step 350 (2026-11-05). Log `/tmp/opencode/qat_ce010.log`.
+- Eval top-1 mostly collapsed (6.6 → 2.9 → 0.0 ... 0.0), best eval-MSE 71.47.
+- Deployed: eval MSE 107.43 (1.736x), top-1 5.9%, ppl 124,990. Worse than #19 on MSE/ppl.
+- Generation changed qualitatively: `"with with with the the ... up up up"` (word repetition
+  instead of newline spam) — still degenerate.
+- Takeaway: 0.25 is a sweet spot; going lower does not keep improving calibration.
+
+## RUN #19 RESULT (ce_mix=0.25 — NEW BEST CALIBRATION)
+- Hybrid(1.25), early-stopped step ~450/1500 (2026-11-04 ~04:03 CST). Log
+  `/tmp/opencode/qat_ce025.log`. Trace top-1: 5.9 → 4.7 → 3.5 → 7.4 → 8.6 → 2.7 →
+  **9.8** (s350) → 6.6 → 2.9; eval-MSE best 66.4 (s350).
+- **Deployed: eval MSE 76.17 (1.231x), top-1 5.9%, ppl 12,605.95.** Beats #18 on
+  both MSE ratio (1.23x vs 1.82x) and ppl (12.6k vs 17.5k) at the same deployed top-1.
+- Generation still `"\n\n\n"` spam. Best ppl/calibration of the current (new-corpus) regime;
+  #12's 9,328 was a different session/baseline, not directly comparable.
+
+## RUN #20 RESULT (ce_mix=0.5 — DIVERGED)
+- Early-stopped ~step 200. Train-MSE rose 15.19 → 19.04; eval-MSE 392 → 101 → 831 → 834.
+- Deployed: eval MSE 996.5 (16.1x), top-1 5.9%, ppl 869,417,480, gen `"\n\n\n"`.
+- Takeaway: ce_mix is NOT a smooth dial — 0.5 is unstable while 0.25 and 1.0 are stable.
 
 ## RUN #17 RESULT (TOP-1 CHECKPOINT SELECTION — WORKED)
 - ce_mix=1.0 + QAT_SELECT_TOP1=1, early-stopped step 350/1500 (13:20→19:19, ~6h).
@@ -55,10 +116,16 @@ Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 | #15 | KL + 2·ArgmaxCE | 0.653x (54.0) | 0.0% | 136,185 | best MSE; top-1 collapsed |
 | #16 | KL + 1·ArgmaxCE | **0.633x (52.3)** | 0.0% | 91,703 | best MSE ever; top-1 collapsed at deploy |
 | #17 | KL + 1·ArgmaxCE + top-1 ckpt | 1.182x (97.7) | **5.9%** | 216,668 | top-1 beat naive; MSE/ppl worse than #16 |
-| #18 | KL + 1·ArgmaxCE + hybrid(1.25) | (running) | (running) | (running) | aiming for #17 top-1 + #16 ppl |
+| #18 | KL + 1·ArgmaxCE + hybrid(1.25) | 1.815x (112.3)* | **5.9%** | **17,544** | top-1 tied #17, ppl 12x better; *new-corpus baseline 61.87 |
+| #19 | KL + 0.25·ArgmaxCE + hybrid(1.25) | **1.231x (76.2)** | **5.9%** | **12,606** | new best in this regime: best MSE+ppl at same top-1 |
+| #20 | KL + 0.5·ArgmaxCE + hybrid(1.25) | 16.1x (996.5) | 5.9% | 8.7e8 | diverged; ce_mix non-monotonic |
+| #21 | KL + 0.10·ArgmaxCE + hybrid(1.25) | 1.736x (107.4) | 5.9% | 124,990 | worse than #19; gen = word repetition |
+| #22 | KL + 0·ArgmaxCE + hybrid(1.25) | (running) | (running) | (running) | pure KL; best eval-MSE 74.3, top-1 still improving |
+| #23 | FIXED Q4, KL, gs=64, W4A8, MSE sel | **0.794x naive (9.65)** | **64.7%** | **78.86** | best ever; naive=123.2, FP32=61.66; coherent gen |
 
 Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_tops1.log` (#17),
-`/tmp/opencode/qat_hybrid.log` (#18).
+`/tmp/opencode/qat_hybrid.log` (#18), `/tmp/opencode/qat_ce025.log` (#19),
+`/tmp/opencode/qat_ce050.log` (#20).
 
 ## Key findings / laws
 1. **naive Q4 baseline**: eval MSE 82.63, top-1 3.9%, ppl 30,165,323. FP32: top-1 100%, ppl 116.04.
@@ -67,15 +134,28 @@ Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_t
 4. **Every dimension is a dial**: #12 ppl / #13&16 MSE / #14&17 top-1 all trade each other off.
 5. **Top-1 checkpoint selection fixes the "confidently-wrong restore"** (#17 deployed 5.9% vs
    #16's 0.0% on an identical trajectory). Its cost is worse calibration (1.18x, ppl 216k).
-6. Selection strategies are evaluated on a fully deterministic trajectory — differences between
-   runs #16/#17/#18 are PURELY which checkpoint got restored/deployed.
+6. Selection is post-hoc on a deterministic trajectory: with a fixed loss/config, differences are
+   PURELY which checkpoint got restored/deployed. Changing ce_mix changes the trajectory itself.
 7. Train-time eval window (corpus head) != deploy metric (LONG_PROMPT).
+8. **ce_mix is non-monotonic**: 0.25 is stable and best-calibrated, 1.0 stable, 0.5 diverges.
+   Lower ce_mix → better ppl/MSE at the same deployed top-1 (5.9%).
 
-## Next moves (after #18 lands)
-- If hybrid gets top-1 ~≥4% AND ppl/MSE beat #17 clearly: dial mse_ratio (1.1/1.5) to map the
-  frontier; consider ce_mix scan; then attack coherent generation (ppl→) with pure-KL fine-tune
-  seeded from the hybrid checkpoint.
+## Next moves
+- Watch RUN #23 (fixed Q4). Baseline to beat: FP32 ppl 61.66, naive W4A8 ppl 123.2,
+  top-1 64.7%. Target: QAT ppl close to FP32 with coherent deploy generation.
+- If #23 plateaus: try A8=0 (naive ppl 108.7), gs=32 for finer scales, or LR
+  warmup+cosine. Do NOT re-tune ce_mix/hybrid on the old broken-quantizer results.
+- Consider committing the Q4 quantizer fix (q4.rs, qmatmul.rs) once validated.
+- Re-baseline caveat: always record naive/FP32 alongside each run; cross-session
+  absolutes are not directly comparable.
 - QAT_STATE.md is a scratch doc, not necessarily committed.
 
-## Active process
-- run #18, log `/tmp/opencode/qat_hybrid.log`, PID 8492. First `[qat] step` line ~45-50 min in.
+## Active processes
+- NONE. RUN #23 finished 2026-11-07 09:16 CST (early-stopped ~step 700); see
+  result above. Log `/tmp/opencode/qat_q4fix_kl.log`.
+- RUN #22 (broken-quantizer pure KL) was stopped at step 50; its log
+  `/tmp/opencode/qat_ce000.log` is from before the fix and is not comparable.
+- Environment restored: corpus at `/tmp/opencode/corpus/corpus_clean.txt`
+  (460,507 tokens) and SmolLM2-135M at `/tmp/opencode/models/smollm2/`.
+- `crates/train/src/qat.rs` stderr-flush change committed (`29e78fb`); the Q4
+  quantizer fixes and this doc are currently uncommitted.

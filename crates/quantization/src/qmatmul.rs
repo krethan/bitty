@@ -1893,7 +1893,6 @@ fn fused_q4_matmul_grouped_aligned(
         .for_each(|(in_row, out_row)| {
             let mut acc = vec![0.0f32; n];
             for g in 0..num_groups {
-                let scale = weight.scales[g];
                 let col_start = g * gs;
                 let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
                 let group_pairs = (col_end - col_start) / 2;
@@ -1901,12 +1900,7 @@ fn fused_q4_matmul_grouped_aligned(
                 let mut luts = Vec::with_capacity(group_pairs);
                 for p in 0..group_pairs {
                     let col = col_start + p * 2;
-                    let mut lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
-                    if scale != 1.0 {
-                        for v in lut.iter_mut() {
-                            *v *= scale;
-                        }
-                    }
+                    let lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
                     luts.push(lut);
                 }
 
@@ -1916,7 +1910,8 @@ fn fused_q4_matmul_grouped_aligned(
                         let byte = data[((col_start + p * 2) / 2) * n + j];
                         gacc += lut[byte as usize];
                     }
-                    acc[j] += gacc;
+                    let scale = crate::q4::q4_scale(&weight.scales, num_groups, j, g);
+                    acc[j] += gacc * scale;
                 }
             }
             out_row.copy_from_slice(&acc);
@@ -1972,7 +1967,6 @@ pub fn fused_q4_int8_matmul(
             let act_scale = act_scales[i];
 
             for g in 0..num_groups {
-                let scale = weight.scales[g];
                 let col_start = g * gs;
                 let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
                 let group_pairs = (col_end - col_start) / 2;
@@ -1991,6 +1985,7 @@ pub fn fused_q4_int8_matmul(
                         let byte = data[((col_start + p * 2) / 2) * n + j];
                         acc += lut[byte as usize];
                     }
+                    let scale = crate::q4::q4_scale(&weight.scales, num_groups, j, g);
                     out_row[j] += acc as f32 * (scale / act_scale);
                 }
             }
