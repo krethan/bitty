@@ -40,6 +40,7 @@ use bitllm_runtime::bitlinear::BitLinear;
 use bitllm_runtime::config::ModelConfig;
 use bitllm_runtime::model::Model;
 use bitllm_tensor::{DType, Tensor};
+use std::io::Write;
 
 /// Distillation objective distilled against the frozen FP32 teacher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1675,13 +1676,17 @@ impl QATModel {
                                 eval_mse,
                                 eval_top1 * 100.0
                             );
+                            let _ = std::io::stderr().flush();
                         }
-                        _ => eprintln!(
-                            "[qat] step {:>4}/{}  train-MSE {:>9.4}",
-                            step + 1,
-                            self.config.steps,
-                            end
-                        ),
+                        _ => {
+                            eprintln!(
+                                "[qat] step {:>4}/{}  train-MSE {:>9.4}",
+                                step + 1,
+                                self.config.steps,
+                                end
+                            );
+                            let _ = std::io::stderr().flush();
+                        }
                     }
                 }
             }
