@@ -1,4 +1,4 @@
-# QAT State (updated 2026-11-06 ~23:20 CST)
+# QAT State (updated 2026-11-09 ~01:10 CST)
 
 Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 
@@ -39,6 +39,131 @@ Resume context for the SmolLM2-135M Q4 quantization-recovery project.
   100 miles an hour..." vs the old `"\n\n\n"` spam.
 - Eval-MSE was noisy across steps (5.8–20.6) for a nearly flat train-MSE; the
   best checkpoint happened to land at step 500. Top-1 stayed ~65–72% throughout.
+
+## RUN #24 RESULT (FIXED Q4, ROBUST EVAL — SOBERING)
+- Same recipe as #23 but held-out 4096 tokens and final ppl at ctx=256. The
+  training corpus therefore starts at 4096 (not 512), so the trajectory differs
+  from #23. Ran 2026-11-07 15:43 → 2026-11-08 01:37 CST, early-stopped ~step
+  550/1500. Log `/tmp/opencode/qat_q4_gs64_a8_1.log`; checkpoint
+  `/tmp/opencode/ckpt/qat_q4_gs64_a8_1.bin` (424 MB, 7 projections/layer).
+- **Robust eval: FP32 ppl 18.00, naive 26.08, QAT 23.26** (0.892x naive,
+  1.29x FP32). Eval MSE 9.73 (0.80x naive). **top-1 52.9% (down from naive
+  64.7%)**; generation repetitive ("very common fox in the country...").
+- Verdict: QAT improves calibration/perplexity modestly, but the ctx=16 numbers
+  (#23: 0.64x naive) overstated the gain. Robustly it is ~11% ppl improvement
+  plus a top-1 regression: MSE-selection trades top-1 for calibration.
+- Caveat: eval is logged every 50 steps, so the true best checkpoint can sit
+  between logged points (patience may count from an unlogged low-MSE step).
+
+## CHECKPOINT SWEEP RESULT (post-hoc from #24 latent, robust eval)
+- Re-deployed the gs=64/A8=1-trained latent at other configs (no retraining).
+  Log `/tmp/opencode/qat_q4_sweep.log`. FP32 ppl 18.00 throughout.
+
+  | config | naive ppl | naive top-1 | QAT ppl | QAT top-1 |
+  |---|---|---|---|---|
+  | gs16 A8=1 | 23.03 | 74.5% | 24.17 | 58.8% |
+  | gs16 A8=0 | **22.34** | **74.5%** | 23.58 | 56.9% |
+  | gs32 A8=1 | 23.51 | 66.7% | 24.24 | 52.9% |
+  | gs32 A8=0 | 22.82 | 68.6% | 23.51 | 51.0% |
+  | gs64 A8=1 | 26.08 | 64.7% | 23.26 | 52.9% |
+  | gs64 A8=0 | 25.10 | 68.6% | **22.73** | 58.8% |
+  | gs128 A8=1 | 28.53 | 66.7% | 26.04 | 60.8% |
+  | gs128 A8=0 | 27.48 | 70.6% | 25.30 | 54.9% |
+  | ternary gs64 | ~2.8e8 | 0% | ~3.4e8 | 0% |
+
+- Findings:
+  1. **A8=0 helps everywhere** (better ppl and top-1 at gs16/32/64/128).
+  2. **Finer groups help naive a lot**: gs16 A8=0 naive = ppl 22.34, top-1 74.5%
+     (1.24x FP32) — better than the #24 QAT result on both metrics, at lower
+     compression (~5x vs ~7.1x).
+  3. **QAT trades top-1 for calibration**: at gs64 it improves ppl (26.08→23.26)
+     but drops top-1 (64.7→52.9). Same pattern at gs64 A8=0 (25.10→22.73,
+     68.6→58.8).
+  4. Cross-gs deploy is out-of-distribution (latent trained at gs64/A8=1), so
+     "QAT hurts at gs16/32" is not a fair test — but gs64 rows are fair and
+     already show the top-1 regression.
+  5. Ternary deploy from a Q4 latent is catastrophic (ppl ~1e8, 0% top-1) —
+     expected; ternary needs its own QAT.
+- Consequence: naive Q4 gs32 A8=0 (~6.4x, ppl 22.82, top-1 68.6%) or gs16 A8=0
+  (~5x, ppl 22.34, top-1 74.5%) are strong, and beat #24 QAT on top-1. QAT as
+  configured is not clearly worth it yet.
+
+## RUN #25 RESULT (FAIR Q4 RETEST AT gs32/A8=0 — BEST BALANCED RESULT)
+- Restarted after the 2026-11-08 power outage (see Active processes); the
+  original attempt was lost. Log `/tmp/opencode/qat_q4_gs32_a8_0_hybrid.log`,
+  latent ckpt `/tmp/opencode/ckpt/qat_q4_gs32_a8_0_hybrid.bin`. Started
+  2026-11-09 01:08 CST, finished ~05:35 CST (~4.5h), early-stopped ~step 300/1500
+  (best eval-MSE 5.51 at step 100, patience 200).
+- Robust eval (held-out 4096, ctx=256): FP32 ppl **18.00**, naive **22.82 /
+  top-1 68.6%**, QAT **21.33 / top-1 72.5%** (eval MSE 6.14, 0.868x naive).
+- **Unlike gs64 (#24), QAT improves BOTH ppl (22.82→21.33) and top-1
+  (68.6→72.5%).** Finer groups + A8=0 + hybrid(1.25) selection avoids the
+  top-1 regression. QAT is 1.185x FP32 ppl (naive 1.268x), ~6.4x compression.
+- Generation coherent but repetitive ("It is a fox with a long, bushy tail...").
+- Early eval trace (steps 50–250): top-1 73.4 → 73.0 → 72.1 → 72.9 → 70.3;
+  eval-MSE min 5.51 at step 100. Final deployed eval-MSE 6.14 on the full slice.
+
+## RUN #28 RESULT (FAIR Q4 RETEST AT gs128/A8=0 — DOMINATED; FRONTIER KNEE IS gs64)
+- Same winning recipe, gs=128. Log
+  `/tmp/opencode/qat_q4_gs128_a8_0_hybrid.log`, latent ckpt
+  `/tmp/opencode/ckpt/qat_q4_gs128_a8_0_hybrid.bin`. Started 2026-11-11 16:27
+  CST, finished 2026-11-12 02:05 CST (~9.6h), early-stopped ~step 800/1500 (new
+  eval-MSE low 9.41 at step 700 reset patience).
+- Robust eval (held-out 4096, ctx=256): FP32 ppl **18.00**, naive **27.48 /
+  top-1 70.6%** (eval MSE 7.94), QAT **23.29 / top-1 60.8%** (eval MSE 7.93,
+  1.000x naive).
+- QAT improves ppl (27.48→23.29, 1.294x FP32) but **top-1 collapses 70.6→60.8
+  (−9.8 pts)** even though early-eval top-1 peaked at 72.1%. Hybrid selected on
+  the early corpus-prefix top-1; it did not transfer to the LONG_PROMPT deploy
+  metric.
+- Generation: naive is degenerate ("is a dog is a dog...") while QAT is coherent
+  — but that is cold comfort given the top-1 loss.
+- **Verdict: gs128 is dominated by gs64** (22.37 / 74.5% at 7.1x vs 23.29 /
+  60.8% at 7.5x). Only ~5% more compression for ~10 pts top-1 and worse ppl.
+- **Final Q4 frontier (A8=0, hybrid):** gs16 5x / 20.77 / 74.5%; gs32 6.4x /
+  21.33 / 72.5%; **gs64 7.1x / 22.37 / 74.5% (knee)**; gs128 7.5x / 23.29 /
+  60.8%.
+
+## RUN #27 RESULT (FAIR Q4 RETEST AT gs64/A8=0 — BEST COMPRESSION/QUALITY POINT)
+- Same winning recipe, gs=64. Log `/tmp/opencode/qat_q4_gs64_a8_0_hybrid.log`,
+  latent ckpt `/tmp/opencode/ckpt/qat_q4_gs64_a8_0_hybrid.bin`. Started
+  2026-11-10 21:54 CST, finished 2026-11-11 02:46 CST (~4.9h), early-stopped
+  ~step 350/1500 (best early eval-MSE 9.13 at step 100; hybrid selected it).
+- Robust eval (held-out 4096, ctx=256): FP32 ppl **18.00**, naive **25.10 /
+  top-1 68.6%** (eval MSE 12.02), QAT **22.37 / top-1 74.5%** (eval MSE 8.99,
+  0.748x naive).
+- **Best compression/quality point so far:** 1.243x FP32 ppl at ~7.1x. QAT adds
+  +5.9 pts top-1 over naive and ties #26's best 74.5%, while gs32 (#25) managed
+  only 72.5% at 6.4x. This beat the pre-run estimate (ppl ~23, top-1 ~70%).
+- Early eval trace: s50 68.9%/12.19; s100 **68.8%/9.13 (selected)**; s150
+  70.1%/9.48; s200 68.4%/14.50; s250 70.5%/13.70; s300 70.5%/16.27. Deployed
+  LONG_PROMPT top-1 (74.5%) again exceeds the early corpus-prefix top-1 — the
+  selection/deploy metric mismatch persists.
+- Generation coherent but repetitive ("It is a fox that is very fast...").
+- **Revised frontier:** gs64 (7.1x, ppl 22.37, top-1 74.5%) now dominates gs32
+  (6.4x, 21.33, 72.5%); gs16 (5x, 20.77, 74.5%) only wins on ppl.
+
+## RUN #26 RESULT (FAIR Q4 RETEST AT gs16/A8=0 — BEST PPL & TOP-1)
+- Same winning recipe as #25 but gs=16. Log
+  `/tmp/opencode/qat_q4_gs16_a8_0_hybrid.log`, latent ckpt
+  `/tmp/opencode/ckpt/qat_q4_gs16_a8_0_hybrid.bin`. Started 2026-11-09 20:26 CST,
+  finished 2026-11-10 01:26 CST (~5h), early-stopped ~step 350/1500 (best
+  eval-MSE 3.97 at step 50; hybrid selected the step-100 checkpoint).
+- Robust eval (held-out 4096, ctx=256): FP32 ppl **18.00**, naive **22.34 /
+  top-1 74.5%** (eval MSE 5.21), QAT **20.77 / top-1 74.5%** (eval MSE 6.16,
+  1.182x naive).
+- **Best ppl of any run (20.77, 1.154x FP32) and best QAT top-1 (74.5%), but
+  top-1 only ties naive gs16 — it does not exceed it.** MSE is worse than naive
+  (1.18x): hybrid selection traded calibration-MSE for top-1.
+- Early-eval trace (512 prefix): s50 75.6%/3.97; s100 **77.0%/4.28 (selected)**;
+  s150 76.2%/4.54; s200 76.4%/6.12; s250 75.2%/9.06; s300 77.0%/6.49. The 77%
+  early-eval peak does not translate to the deploy metric (LONG_PROMPT) — known
+  train-eval vs deploy-metric mismatch.
+- Generation coherent but repetitive ("It is a small fox with a long, bushy
+  tail...").
+- **Comparison vs #25:** gs32 = ppl 21.33 / top-1 72.5% / ~6.4x; gs16 = ppl
+  20.77 / top-1 74.5% / ~5x. gs16 wins both quality metrics at lower compression.
+  QAT is now clearly worth it: use #26 for a ~5x target, #25 for ~6.4x.
 
 ## RUN #18 RESULT (HYBRID CHECKPOINT SELECTION — BEST CALIBRATION SO FAR)
 - ce_mix=1.0 + `SelectMetric::Hybrid { mse_ratio: 1.25 }`, early-stopped
@@ -144,11 +269,23 @@ Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_t
    Lower ce_mix → better ppl/MSE at the same deployed top-1 (5.9%).
 
 ## Next moves
-- Watch RUN #23 (fixed Q4). Baseline to beat: FP32 ppl 61.66, naive W4A8 ppl 123.2,
-  top-1 64.7%. Target: QAT ppl close to FP32 with coherent deploy generation.
-- If #23 plateaus: try A8=0 (naive ppl 108.7), gs=32 for finer scales, or LR
-  warmup+cosine. Do NOT re-tune ce_mix/hybrid on the old broken-quantizer results.
-- Consider committing the Q4 quantizer fix (q4.rs, qmatmul.rs) once validated.
+- Q4 frontier is mapped: **gs64/A8=0 is the knee** (7.1x, ppl 22.37, top-1
+  74.5%). gs128 is dominated. Use gs64 for deployment; gs16 only if ppl matters
+  more than compression.
+- The selection→deploy mismatch is now the main Q4 defect: gs128 early-eval
+  top-1 72.1% deployed as 60.8%. Fix checkpoint selection to use the deploy
+  metric (LONG_PROMPT top-1) or robust ppl before trusting coarse configs.
+- Latent sweep via `QAT_LOAD_LATENT` (gs64 ckpt redeployed at gs16/32/128, and
+  vice versa) to separate training-config effects from deploy-config effects.
+- Next milestone: **ternary/1-bit QAT** from an FP32 (not Q4) latent, plus
+  per-row ternary scales (same class of bug as the Q4 fix). That is the actual
+  project goal; Q4 is now validated as the methodology.
+- Commit the latent-checkpoint feature (`QAT_SAVE_LATENT`/`QAT_LOAD_LATENT`) and
+  re-run the Q4 quantizer tests before moving on.
+- Ternary/binary (the 1-bit goal) needs its own QAT; deploying Q4 latent as
+  ternary is catastrophic. Also consider per-row scales for ternary (same class
+  of bug fixed for Q4).
+- Commit the latent-checkpoint feature (`QAT_SAVE_LATENT`/`QAT_LOAD_LATENT`).
 - Re-baseline caveat: always record naive/FP32 alongside each run; cross-session
   absolutes are not directly comparable.
 - QAT_STATE.md is a scratch doc, not necessarily committed.
@@ -163,17 +300,42 @@ Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_t
   prompt; ternary is still 0%.
 - Robust baselines (held-out 4096, ctx=256), W4A8 gs=64:
   FP32 ppl **18.00**, naive **26.08** (1.45x), 1-step QAT 24.71.
+- Latent checkpointing (`QAT_SAVE_LATENT` / `QAT_LOAD_LATENT`): saves the seven
+  QAT-trained projection weights per layer (~424 MB f32) so a trained model can
+  be re-deployed at a different gs / A8 / scheme without retraining. Roundtrip
+  verified against the naive baseline (identical metrics and generation).
 
 ## Active processes
-- RUN #24 (FIXED Q4, robust-eval re-validation of #23), log
-  `/tmp/opencode/qat_q4fix_kl_v2.log`, PID 68508, started 2026-11-07 15:28 CST.
-  Same training config as #23 (pure KL, gs=64, W4A8, lr 0.005, MSE selection,
-  early-stop on 512-token prefix, patience 200) but final ppl is measured on
-  4096 held-out tokens at ctx=256 instead of 512 tokens/ctx=16.
+- 2026-11-08 ~23:40 CST POWER OUTAGE: `/tmp` is tmpfs, so it was wiped. The
+  original RUN #25 (PID 169758) died after ~3.5h with no checkpoint written (it
+  saves the latent only at completion), and the model, corpus, log, and ckpt
+  were all lost. Recovered 2026-11-09 ~01:10 CST.
+- RUN #28 (fair Q4 retest at **gs128/A8=0**) FINISHED 2026-11-12 02:05 CST, PID
+  319203. Result above; latent saved to
+  `/tmp/opencode/ckpt/qat_q4_gs128_a8_0_hybrid.bin`. No runs active.
+- RUN #27 (fair Q4 retest at **gs64/A8=0**) FINISHED 2026-11-11 02:46 CST, PID
+  255159. Result above; latent saved to
+  `/tmp/opencode/ckpt/qat_q4_gs64_a8_0_hybrid.bin`.
+- RUN #26 (fair Q4 retest at gs16/A8=0) FINISHED 2026-11-10 01:26 CST, PID
+  125369. Result above; latent saved to
+  `/tmp/opencode/ckpt/qat_q4_gs16_a8_0_hybrid.bin`.
+- RUN #25 (fair Q4 retest, restarted after the outage) FINISHED ~2026-11-09
+  05:35 CST, PID 7346. Result above; latent saved to
+  `/tmp/opencode/ckpt/qat_q4_gs32_a8_0_hybrid.bin`.
+- CHECKPOINT SWEEP finished 2026-11-08 ~20:05 CST (result above).
+- RUN #24 finished 2026-11-08 01:37 CST (result above).
 - RUN #23 finished 2026-11-07 09:16 CST (result above; ctx=16 numbers).
 - RUN #22 (broken-quantizer pure KL) was stopped at step 50; its log
   `/tmp/opencode/qat_ce000.log` is from before the fix and is not comparable.
-- Environment restored: corpus at `/tmp/opencode/corpus/corpus_clean.txt`
-  (460,507 tokens) and SmolLM2-135M at `/tmp/opencode/models/smollm2/`.
-- Committed: Q4 fix `bc1fa54`, stderr-flush `29e78fb`. Eval-hardening changes
-  are uncommitted in `benchmarks/src/real_qat.rs` + `real_inference.rs`.
+- Environment restored 2026-11-09: corpus at
+  `/tmp/opencode/corpus/corpus_clean.txt` (1,878,897 chars → 460,507 tokens,
+  identical to before) and SmolLM2-135M at `/tmp/opencode/models/smollm2/`
+  (re-downloaded HuggingFaceTB/SmolLM2-135M). Sanity run reproduced the known
+  naive gs32/A8=0 baseline (top-1 68.6%) and coherent generation.
+- Durability fix: `/tmp/opencode` is now a symlink to
+  `/home/swilliams/qat-env` (models, corpus, ckpt), so run artifacts survive a
+  reboot/power loss. After a reboot, recreate the symlink:
+  `ln -s /home/swilliams/qat-env /tmp/opencode`.
+- Committed: Q4 fix `bc1fa54`, stderr-flush `29e78fb`, eval hardening
+  `5e09643`. Uncommitted: latent checkpointing in `benchmarks/src/real_qat.rs`
+  and this doc.
