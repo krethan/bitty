@@ -8,6 +8,8 @@
 //! layer are trained, matching the deployed graph.
 
 use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
 
 use bitllm_runtime::loader::{load_safetensors_weights, SafeTensorsLoader};
 use bitllm_runtime::{Model, Sampler};
@@ -174,6 +176,104 @@ fn eval_perplexity(model: &mut Model, tokens: &[u32], ctx: usize) -> f64 {
 }
 
 /// log-sum-exp softmax negative log-likelihood for target index `t`.
+const LATENT_MAGIC: &[u8] = b"BITTYQAT1\n";
+
+fn write_latent_tensor<W: Write>(w: &mut W, t: &bitllm_tensor::Tensor) -> io::Result<()> {
+    let data = t.as_f32_slice();
+    w.write_all(&(data.len() as u64).to_le_bytes())?;
+    let mut buf = [0u8; 4096 * 4];
+    for chunk in data.chunks(4096) {
+        for (i, v) in chunk.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&buf[..chunk.len() * 4])?;
+    }
+    Ok(())
+}
+
+fn read_latent_tensor<R: Read>(r: &mut R, t: &mut bitllm_tensor::Tensor) -> io::Result<()> {
+    let mut len_bytes = [0u8; 8];
+    r.read_exact(&mut len_bytes)?;
+    let len = u64::from_le_bytes(len_bytes) as usize;
+    let dst = t.as_f32_slice_mut();
+    if len != dst.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("latent tensor size mismatch: file {len}, model {}", dst.len()),
+        ));
+    }
+    let mut buf = [0u8; 4096 * 4];
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(4096);
+        r.read_exact(&mut buf[..n * 4])?;
+        for i in 0..n {
+            let b = [buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]];
+            dst[done + i] = f32::from_le_bytes(b);
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// Save the seven QAT-trained latent projection weights per layer. Embeddings,
+/// norms, and the head are frozen during QAT, so this is a complete training
+/// checkpoint that can be re-deployed at a different group size / A8 setting.
+fn save_latent(model: &Model, path: &Path) -> io::Result<()> {
+    let mut w = io::BufWriter::new(fs::File::create(path)?);
+    w.write_all(LATENT_MAGIC)?;
+    w.write_all(&(model.layers.len() as u32).to_le_bytes())?;
+    for l in &model.layers {
+        for t in [
+            &l.attention.q_proj.weight,
+            &l.attention.k_proj.weight,
+            &l.attention.v_proj.weight,
+            &l.attention.o_proj.weight,
+            &l.ffn_up.weight,
+            &l.ffn_gate.weight,
+            &l.ffn_down.weight,
+        ] {
+            write_latent_tensor(&mut w, t)?;
+        }
+    }
+    w.flush()
+}
+
+fn load_latent(model: &mut Model, path: &Path) -> io::Result<()> {
+    let mut r = io::BufReader::new(fs::File::open(path)?);
+    let mut magic = [0u8; LATENT_MAGIC.len()];
+    r.read_exact(&mut magic)?;
+    if magic != LATENT_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a bitty latent checkpoint",
+        ));
+    }
+    let mut n_bytes = [0u8; 4];
+    r.read_exact(&mut n_bytes)?;
+    let n = u32::from_le_bytes(n_bytes) as usize;
+    if n != model.layers.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("latent layer count {n} != model {}", model.layers.len()),
+        ));
+    }
+    for l in &mut model.layers {
+        for t in [
+            &mut l.attention.q_proj.weight,
+            &mut l.attention.k_proj.weight,
+            &mut l.attention.v_proj.weight,
+            &mut l.attention.o_proj.weight,
+            &mut l.ffn_up.weight,
+            &mut l.ffn_gate.weight,
+            &mut l.ffn_down.weight,
+        ] {
+            read_latent_tensor(&mut r, t)?;
+        }
+    }
+    Ok(())
+}
+
 fn ln_softmax(row: &[f32], target: usize) -> f64 {
     let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = row.iter().map(|&x| ((x - max) as f64).exp()).sum();
@@ -195,6 +295,10 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(12);
+    // Optional latent-weight checkpoint. Save after training to re-deploy at a
+    // different gs / A8 / scheme without retraining; load to skip training.
+    let save_latent_path = std::env::var("QAT_SAVE_LATENT").ok();
+    let load_latent_path = std::env::var("QAT_LOAD_LATENT").ok();
     let win_len: usize = std::env::var("QAT_WIN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -442,7 +546,21 @@ pub fn bench_real_qat() {
             .with_min_delta(min_delta);
     }
     let mut qat = QATModel::new(load_real_model(), qat_cfg);
-    let (train_start, train_end) = qat.train(&windows);
+    let (train_start, train_end) = if let Some(path) = &load_latent_path {
+        // Evaluate a previously trained checkpoint without re-running QAT.
+        load_latent(&mut qat.model, Path::new(path))
+            .unwrap_or_else(|e| panic!("failed to load latent {path}: {e}"));
+        println!("  loaded latent weights from {path} (training skipped)");
+        (0.0, 0.0)
+    } else {
+        let r = qat.train(&windows);
+        if let Some(path) = &save_latent_path {
+            save_latent(&qat.model, Path::new(path))
+                .unwrap_or_else(|e| panic!("failed to save latent {path}: {e}"));
+            println!("  saved latent weights to {path}");
+        }
+        r
+    };
     let mut deployed = qat.deploy();
     let (qat_mse, qat_top1) = eval_model(&mut deployed, &ref_logits, &eval_tokens, vocab);
     let qat_ppl = eval_perplexity(&mut deployed, &ppl_tokens, ctx);
