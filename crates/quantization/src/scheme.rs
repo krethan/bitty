@@ -32,8 +32,9 @@ pub struct QuantConfig {
     /// Number of consecutive weight columns (along the reduction dim `k`)
     /// that share a single ternary scale. `0` selects a single global scale
     /// (legacy behavior). Must be a multiple of 4 so groups never split a
-    /// packed byte. Scales are shared across output rows, so a matrix with
-    /// `k` columns has `ceil(k / group_size)` scales.
+    /// packed byte. Each output row has its own scale per group, so a 2-D
+    /// matrix with `n` rows and `k` columns has `n * ceil(k / group_size)`
+    /// scales.
     #[serde(default)]
     pub group_size: usize,
     /// Per-token int8 activation quantization (W1A8) on the matmul path.

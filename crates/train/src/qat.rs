@@ -49,7 +49,7 @@ pub enum QATLoss {
     /// by the bulk of low-ranked vocab entries; does not directly raise the
     /// probability of the teacher's favored tokens.
     Mse,
-/// Teacher soft-target distillation loss (reverse KL, logit distillation).
+    /// Teacher soft-target distillation loss (reverse KL, logit distillation).
     /// probability the student assigns to tokens the teacher favors — the
     /// perplexity-relevant objective.
     Kl,
@@ -240,7 +240,7 @@ impl QATConfig {
         self
     }
 
-pub fn with_margin(mut self, margin: f32) -> Self {
+    pub fn with_margin(mut self, margin: f32) -> Self {
         self.margin = margin;
         self
     }
@@ -1022,7 +1022,11 @@ fn forward_backward_window(
 fn mse_grad_inplace(g: &mut Tensor, teacher: &Tensor, top_k: Option<usize>) -> f32 {
     let t = g.shape()[0];
     let v = g.shape()[1];
-    let denom = if let Some(k) = top_k { (t * k) as f32 } else { (t * v) as f32 };
+    let denom = if let Some(k) = top_k {
+        (t * k) as f32
+    } else {
+        (t * v) as f32
+    };
     let scale = 2.0 / denom;
     let ws = g.as_f32_slice_mut();
     let ts = teacher.as_f32_slice();
@@ -1404,7 +1408,11 @@ impl QATModel {
             !model.config.sub_ln,
             "QAT requires sub_ln = false (the FP32 teacher graph has no SubLN)"
         );
-        Self { config, model, eval_trace: Vec::new() }
+        Self {
+            config,
+            model,
+            eval_trace: Vec::new(),
+        }
     }
 
     /// End-to-end STE-QAT. Computes frozen FP32 teacher logits for `windows`
@@ -1439,9 +1447,11 @@ impl QATModel {
         }
 
         // Pre-compute teacher logits for eval window if early stopping is enabled
-        let eval_teacher = self.config.eval_window.as_ref().map(|eval_window| {
-            teacher_forward(&mut frozen, eval_window)
-        });
+        let eval_teacher = self
+            .config
+            .eval_window
+            .as_ref()
+            .map(|eval_window| teacher_forward(&mut frozen, eval_window));
 
         let mut start = 0.0f32;
         let mut end = 0.0f32;
@@ -1478,8 +1488,7 @@ impl QATModel {
                     for _ in 0..n_win {
                         let start_off = (rng.next_unit() * max_start as f64) as usize;
                         let start_off = start_off.min(corpus.len().saturating_sub(win_len));
-                        let win: Vec<u32> =
-                            corpus[start_off..start_off + win_len].to_vec();
+                        let win: Vec<u32> = corpus[start_off..start_off + win_len].to_vec();
                         let t = teacher_forward(&mut frozen, &win);
                         fresh.push(win);
                         fresh_teachers.push(t);
@@ -1623,7 +1632,13 @@ impl QATModel {
                 let (eval_mse, eval_top1) = if let (Some(win), Some(t)) =
                     (&self.config.eval_window, eval_teacher.as_ref())
                 {
-                    eval_window_metrics(&self.model, &self.config.quant, win, t, self.config.identity)
+                    eval_window_metrics(
+                        &self.model,
+                        &self.config.quant,
+                        win,
+                        t,
+                        self.config.identity,
+                    )
                 } else {
                     (f32::MAX, 0.0)
                 };
@@ -1632,9 +1647,7 @@ impl QATModel {
                     // (top-1 is a discrete count so the MSE min_delta notion
                     // does not apply to it), otherwise minimize eval-MSE.
                     let improved = match self.config.selection {
-                        SelectMetric::Mse => {
-                            eval_mse < best_eval_mse - self.config.min_delta
-                        }
+                        SelectMetric::Mse => eval_mse < best_eval_mse - self.config.min_delta,
                         SelectMetric::Top1 => eval_top1 > best_eval_top1,
                         SelectMetric::Hybrid { mse_ratio } => {
                             // Track the run's true low-MSE peak, then only let
@@ -2022,18 +2035,22 @@ mod tests {
             for row in 0..t {
                 let rs = &sl[row * v..(row + 1) * v];
                 let rt = &tl[row * v..(row + 1) * v];
-                let lse_s =
-                    rs.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
-                        + rs.iter()
-                            .map(|&x| ((x - rs.iter().cloned().fold(f32::NEG_INFINITY, f32::max)) as f64).exp())
-                            .sum::<f64>()
-                            .ln();
-                let lse_t =
-                    rt.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
-                        + rt.iter()
-                            .map(|&x| ((x - rt.iter().cloned().fold(f32::NEG_INFINITY, f32::max)) as f64).exp())
-                            .sum::<f64>()
-                            .ln();
+                let lse_s = rs.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
+                    + rs.iter()
+                        .map(|&x| {
+                            ((x - rs.iter().cloned().fold(f32::NEG_INFINITY, f32::max)) as f64)
+                                .exp()
+                        })
+                        .sum::<f64>()
+                        .ln();
+                let lse_t = rt.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
+                    + rt.iter()
+                        .map(|&x| {
+                            ((x - rt.iter().cloned().fold(f32::NEG_INFINITY, f32::max)) as f64)
+                                .exp()
+                        })
+                        .sum::<f64>()
+                        .ln();
                 for j in 0..v {
                     let pt = ((rt[j] as f64) - lse_t).exp();
                     total += pt * ((rt[j] as f64 - lse_t) - (rs[j] as f64 - lse_s));
@@ -2105,7 +2122,10 @@ mod tests {
             gs[teacher_argmax], -1.0,
             "gradient must RAISE the teacher's argmax logit (dL/dz = -1)"
         );
-        assert_eq!(gs[7], 1.0, "gradient must LOWER the offending token (dL/dz = +1)");
+        assert_eq!(
+            gs[7], 1.0,
+            "gradient must LOWER the offending token (dL/dz = +1)"
+        );
         let nonzero = gs.iter().filter(|&&x| x != 0.0).count();
         assert_eq!(nonzero, 2, "hinge gradient is exactly two nonzeros");
     }
@@ -2165,7 +2185,11 @@ mod tests {
             top1 as f32
         };
         qat.train(&[(0..16).collect()]);
-        let top1_after = qat.eval_trace.last().map(|&(_, _, top1)| top1).unwrap_or(0.0);
+        let top1_after = qat
+            .eval_trace
+            .last()
+            .map(|&(_, _, top1)| top1)
+            .unwrap_or(0.0);
         assert!(
             top1_after > top1_before,
             "margin training must raise eval top-1: {top1_before} -> {top1_after}"
@@ -2186,13 +2210,26 @@ mod tests {
         let gs = g.as_f32_slice();
 
         // a_t = argmax(teacher) = token 2.  dL/dz_j = p_s[j] - 1[j == a_t].
-        let lse = student_data.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64
+        let lse = student_data
+            .iter()
+            .cloned()
+            .fold(f32::NEG_INFINITY, f32::max) as f64
             + student_data
                 .iter()
-                .map(|&x| (x as f64 - student_data.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64).exp())
+                .map(|&x| {
+                    (x as f64
+                        - student_data
+                            .iter()
+                            .cloned()
+                            .fold(f32::NEG_INFINITY, f32::max) as f64)
+                        .exp()
+                })
                 .sum::<f64>()
                 .ln();
-        let p: Vec<f64> = student_data.iter().map(|&z| ((z as f64) - lse).exp()).collect();
+        let p: Vec<f64> = student_data
+            .iter()
+            .map(|&z| ((z as f64) - lse).exp())
+            .collect();
         let expected_loss = -p[2].ln() as f32;
         assert!(
             (loss - expected_loss).abs() < 1e-4,
@@ -2235,7 +2272,11 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(argmax, 2);
-        assert!(gs[argmax] < 0.0, "grad on the teacher's argmax must be negative (SGD raises it): got {}", gs[argmax]);
+        assert!(
+            gs[argmax] < 0.0,
+            "grad on the teacher's argmax must be negative (SGD raises it): got {}",
+            gs[argmax]
+        );
         assert!(
             teacher_data
                 .iter()
@@ -2269,11 +2310,7 @@ mod tests {
 
         let mut g = tensor2d(&student_data, t, v);
         argmax_ce_loss(&mut g, &teacher, Some(k));
-        let nonzero = g
-            .as_f32_slice()
-            .iter()
-            .filter(|&&g| g.abs() > 1e-6)
-            .count();
+        let nonzero = g.as_f32_slice().iter().filter(|&&g| g.abs() > 1e-6).count();
         assert!(
             nonzero <= k,
             "top-k argmax-CE grad should touch <= {k} entries, got {nonzero}"
@@ -2309,7 +2346,11 @@ mod tests {
             top1 as f32
         };
         qat.train(&[(0..16).collect()]);
-        let top1_after = qat.eval_trace.last().map(|&(_, _, top1)| top1).unwrap_or(0.0);
+        let top1_after = qat
+            .eval_trace
+            .last()
+            .map(|&(_, _, top1)| top1)
+            .unwrap_or(0.0);
         assert!(
             top1_after > top1_before,
             "argmax-CE training must raise eval top-1: {top1_before} -> {top1_after}"
@@ -2453,8 +2494,18 @@ mod tests {
 
         // Live weights moved with training...
         assert_ne!(
-            qat.model.layers[0].attention.q_proj.weight.as_f32_slice().to_vec(),
-            before.layers[0].attention.q_proj.weight.as_f32_slice().to_vec(),
+            qat.model.layers[0]
+                .attention
+                .q_proj
+                .weight
+                .as_f32_slice()
+                .to_vec(),
+            before.layers[0]
+                .attention
+                .q_proj
+                .weight
+                .as_f32_slice()
+                .to_vec(),
             "training should have updated the live weights"
         );
         // eval-MSE vs the frozen teacher must strictly improve over the run.
@@ -2668,8 +2719,13 @@ mod tests {
             .map(|&(_, mse, _)| mse)
             .fold(f32::MAX, f32::min);
         let final_seen = qat.eval_trace.last().unwrap().1;
-        let (restored_mse, _) =
-            eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, qat.config.identity);
+        let (restored_mse, _) = eval_window_metrics(
+            &qat.model,
+            &qat.config.quant,
+            &eval_window,
+            &teacher,
+            qat.config.identity,
+        );
         assert!(
             restored_mse <= best_seen + 1e-3,
             "best checkpoint not restored: restored={} best_seen={} final_seen={}",
@@ -2716,9 +2772,17 @@ mod tests {
             .iter()
             .map(|&(_, _, top1)| top1)
             .fold(0.0f32, f32::max);
-        assert!(peak_top1 > 0.0, "expected a non-zero top-1 peak on the trace");
-        let (_, restored_top1) =
-            eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, qat.config.identity);
+        assert!(
+            peak_top1 > 0.0,
+            "expected a non-zero top-1 peak on the trace"
+        );
+        let (_, restored_top1) = eval_window_metrics(
+            &qat.model,
+            &qat.config.quant,
+            &eval_window,
+            &teacher,
+            qat.config.identity,
+        );
         assert!(
             (restored_top1 as f32 - peak_top1).abs() < 1e-3,
             "top-1 selection did not restore the peak-top-1 checkpoint: restored={} peak={}",
@@ -2761,8 +2825,13 @@ mod tests {
             .iter()
             .map(|&(_, mse, _)| mse)
             .fold(f32::MAX, f32::min);
-        let (restored_mse, _) =
-            eval_window_metrics(&qat.model, &qat.config.quant, &eval_window, &teacher, qat.config.identity);
+        let (restored_mse, _) = eval_window_metrics(
+            &qat.model,
+            &qat.config.quant,
+            &eval_window,
+            &teacher,
+            qat.config.identity,
+        );
         // Relative tolerance: rayon-parallel reductions are ~0.25% nondeterministic
         // between the in-train eval and the post-restore re-measurement. 5% still
         // proves the gate kept the checkpoint at the low-MSE peak (vs run #17's

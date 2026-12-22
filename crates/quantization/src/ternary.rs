@@ -30,8 +30,8 @@ pub fn quantize_with_outliers_and_threshold(
 /// With `group_size = 0` this is identical to [`quantize_with_outliers`] (one
 /// global scale). With `group_size > 0`, every block of `group_size`
 /// consecutive columns along the reduction dim `k` is scaled by its own absmax
-/// (outliers excluded), so channel blocks with very different magnitudes no
-/// longer collapse to a single `±scale`.
+/// (outliers excluded), **per output row**, so channel blocks and rows with
+/// very different magnitudes no longer collapse to a single `±scale`.
 pub fn quantize_grouped_with_outliers(
     tensor: &Tensor,
     outlier_frac: f64,
@@ -70,27 +70,75 @@ pub fn quantize_grouped_with_outliers_and_threshold(
     } else {
         k.div_ceil(group_size)
     };
+    let use_chunk_major = tensor.shape().len() >= 2;
+    let num_neurons = n / k;
+    let src_slice = src.as_f32_slice();
 
     let outliers = select_outliers(&src, n, outlier_frac);
 
-    let mut scales = Vec::with_capacity(num_groups);
-    for g in 0..num_groups {
-        let (lo, hi) = if group_size == 0 {
-            (0, k)
+    // Grouped 2-D tensors use one scale per (output row, group), indexed
+    // `row * num_groups + g`. Sharing one scale across all output rows (the
+    // old layout) is too coarse: rows with smaller weights get crushed by the
+    // largest row's absmax. A `group_size` of 0 keeps the legacy single global
+    // scale, and 1-D tensors keep the shared-per-group layout.
+    let per_row = group_size > 0 && use_chunk_major;
+    let mut scales = if per_row {
+        vec![0.0f32; num_neurons * num_groups]
+    } else {
+        Vec::with_capacity(num_groups)
+    };
+
+    if per_row {
+        if let Some(ref o) = outliers {
+            let mut excluded = vec![false; n];
+            for &idx in &o.indices {
+                excluded[idx as usize] = true;
+            }
+            for row in 0..num_neurons {
+                for g in 0..num_groups {
+                    let lo = g * group_size;
+                    let hi = (lo + group_size).min(k);
+                    let mut max_val = 0.0f32;
+                    for col in lo..hi {
+                        let i = row * k + col;
+                        if excluded[i] {
+                            continue;
+                        }
+                        let v = src_slice[i].abs();
+                        if v > max_val {
+                            max_val = v;
+                        }
+                    }
+                    scales[row * num_groups + g] = max_val;
+                }
+            }
         } else {
-            let lo = g * group_size;
-            let hi = (lo + group_size).min(k);
-            (lo, hi)
-        };
-        let scale = find_absmax_excluding_range(&src, n, k, lo, hi, outliers.as_ref());
-        scales.push(scale);
+            for row in 0..num_neurons {
+                for g in 0..num_groups {
+                    let lo = g * group_size;
+                    let hi = (lo + group_size).min(k);
+                    scales[row * num_groups + g] =
+                        simd_absmax(&src_slice[row * k + lo..row * k + hi]);
+                }
+            }
+        }
+    } else {
+        for g in 0..num_groups {
+            let (lo, hi) = if group_size == 0 {
+                (0, k)
+            } else {
+                let lo = g * group_size;
+                let hi = (lo + group_size).min(k);
+                (lo, hi)
+            };
+            let scale = find_absmax_excluding_range(&src, n, k, lo, hi, outliers.as_ref());
+            scales.push(scale);
+        }
     }
 
     // True ternary: 2 bits per weight, 4 weights per byte.
     // Bit layout per weight: bit 0 = sign (1=positive, 0=negative),
     //                        bit 1 = zero  (1=zero, 0=non-zero).
-    let use_chunk_major = tensor.shape().len() >= 2;
-    let num_neurons = n / k;
     let k_quads = k.div_ceil(4);
     let data_len = if use_chunk_major {
         num_neurons * k_quads
@@ -98,8 +146,6 @@ pub fn quantize_grouped_with_outliers_and_threshold(
         n.div_ceil(4)
     };
     let mut data = vec![0u8; data_len];
-
-    let src_slice = src.as_f32_slice();
     if use_chunk_major {
         if group_size == 0 {
             let scale = scales[0];
@@ -122,9 +168,9 @@ pub fn quantize_grouped_with_outliers_and_threshold(
             for i in 0..n {
                 let col = i % k;
                 let g = col / group_size;
-                let scale = scales[g];
-                let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
                 let j = i / k;
+                let scale = scales[j * num_groups + g];
+                let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
                 let q = col / 4;
                 let pos = col % 4;
                 let byte_idx = q * num_neurons + j;
@@ -184,6 +230,23 @@ pub fn quantize_grouped_with_outliers_and_threshold(
         scales,
         config,
         outliers,
+    }
+}
+
+/// Look up the ternary scale for output row `row`, group `g`.
+///
+/// Current grouped tensors store one scale per output row per group
+/// (`len == num_neurons * num_groups`). Tensors produced by the older layout
+/// stored a single scale per group (`len == num_groups`); support both so
+/// pre-existing packed weights still dequantize and matmul correctly. A
+/// `num_groups` of 1 also covers the legacy global (single-scale) and
+/// per-neuron layouts.
+#[inline]
+pub(crate) fn ternary_group_scale(scales: &[f32], num_groups: usize, row: usize, g: usize) -> f32 {
+    if scales.len() == num_groups {
+        scales[g]
+    } else {
+        scales[row * num_groups + g]
     }
 }
 
@@ -444,12 +507,13 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
         }
     } else {
         let group_size = qtensor.config.group_size;
+        let num_groups = k.div_ceil(group_size);
         if use_chunk_major {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let j = i / k;
                 let col = i % k;
                 let g = col / group_size;
-                let scale = qtensor.scales[g];
+                let scale = ternary_group_scale(&qtensor.scales, num_groups, j, g);
                 let q = col / 4;
                 let pos = col % 4;
                 let byte = qtensor.data[q * num_neurons + j];
@@ -467,7 +531,7 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let col = i % k;
                 let g = col / group_size;
-                let scale = qtensor.scales[g];
+                let scale = ternary_group_scale(&qtensor.scales, num_groups, 0, g);
                 let q = i / 4;
                 let pos = i % 4;
                 let byte = qtensor.data[q];
@@ -815,21 +879,26 @@ mod tests {
         }
         let t = Tensor::from_slice(&data, &[2, 64]);
         let qt = quantize_grouped_with_outliers(&t, 0.0, 32);
-        assert_eq!(qt.scales.len(), 2);
-        assert!(
-            qt.scales[0] > 5.0 * qt.scales[1],
-            "group 0 should be much larger"
-        );
+        // One scale per output row per group: 2 rows × 2 groups.
+        assert_eq!(qt.scales.len(), 4);
+        for row in 0..2 {
+            assert!(
+                qt.scales[row * 2] > 5.0 * qt.scales[row * 2 + 1],
+                "row {row}: group 0 should be much larger"
+            );
+        }
 
         let reconstructed = ternary_dequantize(&qt);
         for (i, &orig) in data.iter().enumerate() {
+            let row = i / 64;
             let col = i % 64;
             let g = col / 32;
+            let scale = qt.scales[row * 2 + g];
             let recon = reconstructed.get_flat_f32(i);
             if orig > 0.0 {
                 assert!(recon > 0.0, "expected positive at {}: got {}", i, recon);
                 assert!(
-                    (recon - qt.scales[g]).abs() < 0.01,
+                    (recon - scale).abs() < 0.01,
                     "expected +scale at {}: got {}",
                     i,
                     recon
@@ -837,13 +906,41 @@ mod tests {
             } else {
                 assert!(recon < 0.0, "expected negative at {}: got {}", i, recon);
                 assert!(
-                    (recon + qt.scales[g]).abs() < 0.01,
+                    (recon + scale).abs() < 0.01,
                     "expected -scale at {}: got {}",
                     i,
                     recon
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_grouped_scales_are_per_output_row() {
+        // Row 0 is ~10x larger than row 1 within every group. Per-row scales
+        // must track each row independently; a shared scale would crush row 1.
+        let k = 8;
+        let gs = 4;
+        let mut data = Vec::with_capacity(16);
+        data.extend([8.0f32, -8.0, 4.0, -4.0, 0.8, -0.8, 0.4, -0.4]);
+        data.extend([0.8f32, -0.8, 0.4, -0.4, 0.08, -0.08, 0.04, -0.04]);
+        let t = Tensor::from_slice(&data, &[2, k]);
+        let qt = quantize_grouped_with_outliers(&t, 0.0, gs);
+
+        assert_eq!(qt.scales.len(), 2 * k.div_ceil(gs));
+        // Row 0 group 0 = 8, row 0 group 1 = 0.8; row 1 group 0 = 0.8,
+        // row 1 group 1 = 0.08.
+        assert!((qt.scales[0] - 8.0).abs() < 1e-6);
+        assert!((qt.scales[1] - 0.8).abs() < 1e-6);
+        assert!((qt.scales[2] - 0.8).abs() < 1e-6);
+        assert!((qt.scales[3] - 0.08).abs() < 1e-6);
+
+        let reconstructed = ternary_dequantize(&qt);
+        // Each row's first group reconstructs to its own ±scale.
+        assert!((reconstructed.get_flat_f32(0) - 8.0).abs() < 1e-6);
+        assert!((reconstructed.get_flat_f32(4) - 0.8).abs() < 1e-6);
+        assert!((reconstructed.get_flat_f32(8) - 0.8).abs() < 1e-6);
+        assert!((reconstructed.get_flat_f32(12) - 0.08).abs() < 1e-6);
     }
 
     #[test]

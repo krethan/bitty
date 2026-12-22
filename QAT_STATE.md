@@ -1,4 +1,4 @@
-# QAT State (updated 2026-11-09 ~01:10 CST)
+# QAT State (updated 2026-11-16 ~02:10 CST)
 
 Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 
@@ -26,6 +26,85 @@ Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 - Consequence: runs #18–#22 were recovering from a crippled quantizer, so the
   "quantization is walled / coherence unsolved" conclusions do NOT apply to the
   fixed Q4 path. Q4 is now in the normal category (naive ~1.7–1.8x FP32 ppl).
+
+## TERNARY PER-ROW SCALE FIX (2026-11-12) — UNCOMMITTED
+- Applied the same class of fix as the Q4 quantizer to ternary: grouped 2-D
+  tensors now store one scale per **(output row, group)**, indexed
+  `row * num_groups + g`, instead of one scale per group shared across rows.
+  Legacy single-scale / shared-group tensors still dequantize via
+  `ternary_group_scale`; `group_size == 0` keeps the global-scale behavior.
+- Updated packing, dequant, `apply_outlier_correction`, and all grouped ternary
+  kernels (f32 + A8, aligned + fallback). Per-row scales are applied at each
+  group boundary, so the inner loop is unchanged.
+- Tests: 45 quantization + 36 train green. New
+  `test_grouped_scales_are_per_output_row`; grouped matmul reference tests now
+  exercise per-row scales. Release binary rebuilt.
+- Naive ternary sanity at gs=64/A8=0 (steps=0, held-out 4096, ctx=256,
+  FP32 ppl 18.00), old shared-scale code vs per-row:
+  | ternary gs64 A8=0 | eval MSE | top-1 | ppl |
+  |---|---|---|---|
+  | shared scales (old) | 84.39 | 0.0% | 290,213,837 |
+  | per-row scales (new) | 115.16 | 2.0% | 117,161,553 |
+  Weight-level error is strictly lower per row (scale = row absmax ≤ shared
+  absmax; every weight is closer to ±scale); model-level naive metrics are
+  dominated by untrained-ternary collapse and logit MSE shifts. Both are
+  unusable without QAT, which is the next step.
+- Logs: `/tmp/opencode/qat_ternary_old_naive.log` (old),
+  `/tmp/opencode/qat_ternary_perrow_naive.log` (new).
+
+## RUN #31 (TERNARY gs16 + 1% FP32 OUTLIERS) — FIRST ATTEMPT INVALID, RERUNNING
+- First attempt aborted at step 150 (eval MSE 112 vs #29's 67 at step 150).
+  Root cause found while adding nonzero-outlier coverage: the three f32 ternary
+  kernels called `apply_outlier_correction(..., m=1, ...)` after the full
+  matmul, so only output row 0 received outlier corrections during training
+  (`m=32`). Q4 and int8-activation paths already passed the true row count.
+- Fixed single-scale, per-neuron, and grouped-aligned ternary paths to pass `m`;
+  added `test_grouped_ternary_with_outliers_matches_reference` covering f32 and
+  A8 with 1% fat-tailed outliers. Quantization tests: 45 green.
+- Rerunning the same config with the fixed binary: log
+  `/tmp/opencode/qat_ternary_gs16_a8_0_out01_fixed.log`, latent
+  `/tmp/opencode/ckpt/qat_ternary_gs16_a8_0_out01_fixed.bin`.
+
+## RUN #30 ABORTED (TERNARY gs16/A8=0, lr 0.001, FULL 1500)
+- Goal: separate "patience 200 cut #29 short" from "gs16 ternary is at its
+  ceiling" by running the full 1500-step budget at a lower LR.
+- **Aborted at step 50.** Training costs ~48 s/step (teacher KL forward +
+  resampling 8×32 windows dominates), so 1500 steps projects to ~20 h. At step
+  50 the run was already behind #29: train-MSE 7.37, eval-MSE 222.35, top-1
+  1.8% (vs #29 at step 50: 5.75, 90.24, 6.4%). Lower LR learns too slowly to be
+  worth ~20 h; residual log
+  `/tmp/opencode/qat_ternary_gs16_a8_0_lr001_full_opt.log`.
+- **Harness trap:** `QAT_PATIENCE=0` does *not* disable early stopping despite
+  the default's "0 = disabled" intent. With `QAT_EARLY=1`, the trainer checks
+  `counter >= patience` (`qat.rs:1655`), so the first non-improving eval stops
+  the run (effectively step 1). Use `QAT_PATIENCE=100000` to run to completion.
+- **Kernel fix:** the per-row f32 grouped aligned kernel allocated a fresh
+  `gacc[n]` per group per row (up to 96 groups × rows × projections × layers ×
+  steps). It now allocates one buffer per row and reuses it, accumulating
+  directly into the output row. Quantization tests (45) green; release rebuilt.
+  Perf after the fix: teacher KL forward now dominates (~58% `Tensor::dot` +
+  21% avx2 matmul), student ternary forward ~15%.
+- Aborted run log
+  `/tmp/opencode/qat_ternary_gs16_a8_0_lr001_full_opt.log`, latent
+  `/tmp/opencode/ckpt/qat_ternary_gs16_a8_0_lr001_full.bin`. Expected runtime is
+  multiple hours (teacher forward per step).
+
+## RUN #29 RESULT (FIRST TERNARY QAT — PER-ROW gs16/A8=0 — RECOVERED BUT UNUSABLE)
+- Full recipe (1500-step budget, KL, 8×32 windows, lr 0.005, hybrid selection,
+  patience 200, robust eval 4096/ctx256); **early-stopped at step 350** (best
+  eval around steps 150–200, then eval MSE rose). Ran 2026-11-14; finished
+  01:29 CST. Log `/tmp/opencode/qat_ternary_gs16_a8_0_hybrid.log`, latent
+  `/tmp/opencode/ckpt/qat_ternary_gs16_a8_0_hybrid.bin`.
+- Robust eval: FP32 ppl **18.00**, naive **115.73 MSE / 0.0% top-1 / ppl
+  67,951,856**, QAT **67.86 MSE / 9.8% top-1 / ppl 4,755.49** (0.586x naive).
+  Train-MSE 13.97 → 4.64.
+- This is the first non-zero ternary top-1 (9.8% vs naive 0%), but ppl is still
+  ~264x FP32 and generation degrades to newline spam:
+  `"The quick brown fox.,,\n\n\n\n..."`.
+- Verdict: per-row scales + QAT pull ternary off the collapse floor, but gs16
+  ternary at this budget/recipe is far from usable. Early stop (patience 200)
+  may be premature; next levers are more steps / lower LR, A8=1, outlier
+  fraction, or per-neuron readout.
 
 ## RUN #23 RESULT (FIXED Q4 — BEST RESULT BY FAR)
 - Pure KL, gs=64, W4A8, MSE checkpoint selection, ce_mix=0. Ran 2026-11-06
@@ -102,6 +181,37 @@ Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 - Generation coherent but repetitive ("It is a fox with a long, bushy tail...").
 - Early eval trace (steps 50–250): top-1 73.4 → 73.0 → 72.1 → 72.9 → 70.3;
   eval-MSE min 5.51 at step 100. Final deployed eval-MSE 6.14 on the full slice.
+
+## LATENT CROSS-GS SWEEP RESULT (no training; robust eval)
+- Driver `/home/swilliams/qat-env/sweep_q4_latent.sh`, log
+  `/tmp/opencode/qat_q4_latent_sweep.log`. 16 configs: each latent trained at
+  gs16/32/64/128 (all A8=0) redeployed at gs16/32/64/128 (A8=0), robust eval
+  (4096/ctx256). ~5.2 min each, ~78 min total. The native diagonal reproduces
+  the full runs exactly, validating latent save/load.
+- Grid (QAT ppl / top-1):
+
+  | train ↓ deploy → | gs16 | gs32 | gs64 | gs128 |
+  |---|---|---|---|---|
+  | gs16 | 20.77 / 74.5% | 21.99 / **76.5%** | 23.84 / 62.7% | 25.78 / 60.8% |
+  | gs32 | 21.27 / **76.5%** | 21.33 / 72.5% | 23.25 / 68.6% | 25.77 / 66.7% |
+  | gs64 | 22.43 / 70.6% | 22.51 / 66.7% | 22.37 / 74.5% | 24.18 / 68.6% |
+  | gs128 | 27.79 / 58.8% | 26.52 / 66.7% | 23.60 / 56.9% | 23.29 / 60.8% |
+
+- Findings:
+  1. **Best top-1: gs32→gs16 = 76.5% @ ppl 21.27**; gs16→gs32 also 76.5% but
+     worse ppl (21.99). Deploying one step finer than training helps these two
+     latents.
+  2. Best ppl: gs16→gs16, 20.77 @ 74.5%.
+  3. Best compression/calibration: gs64→gs64, 22.37 @ 74.5%, MSE 0.748x naive.
+  4. Deploying coarser than trained is OOD and usually hurts (gs16→gs64 62.7%,
+     gs16→gs128 60.8%). The finer-deploy boost is not universal: the gs64 latent
+     is best at its native gs64 (finer deploy drops it to 70.6/66.7%).
+  5. The gs128-trained latent is bad at every deploy gs (top-1 57–67%, ppl
+     23.3–27.8): training at gs128 degrades the latent. Do not train at gs128.
+- Operating points to keep:
+  - top-1: deploy the gs32 latent at gs16 (76.5%, ppl 21.27, ~5.3x).
+  - ppl: gs16→gs16 (20.77, 74.5%, ~5.3x).
+  - compression: gs64→gs64 (22.37, 74.5%, 7.1x).
 
 ## RUN #28 RESULT (FAIR Q4 RETEST AT gs128/A8=0 — DOMINATED; FRONTIER KNEE IS gs64)
 - Same winning recipe, gs=128. Log
@@ -269,19 +379,19 @@ Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_t
    Lower ce_mix → better ppl/MSE at the same deployed top-1 (5.9%).
 
 ## Next moves
-- Q4 frontier is mapped: **gs64/A8=0 is the knee** (7.1x, ppl 22.37, top-1
-  74.5%). gs128 is dominated. Use gs64 for deployment; gs16 only if ppl matters
-  more than compression.
-- The selection→deploy mismatch is now the main Q4 defect: gs128 early-eval
+- Q4 is mapped and validated. Keep three operating points: top-1 =
+  **gs32-trained → gs16-deployed** (76.5%, ppl 21.27, ~5.3x); ppl = gs16→gs16
+  (20.77, 74.5%); compression = gs64→gs64 (22.37, 74.5%, 7.1x). Avoid training
+  at gs128 (it degrades the latent) and avoid coarse-than-trained deploys.
+- The selection→deploy mismatch is the main remaining Q4 defect: gs128 early-eval
   top-1 72.1% deployed as 60.8%. Fix checkpoint selection to use the deploy
-  metric (LONG_PROMPT top-1) or robust ppl before trusting coarse configs.
-- Latent sweep via `QAT_LOAD_LATENT` (gs64 ckpt redeployed at gs16/32/128, and
-  vice versa) to separate training-config effects from deploy-config effects.
+  metric (LONG_PROMPT top-1) or robust ppl before trusting further runs.
 - Next milestone: **ternary/1-bit QAT** from an FP32 (not Q4) latent, plus
   per-row ternary scales (same class of bug as the Q4 fix). That is the actual
-  project goal; Q4 is now validated as the methodology.
-- Commit the latent-checkpoint feature (`QAT_SAVE_LATENT`/`QAT_LOAD_LATENT`) and
-  re-run the Q4 quantizer tests before moving on.
+  project goal; Q4 is now the validated methodology.
+- Optionally confirm the best points with a second seed / second corpus slice
+  before treating the 76.5% top-1 as robust.
+- Latent checkpointing is committed (`12f1532`); Q4 frontier doc is `502b2ac`.
 - Ternary/binary (the 1-bit goal) needs its own QAT; deploying Q4 latent as
   ternary is catastrophic. Also consider per-row scales for ternary (same class
   of bug fixed for Q4).
@@ -306,6 +416,9 @@ Surviving logs: `/tmp/opencode/qat_ceblend_cool.log` (#16), `/tmp/opencode/qat_t
   verified against the naive baseline (identical metrics and generation).
 
 ## Active processes
+- LATENT CROSS-GS SWEEP (no training) FINISHED 2026-11-12 23:24 CST, PID
+  422901. Result above; log `/tmp/opencode/qat_q4_latent_sweep.log`, driver
+  `/home/swilliams/qat-env/sweep_q4_latent.sh`. No runs active.
 - 2026-11-08 ~23:40 CST POWER OUTAGE: `/tmp` is tmpfs, so it was wiped. The
   original RUN #25 (PID 169758) died after ~3.5h with no checkpoint written (it
   saves the latent only at completion), and the model, corpus, log, and ckpt

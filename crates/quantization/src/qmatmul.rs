@@ -27,13 +27,14 @@ fn apply_outlier_correction(
     };
     let data = &weight.data;
     let gs = weight.config.group_size;
+    let num_groups = if gs == 0 { 1 } else { k.div_ceil(gs) };
 
     for (idx, exact_val) in outliers.indices.iter().zip(outliers.values.iter()) {
         let idx_usize = *idx as usize;
         let j = idx_usize / k;
         let t = idx_usize % k;
         let g = if gs == 0 { 0 } else { t / gs };
-        let w_scale = weight.scales[g];
+        let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
         // 2-bit packing: byte q of neuron j is at data[q*n + j].
         let q = t / 4;
         let pos = t % 4;
@@ -221,7 +222,7 @@ fn fused_ternary_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
@@ -257,7 +258,7 @@ fn fused_ternary_matmul_single_scale_aligned(
             }
         });
 
-    apply_outlier_correction(out, input, weight, 1, k, n, None, None);
+    apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
 
@@ -404,7 +405,7 @@ fn fused_ternary_matmul_per_neuron(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
@@ -452,7 +453,7 @@ fn fused_ternary_matmul_per_neuron(
             }
         });
 
-    apply_outlier_correction(out, input, weight, 1, k, n, None, None);
+    apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
 /// Group-wise scale variant of [`fused_ternary_matmul`].
@@ -475,6 +476,7 @@ fn fused_ternary_matmul_grouped(
         gs > 0 && gs.is_multiple_of(4),
         "grouped kernels require a multiple-of-4 group_size"
     );
+    let num_groups = k.div_ceil(gs);
 
     out.fill(0.0);
 
@@ -485,7 +487,9 @@ fn fused_ternary_matmul_grouped(
                 for t in 0..k {
                     let q = t / 4;
                     let pos = t % 4;
-                    let w_scale = weight.scales[t / gs];
+                    let g = t / gs;
+                    let w_scale =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
                     let byte = data[q * n + j];
                     let sign_bit = (byte >> (2 * pos)) & 1;
                     let zero_bit = (byte >> (2 * pos + 1)) & 1;
@@ -521,44 +525,54 @@ fn fused_ternary_matmul_grouped_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
     let data = &weight.data;
     let gs = weight.config.group_size;
     let k_quads = k / 4;
+    let quads_per_group = gs / 4;
+    let num_groups = k.div_ceil(gs);
     out.fill(0.0);
 
     input
         .par_chunks(k)
         .zip(out.par_chunks_mut(n))
         .for_each(|(in_row, out_row)| {
-            let mut acc = vec![0.0f32; n];
-            for q in 0..k_quads {
-                let cs = q * 4;
-                let g = cs / gs;
-                let w_scale = weight.scales[g];
-                let mut lut = build_lut_f32(&[
-                    in_row[cs],
-                    in_row[cs + 1],
-                    in_row[cs + 2],
-                    in_row[cs + 3],
-                ]);
-                if w_scale != 1.0 {
-                    for v in lut.iter_mut() {
-                        *v *= w_scale;
+            // Reuse one group buffer for the whole row: allocating per group is
+            // a large cost at small group sizes.
+            let mut gacc = vec![0.0f32; n];
+            let mut q = 0;
+            while q < k_quads {
+                let g = q / quads_per_group;
+                let q_end = ((g + 1) * quads_per_group).min(k_quads);
+                // Accumulate this group's unscaled dot, then apply each output
+                // row's own group scale once at the boundary.
+                gacc.fill(0.0);
+                while q < q_end {
+                    let cs = q * 4;
+                    let lut = build_lut_f32(&[
+                        in_row[cs],
+                        in_row[cs + 1],
+                        in_row[cs + 2],
+                        in_row[cs + 3],
+                    ]);
+                    let wrow = &data[q * n..];
+                    for j in 0..n {
+                        gacc[j] += lut[wrow[j] as usize];
                     }
+                    q += 1;
                 }
-                let wrow = &data[q * n..];
                 for j in 0..n {
-                    acc[j] += lut[wrow[j] as usize];
+                    let w_scale =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                    out_row[j] += gacc[j] * w_scale;
                 }
             }
-            out_row.copy_from_slice(&acc);
         });
 
-    apply_outlier_correction(out, input, weight, 1, k, n, None, None);
+    apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
 /// Reference bit-extraction path for [`fused_ternary_matmul_grouped`].
@@ -572,6 +586,7 @@ fn fused_ternary_matmul_grouped_fallback(
 ) {
     let data = &weight.data;
     let gs = weight.config.group_size;
+    let num_groups = k.div_ceil(gs);
 
     input
         .par_chunks(k)
@@ -579,7 +594,7 @@ fn fused_ternary_matmul_grouped_fallback(
         .for_each(|(in_row, out_row)| {
             for t in (0..k).step_by(4) {
                 let nweights = (k - t).min(4);
-                let w_scale = weight.scales[t / gs];
+                let g = t / gs;
 
                 let mut in_byte = 0u8;
                 let mut mag = [0.0f32; 4];
@@ -662,25 +677,41 @@ fn fused_ternary_matmul_grouped_fallback(
 
                     let nz0 = !zero0 & chunk_mask;
                     let match0 = !(in_byte ^ sign0) & nz0;
-                    out_row[j] += w_scale * (2.0 * lut[match0 as usize] - lut[nz0 as usize]);
+                    let s0 = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                    out_row[j] += s0 * (2.0 * lut[match0 as usize] - lut[nz0 as usize]);
 
                     if rem > 1 {
                         let nz1 = !zero1 & chunk_mask;
                         let match1 = !(in_byte ^ sign1) & nz1;
-                        out_row[j + 1] +=
-                            w_scale * (2.0 * lut[match1 as usize] - lut[nz1 as usize]);
+                        let s1 = crate::ternary::ternary_group_scale(
+                            &weight.scales,
+                            num_groups,
+                            j + 1,
+                            g,
+                        );
+                        out_row[j + 1] += s1 * (2.0 * lut[match1 as usize] - lut[nz1 as usize]);
                     }
                     if rem > 2 {
                         let nz2 = !zero2 & chunk_mask;
                         let match2 = !(in_byte ^ sign2) & nz2;
-                        out_row[j + 2] +=
-                            w_scale * (2.0 * lut[match2 as usize] - lut[nz2 as usize]);
+                        let s2 = crate::ternary::ternary_group_scale(
+                            &weight.scales,
+                            num_groups,
+                            j + 2,
+                            g,
+                        );
+                        out_row[j + 2] += s2 * (2.0 * lut[match2 as usize] - lut[nz2 as usize]);
                     }
                     if rem > 3 {
                         let nz3 = !zero3 & chunk_mask;
                         let match3 = !(in_byte ^ sign3) & nz3;
-                        out_row[j + 3] +=
-                            w_scale * (2.0 * lut[match3 as usize] - lut[nz3 as usize]);
+                        let s3 = crate::ternary::ternary_group_scale(
+                            &weight.scales,
+                            num_groups,
+                            j + 3,
+                            g,
+                        );
+                        out_row[j + 3] += s3 * (2.0 * lut[match3 as usize] - lut[nz3 as usize]);
                     }
 
                     j += ncols;
@@ -1064,6 +1095,7 @@ fn fused_ternary_int8_matmul_grouped_aligned(
     let gs = weight.config.group_size;
     let k_quads = k / 4;
     let quads_per_group = gs / 4;
+    let num_groups = k.div_ceil(gs);
     out.fill(0.0);
 
     input
@@ -1086,7 +1118,6 @@ fn fused_ternary_int8_matmul_grouped_aligned(
                 // Boundary of the next group.
                 let g = q / quads_per_group;
                 let q_end = ((g + 1) * quads_per_group).min(k_quads);
-                let w_scale = weight.scales[g];
 
                 acc_i.fill(0);
                 while q < q_end {
@@ -1105,6 +1136,8 @@ fn fused_ternary_int8_matmul_grouped_aligned(
                 }
 
                 for j in 0..n {
+                    let w_scale =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
                     acc_f[j] += acc_i[j] as f32 * w_scale;
                 }
             }
@@ -1146,6 +1179,7 @@ fn fused_ternary_int8_matmul_grouped_fallback(
         gs > 0 && gs.is_multiple_of(4),
         "grouped kernels require a multiple-of-4 group_size"
     );
+    let num_groups = k.div_ceil(gs);
 
     out.fill(0.0);
 
@@ -1171,7 +1205,13 @@ fn fused_ternary_int8_matmul_grouped_fallback(
                 let g = t / gs;
                 if g != cur_g {
                     for j in 0..n {
-                        out_row[j] += acc[j] as f32 * weight.scales[cur_g];
+                        let w_scale = crate::ternary::ternary_group_scale(
+                            &weight.scales,
+                            num_groups,
+                            j,
+                            cur_g,
+                        );
+                        out_row[j] += acc[j] as f32 * w_scale;
                     }
                     acc.fill(0);
                     cur_g = g;
@@ -1284,7 +1324,9 @@ fn fused_ternary_int8_matmul_grouped_fallback(
             }
 
             for j in 0..n {
-                out_row[j] += acc[j] as f32 * weight.scales[cur_g];
+                let w_scale =
+                    crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, cur_g);
+                out_row[j] += acc[j] as f32 * w_scale;
             }
             for o in out_row.iter_mut().take(n) {
                 *o *= act_scale;
@@ -1998,7 +2040,8 @@ pub fn fused_q4_int8_matmul(
 mod tests {
     use super::*;
     use crate::ternary::{
-        quantize_grouped_with_outliers, quantize_with_outliers, ternary_quantize,
+        quantize_grouped_with_outliers, quantize_with_outliers, ternary_group_scale,
+        ternary_quantize,
     };
     use bitllm_tensor::Tensor;
 
@@ -2667,6 +2710,7 @@ mod tests {
     ) {
         let data = &weight.data;
         let gs = weight.config.group_size;
+        let num_groups = k.div_ceil(gs);
         for i in 0..m {
             for j in 0..n {
                 let mut sum = 0.0f64;
@@ -2674,7 +2718,7 @@ mod tests {
                     let q_idx = t / 4;
                     let pos = t % 4;
                     let g = t / gs;
-                    let scale = weight.scales[g];
+                    let scale = ternary_group_scale(&weight.scales, num_groups, j, g);
                     let byte = data[q_idx * n + j];
                     let sign_bit = (byte >> (2 * pos)) & 1;
                     let zero_bit = (byte >> (2 * pos + 1)) & 1;
@@ -2696,7 +2740,7 @@ mod tests {
                 let j = (*idx as usize) / k;
                 let t = (*idx as usize) % k;
                 let g = t / gs;
-                let scale = weight.scales[g];
+                let scale = ternary_group_scale(&weight.scales, num_groups, j, g);
                 let q_idx = t / 4;
                 let pos = t % 4;
                 let byte = data[q_idx * n + j];
@@ -2728,6 +2772,7 @@ mod tests {
     ) {
         let data = &weight.data;
         let gs = weight.config.group_size;
+        let num_groups = k.div_ceil(gs);
         for i in 0..m {
             let mut max_abs = 0.0f32;
             for t in 0..k {
@@ -2741,7 +2786,7 @@ mod tests {
                     let q_idx = t / 4;
                     let pos = t % 4;
                     let g = t / gs;
-                    let scale = weight.scales[g];
+                    let scale = ternary_group_scale(&weight.scales, num_groups, j, g);
                     let byte = data[q_idx * n + j];
                     let sign_bit = (byte >> (2 * pos)) & 1;
                     let zero_bit = (byte >> (2 * pos + 1)) & 1;
@@ -2764,7 +2809,7 @@ mod tests {
                 let j = (*idx as usize) / k;
                 let t = (*idx as usize) % k;
                 let g = t / gs;
-                let scale = weight.scales[g];
+                let scale = ternary_group_scale(&weight.scales, num_groups, j, g);
                 let q_idx = t / 4;
                 let pos = t % 4;
                 let byte = data[q_idx * n + j];
@@ -2813,7 +2858,7 @@ mod tests {
 
             let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
             let w_q = quantize_grouped_with_outliers(&w_tensor, 0.0, gs);
-            assert_eq!(w_q.scales.len(), k.div_ceil(gs));
+            assert_eq!(w_q.scales.len(), n * k.div_ceil(gs));
 
             let mut fused_result = vec![0.0f32; m * n];
             fused_ternary_matmul(&input_data, &w_q, &mut fused_result, m, k, n);
@@ -2832,6 +2877,61 @@ mod tests {
                     idx,
                     fused_result[idx],
                     ref_result[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_grouped_ternary_with_outliers_matches_reference() {
+        let sizes = vec![(64, 16, 16), (128, 32, 32), (128, 32, 64)];
+
+        for &(k, n, gs) in &sizes {
+            let m = 3;
+            let mut rng = Rng::new(300 + k as u64);
+            let input_data: Vec<f32> = (0..m * k).map(|_| rng.next_gaussian()).collect();
+            let mut weight_data: Vec<f32> =
+                (0..n * k).map(|_| rng.next_gaussian()).collect();
+            // Fat tails so the 1% outlier map is non-empty and deterministic.
+            let outlier_count = (((n * k) as f64) * 0.01).ceil() as usize;
+            for i in 0..outlier_count {
+                let idx = (i * 97 + 13) % (n * k);
+                weight_data[idx] *= 100.0;
+            }
+
+            let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+            let w_q = quantize_grouped_with_outliers(&w_tensor, 0.01, gs);
+            assert!(
+                w_q.outliers.is_some(),
+                "expected outliers at k={k}, n={n}, gs={gs}"
+            );
+
+            let mut fused = vec![0.0f32; m * n];
+            fused_ternary_matmul(&input_data, &w_q, &mut fused, m, k, n);
+            let mut reference = vec![0.0f32; m * n];
+            ternary_matmul_grouped_ref(&input_data, &w_q, &mut reference, m, k, n);
+            for idx in 0..m * n {
+                let diff = (fused[idx] - reference[idx]).abs();
+                assert!(
+                    diff <= 1e-3 * (1.0 + reference[idx].abs()),
+                    "grouped outlier mismatch at k={k}, n={n}, gs={gs}, idx={idx}: fused {}, ref {}",
+                    fused[idx],
+                    reference[idx]
+                );
+            }
+
+            let mut fused_i8 = vec![0.0f32; m * n];
+            fused_ternary_int8_matmul(&input_data, &w_q, &mut fused_i8, m, k, n);
+            let mut ref_i8 = vec![0.0f32; m * n];
+            ternary_int8_matmul_grouped_ref(&input_data, &w_q, &mut ref_i8, m, k, n);
+            for idx in 0..m * n {
+                let diff = (fused_i8[idx] - ref_i8[idx]).abs();
+                let scale = fused_i8[idx].abs().max(1e-6);
+                assert!(
+                    diff / scale < 1e-3,
+                    "grouped int8 outlier mismatch at k={k}, n={n}, gs={gs}, idx={idx}: fused {}, ref {}",
+                    fused_i8[idx],
+                    ref_i8[idx]
                 );
             }
         }
@@ -2913,7 +3013,7 @@ mod tests {
         fused_ternary_matmul(&input_data, &w_global, &mut global, m, k, n);
 
         let w_grouped = quantize_grouped_with_outliers(&w_tensor, 0.0, gs);
-        assert_eq!(w_grouped.scales.len(), k / gs);
+        assert_eq!(w_grouped.scales.len(), n * (k / gs));
         let mut grouped = vec![0.0f32; m * n];
         fused_ternary_matmul(&input_data, &w_grouped, &mut grouped, m, k, n);
 

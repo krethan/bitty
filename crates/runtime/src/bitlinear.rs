@@ -269,13 +269,15 @@ mod tests {
         let w = Tensor::from_slice(&data, &[2, 16]);
         let config = QuantConfig::ternary_grouped(8);
         let lin = BitLinear::quantize(&w, &config);
-        assert_eq!(lin.weight_q.scales.len(), 2);
+        // One scale per output row per group: 2 rows × 2 groups.
+        assert_eq!(lin.weight_q.scales.len(), 4);
 
         let x = Tensor::from_slice(&[1.0f32; 16], &[1, 16]);
 
         // Manual grouped reference.
         let n = lin.weight_q.shape[0];
         let gs = 8;
+        let num_groups = 16 / gs;
         let mut expected = [0.0f32; 2];
         for (j, exp) in expected.iter_mut().enumerate() {
             let mut sum = 0.0f64;
@@ -283,7 +285,7 @@ mod tests {
                 let q = t / 4;
                 let pos = t % 4;
                 let g = t / gs;
-                let scale = lin.weight_q.scales[g];
+                let scale = lin.weight_q.scales[j * num_groups + g];
                 let byte = lin.weight_q.data[q * n + j];
                 let sign = (byte >> (2 * pos)) & 1;
                 let zero = (byte >> (2 * pos + 1)) & 1;

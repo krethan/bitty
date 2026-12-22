@@ -230,8 +230,7 @@ pub fn xnor_popcount_1bit(a: &[u8], b: &[u8], popcounts: &mut [u32], n_bits: usi
     let rem = n_bits % 8;
     if rem != 0 {
         let mask = (1u8 << rem) - 1;
-        popcounts[n_bytes - 1] =
-            ((!a[n_bytes - 1] ^ b[n_bytes - 1]) & mask).count_ones();
+        popcounts[n_bytes - 1] = ((!a[n_bytes - 1] ^ b[n_bytes - 1]) & mask).count_ones();
     }
 }
 
