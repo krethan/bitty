@@ -1,4 +1,4 @@
-use crate::scheme::{OutlierMap, QuantConfig, QuantizedTensor};
+use crate::scheme::{OutlierMap, QuantConfig, QuantizedTensor, ScaleMode};
 use bitllm_tensor::Tensor;
 use wide::f32x8;
 
@@ -25,6 +25,18 @@ pub fn quantize_with_outliers_and_threshold(
     quantize_grouped_with_outliers_and_threshold(tensor, outlier_frac, 0, zero_threshold)
 }
 
+/// Quantize with the full [`QuantConfig`]: outliers, group size, zero
+/// threshold, and scale mode (absmax or BitNet mean-abs).
+pub fn quantize_ternary_with_config(tensor: &Tensor, config: &QuantConfig) -> QuantizedTensor {
+    quantize_ternary_impl(
+        tensor,
+        config.outlier_frac,
+        config.group_size,
+        config.zero_threshold,
+        config.scale_mode,
+    )
+}
+
 /// Group-wise ternary with optional outlier channels.
 ///
 /// With `group_size = 0` this is identical to [`quantize_with_outliers`] (one
@@ -37,7 +49,7 @@ pub fn quantize_grouped_with_outliers(
     outlier_frac: f64,
     group_size: usize,
 ) -> QuantizedTensor {
-    quantize_grouped_with_outliers_and_threshold(tensor, outlier_frac, group_size, 0.0)
+    quantize_ternary_impl(tensor, outlier_frac, group_size, 0.0, ScaleMode::AbsMax)
 }
 
 /// Group-wise ternary with optional outlier channels and a zero-state threshold.
@@ -52,6 +64,33 @@ pub fn quantize_grouped_with_outliers_and_threshold(
     outlier_frac: f64,
     group_size: usize,
     zero_threshold: f32,
+) -> QuantizedTensor {
+    quantize_ternary_impl(
+        tensor,
+        outlier_frac,
+        group_size,
+        zero_threshold,
+        ScaleMode::AbsMax,
+    )
+}
+
+/// Group-wise ternary honoring zero threshold **and** scale mode.
+pub fn quantize_grouped_with_outliers_threshold_and_scale(
+    tensor: &Tensor,
+    outlier_frac: f64,
+    group_size: usize,
+    zero_threshold: f32,
+    scale_mode: ScaleMode,
+) -> QuantizedTensor {
+    quantize_ternary_impl(tensor, outlier_frac, group_size, zero_threshold, scale_mode)
+}
+
+fn quantize_ternary_impl(
+    tensor: &Tensor,
+    outlier_frac: f64,
+    group_size: usize,
+    zero_threshold: f32,
+    scale_mode: ScaleMode,
 ) -> QuantizedTensor {
     assert!(
         group_size == 0 || group_size.is_multiple_of(4),
@@ -98,18 +137,14 @@ pub fn quantize_grouped_with_outliers_and_threshold(
                 for g in 0..num_groups {
                     let lo = g * group_size;
                     let hi = (lo + group_size).min(k);
-                    let mut max_val = 0.0f32;
-                    for col in lo..hi {
-                        let i = row * k + col;
-                        if excluded[i] {
-                            continue;
-                        }
-                        let v = src_slice[i].abs();
-                        if v > max_val {
-                            max_val = v;
-                        }
-                    }
-                    scales[row * num_groups + g] = max_val;
+                    scales[row * num_groups + g] = reduce_scale_excluding(
+                        src_slice,
+                        row * k,
+                        lo,
+                        hi,
+                        Some(&excluded),
+                        scale_mode,
+                    );
                 }
             }
         } else {
@@ -118,7 +153,7 @@ pub fn quantize_grouped_with_outliers_and_threshold(
                     let lo = g * group_size;
                     let hi = (lo + group_size).min(k);
                     scales[row * num_groups + g] =
-                        simd_absmax(&src_slice[row * k + lo..row * k + hi]);
+                        reduce_scale(&src_slice[row * k + lo..row * k + hi], scale_mode);
                 }
             }
         }
@@ -131,7 +166,8 @@ pub fn quantize_grouped_with_outliers_and_threshold(
                 let hi = (lo + group_size).min(k);
                 (lo, hi)
             };
-            let scale = find_absmax_excluding_range(&src, n, k, lo, hi, outliers.as_ref());
+            let scale =
+                find_scale_excluding_range(&src, n, k, lo, hi, outliers.as_ref(), scale_mode);
             scales.push(scale);
         }
     }
@@ -217,10 +253,12 @@ pub fn quantize_grouped_with_outliers_and_threshold(
     let config = if group_size == 0 {
         let mut c = QuantConfig::ternary_with_outliers(outlier_frac);
         c.zero_threshold = zero_threshold;
+        c.scale_mode = scale_mode;
         c
     } else {
         let mut c = QuantConfig::ternary_grouped_with_outliers(outlier_frac, group_size);
         c.zero_threshold = zero_threshold;
+        c.scale_mode = scale_mode;
         c
     };
 
@@ -266,6 +304,21 @@ pub fn quantize_per_neuron_with_threshold(
     outlier_frac: f64,
     zero_threshold: f32,
 ) -> QuantizedTensor {
+    quantize_per_neuron_with_threshold_and_scale(
+        tensor,
+        outlier_frac,
+        zero_threshold,
+        ScaleMode::AbsMax,
+    )
+}
+
+/// Per-neuron ternary with a configurable zero threshold and scale mode.
+pub fn quantize_per_neuron_with_threshold_and_scale(
+    tensor: &Tensor,
+    outlier_frac: f64,
+    zero_threshold: f32,
+    scale_mode: ScaleMode,
+) -> QuantizedTensor {
     let src = tensor.to_f32();
     let n = src.num_elements();
     let k = if tensor.shape().len() >= 2 {
@@ -276,33 +329,25 @@ pub fn quantize_per_neuron_with_threshold(
     let num_neurons = n / k;
     let src_slice = src.as_f32_slice();
 
-    // One scale per output row, absmax over that row excluding outliers.
+    // One scale per output row over that row excluding outliers.
     let outliers = select_outliers(&src, n, outlier_frac);
+    let excluded = outliers.as_ref().map(|o| {
+        let mut mask = vec![false; n];
+        for &idx in &o.indices {
+            mask[idx as usize] = true;
+        }
+        mask
+    });
     let mut scales = Vec::with_capacity(num_neurons);
     for j in 0..num_neurons {
-        let row_start = j * k;
-        let row_end = row_start + k;
-        let mut max_val = 0.0f32;
-        for idx in row_start..row_end {
-            if let Some(ref o) = outliers {
-                // Values are sorted, but do a linear scan per element for
-                // simplicity (outlier_frac is usually 0 for per-neuron heads).
-                let v = src_slice[idx];
-                if o.indices.contains(&(idx as u32)) {
-                    continue;
-                }
-                let a = v.abs();
-                if a > max_val {
-                    max_val = a;
-                }
-            } else {
-                let a = src_slice[idx].abs();
-                if a > max_val {
-                    max_val = a;
-                }
-            }
-        }
-        scales.push(max_val);
+        scales.push(reduce_scale_excluding(
+            src_slice,
+            j * k,
+            0,
+            k,
+            excluded.as_deref(),
+            scale_mode,
+        ));
     }
 
     // Pack 2-bit ternary per neuron using each neuron's own scale.
@@ -328,6 +373,7 @@ pub fn quantize_per_neuron_with_threshold(
 
     let mut c = QuantConfig::ternary_with_outliers(outlier_frac);
     c.zero_threshold = zero_threshold;
+    c.scale_mode = scale_mode;
     QuantizedTensor {
         data,
         shape: tensor.shape().to_vec(),
@@ -471,13 +517,21 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     let out_slice = result.as_f32_slice_mut();
 
     if qtensor.config.group_size == 0 {
-        let scale = qtensor.scales[0];
+        // Per-neuron tensors store one scale per output row (`len == n`) with
+        // `group_size == 0`. Legacy tensors store a single global scale.
+        let per_neuron =
+            use_chunk_major && qtensor.scales.len() == num_neurons && qtensor.scales.len() != 1;
         if use_chunk_major {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let j = i / k;
                 let t = i % k;
                 let q = t / 4;
                 let pos = t % 4;
+                let scale = if per_neuron {
+                    qtensor.scales[j]
+                } else {
+                    qtensor.scales[0]
+                };
                 let byte = qtensor.data[q * num_neurons + j];
                 let sign_bit = (byte >> (2 * pos)) & 1;
                 let zero_bit = (byte >> (2 * pos + 1)) & 1;
@@ -490,6 +544,7 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
                 };
             }
         } else {
+            let scale = qtensor.scales[0];
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let q = i / 4;
                 let pos = i % 4;
@@ -565,7 +620,8 @@ pub fn binary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     } else {
         1
     };
-    let scale = qtensor.scales[0];
+    let num_neurons = n / k.max(1);
+    let per_neuron = qtensor.scales.len() == num_neurons && qtensor.scales.len() != 1;
     let k_bytes = k.div_ceil(8);
     let mut result = Tensor::new(&qtensor.shape, bitllm_tensor::DType::F32);
     let out_slice = result.as_f32_slice_mut();
@@ -577,6 +633,11 @@ pub fn binary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
         let bit_pos = t % 8;
         let byte = qtensor.data[j * k_bytes + byte_idx];
         let bit = (byte >> bit_pos) & 1;
+        let scale = if per_neuron {
+            qtensor.scales[j]
+        } else {
+            qtensor.scales[0]
+        };
         out_slice[i] = if bit == 1 { scale } else { -scale };
     }
 
@@ -671,6 +732,152 @@ fn simd_absmax(data: &[f32]) -> f32 {
     }
 
     max_val
+}
+
+/// Reduce `|w|` over a contiguous slice according to [`ScaleMode`].
+#[inline]
+fn reduce_scale(data: &[f32], mode: ScaleMode) -> f32 {
+    match mode {
+        ScaleMode::AbsMax => simd_absmax(data),
+        ScaleMode::MeanAbs => {
+            if data.is_empty() {
+                0.0
+            } else {
+                data.iter().map(|v| v.abs()).sum::<f32>() / data.len() as f32
+            }
+        }
+    }
+}
+
+/// Reduce `|w|` over columns `[lo, hi)` of one row, optionally skipping outliers.
+fn reduce_scale_excluding(
+    data: &[f32],
+    row_start: usize,
+    lo: usize,
+    hi: usize,
+    excluded: Option<&[bool]>,
+    mode: ScaleMode,
+) -> f32 {
+    match excluded {
+        None => reduce_scale(&data[row_start + lo..row_start + hi], mode),
+        Some(mask) => {
+            let mut max_val = 0.0f32;
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for col in lo..hi {
+                let i = row_start + col;
+                if mask[i] {
+                    continue;
+                }
+                let a = data[i].abs();
+                match mode {
+                    ScaleMode::AbsMax => {
+                        if a > max_val {
+                            max_val = a;
+                        }
+                    }
+                    ScaleMode::MeanAbs => {
+                        sum += a;
+                        count += 1;
+                    }
+                }
+            }
+            match mode {
+                ScaleMode::AbsMax => max_val,
+                ScaleMode::MeanAbs => {
+                    if count == 0 {
+                        0.0
+                    } else {
+                        sum / count as f32
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scale over flat positions in column range `[lo, hi)` of a row-major
+/// `[n/k, k]` tensor, **except** the outlier indices.
+fn find_scale_excluding_range(
+    tensor: &Tensor,
+    n: usize,
+    k: usize,
+    lo: usize,
+    hi: usize,
+    outliers: Option<&OutlierMap>,
+    mode: ScaleMode,
+) -> f32 {
+    let data = tensor.as_f32_slice();
+    let num_rows = n / k.max(1);
+
+    match (outliers, mode) {
+        (None, ScaleMode::AbsMax) => {
+            let mut max_val = 0.0f32;
+            for row in 0..num_rows {
+                let start = row * k + lo;
+                let end = row * k + hi;
+                let row_max = simd_absmax(&data[start..end]);
+                if row_max > max_val {
+                    max_val = row_max;
+                }
+            }
+            max_val
+        }
+        (None, ScaleMode::MeanAbs) => {
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for row in 0..num_rows {
+                for col in lo..hi {
+                    sum += data[row * k + col].abs();
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                0.0
+            } else {
+                sum / count as f32
+            }
+        }
+        (Some(o), _) => {
+            let mut excluded = vec![false; n];
+            for &idx in &o.indices {
+                excluded[idx as usize] = true;
+            }
+            let mut max_val = 0.0f32;
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for row in 0..num_rows {
+                for col in lo..hi {
+                    let i = row * k + col;
+                    if excluded[i] {
+                        continue;
+                    }
+                    let v = data[i].abs();
+                    match mode {
+                        ScaleMode::AbsMax => {
+                            if v > max_val {
+                                max_val = v;
+                            }
+                        }
+                        ScaleMode::MeanAbs => {
+                            sum += v;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            match mode {
+                ScaleMode::AbsMax => max_val,
+                ScaleMode::MeanAbs => {
+                    if count == 0 {
+                        0.0
+                    } else {
+                        sum / count as f32
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -952,7 +1159,12 @@ mod tests {
         let reconstructed = ternary_dequantize(&qt);
         for i in 0..6 {
             let v = reconstructed.get_flat_f32(i);
-            assert!(v.abs() > 0.5, "threshold=0: index {} should be ±scale, got {}", i, v);
+            assert!(
+                v.abs() > 0.5,
+                "threshold=0: index {} should be ±scale, got {}",
+                i,
+                v
+            );
         }
     }
 
@@ -1046,19 +1258,130 @@ mod tests {
         // 2.0/4.0 = 0.50 ≥ 0.5 → positive
         // 3.0/4.0 = 0.75 ≥ 0.5 → positive
         // 4.0/4.0 = 1.00 ≥ 0.5 → positive
-        assert!(reconstructed.get_flat_f32(0).abs() < 1e-6, "1.0 should be zero in group 0");
-        assert!(reconstructed.get_flat_f32(1) > 0.0, "2.0 should be positive in group 0");
-        assert!(reconstructed.get_flat_f32(2) > 0.0, "3.0 should be positive in group 0");
-        assert!(reconstructed.get_flat_f32(3) > 0.0, "4.0 should be positive in group 0");
+        assert!(
+            reconstructed.get_flat_f32(0).abs() < 1e-6,
+            "1.0 should be zero in group 0"
+        );
+        assert!(
+            reconstructed.get_flat_f32(1) > 0.0,
+            "2.0 should be positive in group 0"
+        );
+        assert!(
+            reconstructed.get_flat_f32(2) > 0.0,
+            "3.0 should be positive in group 0"
+        );
+        assert!(
+            reconstructed.get_flat_f32(3) > 0.0,
+            "4.0 should be positive in group 0"
+        );
 
         // Group 1 scale ≈ 0.04. All values: 0.01/0.04=0.25, 0.02/0.04=0.5, etc.
         // 0.01/0.04 = 0.25 < 0.5 → zero
         // 0.02/0.04 = 0.50 ≥ 0.5 → positive
         // 0.03/0.04 = 0.75 ≥ 0.5 → positive
         // 0.04/0.04 = 1.00 ≥ 0.5 → positive
-        assert!(reconstructed.get_flat_f32(4).abs() < 1e-6, "0.01 should be zero in group 1");
-        assert!(reconstructed.get_flat_f32(5) > 0.0, "0.02 should be positive in group 1");
-        assert!(reconstructed.get_flat_f32(6) > 0.0, "0.03 should be positive in group 1");
-        assert!(reconstructed.get_flat_f32(7) > 0.0, "0.04 should be positive in group 1");
+        assert!(
+            reconstructed.get_flat_f32(4).abs() < 1e-6,
+            "0.01 should be zero in group 1"
+        );
+        assert!(
+            reconstructed.get_flat_f32(5) > 0.0,
+            "0.02 should be positive in group 1"
+        );
+        assert!(
+            reconstructed.get_flat_f32(6) > 0.0,
+            "0.03 should be positive in group 1"
+        );
+        assert!(
+            reconstructed.get_flat_f32(7) > 0.0,
+            "0.04 should be positive in group 1"
+        );
+    }
+
+    #[test]
+    fn test_mean_abs_scale_and_bitnet_zeros() {
+        // BitNet b1.58: scale = mean(|W|), zero if |w| < 0.5 * scale.
+        // data abs: 1, 0.1, 0.1, 1 → mean = 0.55; 0.5 * 0.55 = 0.275
+        // 0.1 < 0.275 → zero; 1.0 ≥ 0.275 → ±scale
+        let data = [1.0f32, 0.1, -0.1, -1.0];
+        let t = Tensor::from_slice(&data, &[4]);
+        let qt = quantize_ternary_with_config(&t, &QuantConfig::ternary_bitnet());
+        assert!(
+            (qt.scales[0] - 0.55).abs() < 1e-6,
+            "mean-abs scale, got {}",
+            qt.scales[0]
+        );
+        let reconstructed = ternary_dequantize(&qt);
+        assert!((reconstructed.get_flat_f32(0) - 0.55).abs() < 1e-5);
+        assert_eq!(reconstructed.get_flat_f32(1), 0.0);
+        assert_eq!(reconstructed.get_flat_f32(2), 0.0);
+        assert!((reconstructed.get_flat_f32(3) + 0.55).abs() < 1e-5);
+        assert_eq!(qt.config.scale_mode, ScaleMode::MeanAbs);
+        assert_eq!(qt.config.zero_threshold, 0.5);
+    }
+
+    #[test]
+    fn test_mean_abs_grouped_per_row_and_threshold() {
+        // Two rows, two groups. Mean-abs + threshold 0.5 must use each
+        // (row, group)'s own mean and produce genuine zeros.
+        let data = [
+            1.0f32, 0.1, 0.1, 1.0, 4.0, 0.2, 0.2, 4.0, // row 0
+            2.0, 0.2, 0.2, 2.0, 8.0, 0.4, 0.4, 8.0, // row 1
+        ];
+        let t = Tensor::from_slice(&data, &[2, 8]);
+        let cfg = QuantConfig::ternary_bitnet_grouped(4);
+        let qt = quantize_ternary_with_config(&t, &cfg);
+        assert_eq!(qt.scales.len(), 4);
+        // row0 g0 mean(|1,0.1,0.1,1|) = 0.55
+        assert!((qt.scales[0] - 0.55).abs() < 1e-5);
+        // row0 g1 mean(|4,0.2,0.2,4|) = 2.1
+        assert!((qt.scales[1] - 2.1).abs() < 1e-5);
+        // row1 g0 mean = 1.1; row1 g1 mean = 4.2
+        assert!((qt.scales[2] - 1.1).abs() < 1e-5);
+        assert!((qt.scales[3] - 4.2).abs() < 1e-5);
+
+        let r = ternary_dequantize(&qt);
+        // Small entries fall below 0.5 * group mean → zero.
+        assert_eq!(r.get_flat_f32(1), 0.0);
+        assert_eq!(r.get_flat_f32(2), 0.0);
+        assert_eq!(r.get_flat_f32(5), 0.0);
+        assert_eq!(r.get_flat_f32(6), 0.0);
+        assert!((r.get_flat_f32(0) - 0.55).abs() < 1e-5);
+        assert!((r.get_flat_f32(4) - 2.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_per_neuron_dequantize_uses_row_scales() {
+        // Row 0 absmax 2, row 1 absmax 0.5. Dequant must reconstruct each
+        // row with its own scale, including zeros from the threshold.
+        let data = [2.0f32, 0.1, -2.0, 0.0, 0.5, 0.05, -0.5, 0.0];
+        let t = Tensor::from_slice(&data, &[2, 4]);
+        let qt = quantize_per_neuron_with_threshold(&t, 0.0, 0.5);
+        assert_eq!(qt.scales, vec![2.0, 0.5]);
+        let r = ternary_dequantize(&qt);
+        assert_eq!(r.get_flat_f32(0), 2.0);
+        assert_eq!(r.get_flat_f32(1), 0.0); // 0.1 < 0.5*2
+        assert_eq!(r.get_flat_f32(2), -2.0);
+        assert_eq!(r.get_flat_f32(4), 0.5);
+        assert_eq!(r.get_flat_f32(5), 0.0); // 0.05 < 0.5*0.5
+        assert_eq!(r.get_flat_f32(6), -0.5);
+    }
+
+    #[test]
+    fn test_mean_abs_excludes_outliers_from_scale() {
+        let data = [0.4f32, -0.4, 0.2, 9.0];
+        let t = Tensor::from_slice(&data, &[4]);
+        let mut cfg = QuantConfig::ternary_bitnet();
+        cfg.outlier_frac = 0.25; // top 1 weight (9.0) kept exact
+        let qt = quantize_ternary_with_config(&t, &cfg);
+        // mean(|0.4|, |-0.4|, |0.2|) = 1.0/3
+        let expected = 1.0 / 3.0;
+        assert!(
+            (qt.scales[0] - expected).abs() < 1e-5,
+            "outlier must not inflate mean-abs scale: got {}",
+            qt.scales[0]
+        );
+        let r = ternary_dequantize(&qt);
+        assert_eq!(r.get_flat_f32(3), 9.0);
     }
 }

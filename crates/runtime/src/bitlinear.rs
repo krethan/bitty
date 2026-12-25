@@ -5,8 +5,8 @@ use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
     binary_quantize, binary_quantize_per_neuron, fused_binary_matmul, fused_q4_int8_matmul,
     fused_q4_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
-    quantize_grouped_with_outliers, quantize_per_neuron_with_threshold, quantize_q4_grouped,
-    quantize_with_outliers, quantize_with_outliers_and_threshold,
+    quantize_per_neuron_with_threshold_and_scale, quantize_q4_grouped,
+    quantize_ternary_with_config,
 };
 use bitllm_tensor::{DType, Tensor};
 
@@ -27,19 +27,14 @@ pub struct BitLinear {
 impl BitLinear {
     /// Quantize a full-precision weight tensor to packed ternary (or 1-bit
     /// binary when `config.scheme` is [`QuantScheme::Binary`]), honoring the
-    /// config's `outlier_frac` (top-fraction of weights kept exact) and
-    /// `group_size` (per-group scale if > 0). Activations default to W1A8.
+    /// config's `outlier_frac` (top-fraction of weights kept exact),
+    /// `group_size` (per-group scale if > 0), `zero_threshold`, and
+    /// `scale_mode` (absmax or BitNet mean-abs). Activations default to W1A8.
     pub fn quantize(weight: &Tensor, config: &QuantConfig) -> Self {
         let weight_q = match config.scheme {
             QuantScheme::Binary => binary_quantize(weight),
             QuantScheme::Q4 => quantize_q4_grouped(weight, config.group_size),
-            QuantScheme::Ternary => {
-                if config.group_size > 0 {
-                    quantize_grouped_with_outliers(weight, config.outlier_frac, config.group_size)
-                } else {
-                    quantize_with_outliers(weight, config.outlier_frac)
-                }
-            }
+            QuantScheme::Ternary => quantize_ternary_with_config(weight, config),
         };
         let n = weight_q.shape[0];
         let scale_vec = if weight_q.scales.len() == 1 {
@@ -76,23 +71,7 @@ impl BitLinear {
         let weight_q = match config.scheme {
             QuantScheme::Binary => binary_quantize(&linear.weight),
             QuantScheme::Q4 => quantize_q4_grouped(&linear.weight, config.group_size),
-            QuantScheme::Ternary => {
-                if config.group_size > 0 {
-                    quantize_grouped_with_outliers(
-                        &linear.weight,
-                        config.outlier_frac,
-                        config.group_size,
-                    )
-                } else if config.zero_threshold > 0.0 {
-                    quantize_with_outliers_and_threshold(
-                        &linear.weight,
-                        config.outlier_frac,
-                        config.zero_threshold,
-                    )
-                } else {
-                    quantize_with_outliers(&linear.weight, config.outlier_frac)
-                }
-            }
+            QuantScheme::Ternary => quantize_ternary_with_config(&linear.weight, config),
         };
         let n = weight_q.shape[0];
         let scale_vec = if weight_q.scales.len() == 1 {
@@ -120,10 +99,11 @@ impl BitLinear {
             // Q4 uses per-group scales (per-neuron not implemented for Q4);
             // fall back to grouped so kernels stay consistent.
             QuantScheme::Q4 => quantize_q4_grouped(&linear.weight, config.group_size),
-            QuantScheme::Ternary => quantize_per_neuron_with_threshold(
+            QuantScheme::Ternary => quantize_per_neuron_with_threshold_and_scale(
                 &linear.weight,
                 config.outlier_frac,
                 config.zero_threshold,
+                config.scale_mode,
             ),
         };
         let scale_vec = Tensor::from_slice(&weight_q.scales, &[weight_q.scales.len()]);
@@ -318,6 +298,61 @@ mod tests {
                     exp
                 );
             }
+        }
+    }
+
+    #[test]
+    fn grouped_quantize_honors_zero_threshold() {
+        // Grouped BitLinear used to drop `zero_threshold`, collapsing ternary
+        // to ±scale. Threshold 0.5 must emit genuine zeros on the grouped path.
+        let w = Tensor::from_slice(
+            &[
+                1.0f32, 0.1, -0.1, -1.0, 4.0, 0.2, -0.2, -4.0, // row 0, gs=4
+            ],
+            &[1, 8],
+        );
+        let cfg = QuantConfig::ternary_grouped(4)
+            .with_zero_threshold(0.5)
+            .without_a8();
+        let lin = BitLinear::quantize(&w, &cfg);
+        let recon = bitllm_quantization::ternary_dequantize(&lin.weight_q);
+        assert_eq!(recon.get_flat_f32(1), 0.0);
+        assert_eq!(recon.get_flat_f32(2), 0.0);
+        assert_eq!(recon.get_flat_f32(5), 0.0);
+        assert_eq!(recon.get_flat_f32(6), 0.0);
+        assert!(recon.get_flat_f32(0) > 0.0);
+        assert!(recon.get_flat_f32(3) < 0.0);
+    }
+
+    #[test]
+    fn bitnet_mean_abs_grouped_roundtrip_matches_forward() {
+        let w = Tensor::from_slice(&[1.0f32, 0.1, -0.1, -1.0, 0.8, -0.05, 0.05, -0.8], &[2, 4]);
+        let cfg = QuantConfig::ternary_bitnet_grouped(4).without_a8();
+        let lin = BitLinear::quantize(&w, &cfg);
+        assert_eq!(
+            lin.weight_q.config.scale_mode,
+            bitllm_quantization::ScaleMode::MeanAbs
+        );
+        let recon = bitllm_quantization::ternary_dequantize(&lin.weight_q);
+        let zeros = (0..8).filter(|&i| recon.get_flat_f32(i) == 0.0).count();
+        assert!(
+            zeros >= 2,
+            "BitNet threshold must produce zeros, got {zeros}"
+        );
+
+        let x = Tensor::from_slice(&[1.0f32, -1.0, 0.5, 0.25], &[1, 4]);
+        let out = lin.forward(&x);
+        // Reference: dequantized matmul.
+        for j in 0..2 {
+            let mut expected = 0.0f32;
+            for t in 0..4 {
+                expected += x.get_flat_f32(t) * recon.get_flat_f32(j * 4 + t);
+            }
+            let got = out.as_f32_slice()[j];
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "j={j}: got {got} expected {expected}"
+            );
         }
     }
 
