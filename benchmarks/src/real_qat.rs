@@ -470,6 +470,12 @@ pub fn bench_real_qat() {
     // Resample a fresh batch of windows from the corpus every step instead of
     // reusing one fixed small set (the fix for under-training on ~256 tokens).
     let resample: bool = std::env::var("QAT_RESAMPLE").as_deref() == Ok("1");
+    // Frozen-teacher logit cache for resampled windows (exact token match).
+    // 0 disables reuse; default 128.
+    let teacher_cache: usize = std::env::var("QAT_TEACHER_CACHE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(128);
     // Log a progress line every N steps (step, train-MSE, eval-MSE, eval top-1).
     let log_interval: usize = std::env::var("QAT_LOG_INTERVAL")
         .ok()
@@ -603,7 +609,8 @@ pub fn bench_real_qat() {
         .with_lr(lr)
         .with_steps(steps)
         .with_identity(identity)
-        .with_optimizer(optimizer);
+        .with_optimizer(optimizer)
+        .with_teacher_cache_entries(teacher_cache);
     if top_k > 0 {
         qat_cfg = qat_cfg.with_top_k(top_k);
     }

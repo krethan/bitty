@@ -173,12 +173,7 @@ impl Tensor {
         if self.dtype == DType::F32 {
             let src = self.as_f32_slice();
             let dst = result.as_f32_slice_mut();
-            for r in 0..rows {
-                let src_row = &src[r * cols..(r + 1) * cols];
-                for (c, &v) in src_row.iter().enumerate() {
-                    dst[c * rows + r] = v;
-                }
-            }
+            transpose_f32_blocked(src, dst, rows, cols);
         } else {
             let left = self.to_f32();
             let src = left.as_f32_slice();
@@ -492,29 +487,10 @@ impl Tensor {
 
         let mut result = Self::new(&[m, n], DType::F32);
         let out_slice = result.as_f32_slice_mut();
-
-        // Fast path: single-row input (m=1, common in inference for a single
-        // token). Each output column is a dot product over k. The SIMD
-        // f32_dot kernel handles this with cache-friendly contiguous access.
-        if m == 1 {
-            for j in 0..n {
-                // b_slice[j * k .. (j+1) * k] is contiguous in row-major rhs.
-                out_slice[j] = simd::f32_dot(a_slice, &b_slice[j * k..(j + 1) * k]);
-            }
-            return Ok(result);
-        }
-
-        // Multi-row path: transpose rhs in-place to match the SIMD kernel's
-        // expected layout (b_t[i + j * k]), then dispatch to the SIMD matmul.
-        // The transpose uses direct f32 slice access (8-16x faster than the
-        // byte-by-byte Tensor::transpose that goes through get_flat_f32).
-        let mut b_t = vec![0.0f32; k * n];
-        for r in 0..k {
-            for c in 0..n {
-                b_t[r + c * k] = b_slice[r * n + c];
-            }
-        }
-        simd::f32_matmul(a_slice, &b_t, out_slice, m, k, n);
+        // Row-major GEMM: no per-call transpose of `rhs`. The previous m==1
+        // fast path treated `rhs` as if columns were contiguous (`[n, k]`),
+        // which is the wrong layout for a `[k, n]` matrix.
+        simd::f32_gemm_nn(a_slice, b_slice, out_slice, m, k, n);
 
         Ok(result)
     }
@@ -545,5 +521,26 @@ impl Tensor {
         unsafe {
             std::slice::from_raw_parts_mut(self.data.as_mut_ptr() as *mut f32, self.data.len() / 4)
         }
+    }
+}
+
+/// Cache-blocked F32 transpose: `dst[c, r] = src[r, c]`.
+fn transpose_f32_blocked(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
+    const TILE: usize = 32;
+    let mut r0 = 0;
+    while r0 < rows {
+        let r1 = (r0 + TILE).min(rows);
+        let mut c0 = 0;
+        while c0 < cols {
+            let c1 = (c0 + TILE).min(cols);
+            for r in r0..r1 {
+                let src_row = r * cols;
+                for c in c0..c1 {
+                    dst[c * rows + r] = src[src_row + c];
+                }
+            }
+            c0 = c1;
+        }
+        r0 = r1;
     }
 }

@@ -157,56 +157,24 @@ pub fn f32_matmul_row(a: &[f32], b_t: &[f32], out_row: &mut [f32], k: usize, n: 
     }
 }
 
-const KB: usize = 128;
-
 pub fn f32_matmul(a: &[f32], b_t: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
-    if k <= KB {
-        for i in 0..m {
-            f32_matmul_row(&a[i * k..], b_t, &mut out[i * n..], k, n);
-        }
-        return;
+    for i in 0..m {
+        f32_matmul_row(&a[i * k..], b_t, &mut out[i * n..], k, n);
     }
-    out.fill(0.0);
-    let mut kk = 0;
-    while kk < k {
-        let kk_end = (kk + KB).min(k);
-        let kk_len = kk_end - kk;
-        for i in 0..m {
-            let a_row = &a[i * k + kk..][..kk_len];
-            let out_row = &mut out[i * n..];
-            let b_slice = &b_t[kk..];
-            for j in (0..n).step_by(4) {
-                let remaining = n - j;
-                let mut s0 = 0.0f32;
-                let mut s1 = 0.0f32;
-                let mut s2 = 0.0f32;
-                let mut s3 = 0.0f32;
-                for t in 0..kk_len {
-                    let av = a_row[t];
-                    s0 += av * b_slice[j * k + t];
-                    if remaining > 1 {
-                        s1 += av * b_slice[(j + 1) * k + t];
-                    }
-                    if remaining > 2 {
-                        s2 += av * b_slice[(j + 2) * k + t];
-                    }
-                    if remaining > 3 {
-                        s3 += av * b_slice[(j + 3) * k + t];
-                    }
-                }
-                out_row[j] += s0;
-                if remaining > 1 {
-                    out_row[j + 1] += s1;
-                }
-                if remaining > 2 {
-                    out_row[j + 2] += s2;
-                }
-                if remaining > 3 {
-                    out_row[j + 3] += s3;
-                }
+}
+
+/// Row-major GEMM: `out[m, n] = a[m, k] * b[k, n]`.
+pub fn f32_gemm_nn(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
+    for i in 0..m {
+        let a_row = &a[i * k..i * k + k];
+        let c_row = &mut out[i * n..i * n + n];
+        for j in 0..n {
+            let mut sum = 0.0f32;
+            for p in 0..k {
+                sum += a_row[p] * b[p * n + j];
             }
+            c_row[j] = sum;
         }
-        kk = kk_end;
     }
 }
 

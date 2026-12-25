@@ -40,6 +40,7 @@ use bitllm_runtime::bitlinear::BitLinear;
 use bitllm_runtime::config::ModelConfig;
 use bitllm_runtime::model::Model;
 use bitllm_tensor::{DType, Tensor};
+use std::collections::HashMap;
 use std::io::Write;
 
 /// Distillation objective distilled against the frozen FP32 teacher.
@@ -211,6 +212,13 @@ pub struct QATConfig {
     /// Latent-weight optimizer. Defaults to [`Optimizer::Sgd`] for backward
     /// compatibility; ternary QAT should select [`Optimizer::adam`].
     pub optimizer: Optimizer,
+    /// Maximum number of distinct token windows whose frozen-teacher logits
+    /// are retained. Fixed training windows and the eval window are always
+    /// cached. Resampled windows reuse a cached entry on an exact token
+    /// match; `0` disables the resample cache (every fresh window re-runs
+    /// the teacher). Default 128 keeps a few hundred MB even for a 49K-vocab
+    /// head at length 32, while still catching repeats on smaller corpora.
+    pub teacher_cache_entries: usize,
 }
 
 impl Default for QATConfig {
@@ -236,6 +244,7 @@ impl Default for QATConfig {
             min_delta: 1e-4,
             train_projections: Vec::new(), // Empty means train all projections
             optimizer: Optimizer::Sgd,
+            teacher_cache_entries: 128,
         }
     }
 }
@@ -359,6 +368,13 @@ impl QATConfig {
 
     pub fn with_optimizer(mut self, optimizer: Optimizer) -> Self {
         self.optimizer = optimizer;
+        self
+    }
+
+    /// Cap on cached frozen-teacher windows. `0` disables reuse of resampled
+    /// windows (fixed windows and the eval window are still computed once).
+    pub fn with_teacher_cache_entries(mut self, entries: usize) -> Self {
+        self.teacher_cache_entries = entries;
         self
     }
 
@@ -1531,6 +1547,26 @@ fn eval_window_metrics(
     (mse, hits as f64 / t.max(1) as f64)
 }
 
+/// Frozen-teacher forward with an exact window cache. A cache hit returns a
+/// clone of the stored logits; a miss runs the FP32 model and, if the cache
+/// is under `limit`, retains the result for later identical windows.
+fn cached_teacher_forward(
+    frozen: &mut Model,
+    cache: &mut HashMap<Vec<u32>, Tensor>,
+    win: &[u32],
+    limit: usize,
+) -> Tensor {
+    if let Some(hit) = cache.get(win) {
+        return hit.clone();
+    }
+    frozen.clear_cache();
+    let logits = frozen.forward(win);
+    if cache.len() < limit {
+        cache.insert(win.to_vec(), logits.clone());
+    }
+    logits
+}
+
 /// Quantization-aware trainer over a [`Model`]'s latent FP32 weights.
 ///
 /// The wrapped model stays **unquantized** (`layers` populated): it provides
@@ -1568,9 +1604,9 @@ impl QATModel {
         let n_win = windows.len();
         let win_len = windows[0].len();
 
-        // Training corpus when resampling per-step windows: the teacher logits
-        // must be recomputed for each fresh window, so they can't be cached up
-        // front the way fixed windows are.
+        // Training corpus when resampling per-step windows. The teacher is
+        // frozen, so identical token windows produce identical logits: cache
+        // them instead of re-running the FP32 forward on every repeat.
         let resample = self.config.resample_corpus.as_ref();
 
         // FROZEN teacher: resampled windows must see the original FP32 weights,
@@ -1579,22 +1615,23 @@ impl QATModel {
         // the teacher can't converge toward the student. `clear_cache` guards
         // against stale KV between windows (cache is shared inside the model).
         let mut frozen = self.model.deep_clone();
-        let teacher_forward = |model: &mut Model, win: &[u32]| -> bitllm_tensor::Tensor {
-            model.clear_cache();
-            model.forward(win)
-        };
+        let cache_limit = self.config.teacher_cache_entries;
+        let mut teacher_cache: HashMap<Vec<u32>, Tensor> = HashMap::new();
         let mut rng = crate::training::SeededRng::new(0xC0FFEE);
         let mut teachers = Vec::with_capacity(n_win);
         for w in windows {
-            teachers.push(teacher_forward(&mut frozen, w));
+            teachers.push(cached_teacher_forward(
+                &mut frozen,
+                &mut teacher_cache,
+                w,
+                usize::MAX, // fixed windows are always retained
+            ));
         }
 
         // Pre-compute teacher logits for eval window if early stopping is enabled
-        let eval_teacher = self
-            .config
-            .eval_window
-            .as_ref()
-            .map(|eval_window| teacher_forward(&mut frozen, eval_window));
+        let eval_teacher = self.config.eval_window.as_ref().map(|eval_window| {
+            cached_teacher_forward(&mut frozen, &mut teacher_cache, eval_window, usize::MAX)
+        });
 
         let mut start = 0.0f32;
         let mut end = 0.0f32;
@@ -1649,7 +1686,12 @@ impl QATModel {
                         let start_off = (rng.next_unit() * max_start as f64) as usize;
                         let start_off = start_off.min(corpus.len().saturating_sub(win_len));
                         let win: Vec<u32> = corpus[start_off..start_off + win_len].to_vec();
-                        let t = teacher_forward(&mut frozen, &win);
+                        let t = cached_teacher_forward(
+                            &mut frozen,
+                            &mut teacher_cache,
+                            &win,
+                            cache_limit,
+                        );
                         fresh.push(win);
                         fresh_teachers.push(t);
                     }
@@ -2716,6 +2758,37 @@ mod tests {
             first_mse,
             last_mse
         );
+    }
+
+    #[test]
+    fn teacher_cache_matches_fresh_forward() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let mut frozen = random_model(&config, 99);
+        let win: Vec<u32> = (0..12)
+            .map(|i| ((i * 7) % config.vocab_size) as u32)
+            .collect();
+        let mut cache = HashMap::new();
+        let first = cached_teacher_forward(&mut frozen, &mut cache, &win, 8);
+        frozen.clear_cache();
+        let fresh = frozen.forward(&win);
+        let cached = cached_teacher_forward(&mut frozen, &mut cache, &win, 8);
+        assert_eq!(cache.len(), 1);
+        let a = first.as_f32_slice();
+        let b = fresh.as_f32_slice();
+        let c = cached.as_f32_slice();
+        assert_eq!(a.len(), b.len());
+        for i in 0..a.len() {
+            assert!(
+                (a[i] - b[i]).abs() <= 1e-6,
+                "fresh teacher diverged from first forward at {i}: {} vs {}",
+                b[i],
+                a[i]
+            );
+            assert_eq!(
+                a[i], c[i],
+                "cached teacher logits must be bit-identical at {i}"
+            );
+        }
     }
 
     #[test]

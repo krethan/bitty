@@ -510,6 +510,60 @@ mod tests {
     }
 
     #[test]
+    fn test_simd_f32_gemm_nn_matches_naive() {
+        let m = 9usize;
+        let k = 17usize;
+        let n = 15usize;
+        let a: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.01 - 0.4).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.02 + 0.1).collect();
+        let mut out = vec![0.0f32; m * n];
+        simd::f32_gemm_nn(&a, &b, &mut out, m, k, n);
+        for i in 0..m {
+            for j in 0..n {
+                let mut expected = 0.0f32;
+                for t in 0..k {
+                    expected += a[i * k + t] * b[t * n + j];
+                }
+                let got = out[i * n + j];
+                assert!(
+                    (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                    "gemm_nn failed at [{i},{j}]: got {got} expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_simd_f32_matmul_parallel_shape() {
+        // Large enough to take the Rayon 4-row path (m>=2 and work>=32768).
+        let m = 16usize;
+        let k = 64usize;
+        let n = 48usize;
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7) % 23) as f32 * 0.03 - 0.2)
+            .collect();
+        let b: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 11) % 19) as f32 * 0.04 + 0.05)
+            .collect();
+        let mut out = vec![0.0f32; m * n];
+        let b_t = transpose_flat(&b, k, n);
+        simd::f32_matmul(&a, &b_t, &mut out, m, k, n);
+        for i in 0..m {
+            for j in 0..n {
+                let mut expected = 0.0f32;
+                for t in 0..k {
+                    expected += a[i * k + t] * b[t * n + j];
+                }
+                let got = out[i * n + j];
+                assert!(
+                    (got - expected).abs() <= 1e-3 * expected.abs().max(1.0),
+                    "parallel matmul failed at [{i},{j}]: got {got} expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_simd_f32_matmul() {
         let m = 4;
         let k = 8;
@@ -575,6 +629,61 @@ mod tests {
                 "tensor add SIMD failed at {}",
                 i
             );
+        }
+    }
+
+    #[test]
+    fn test_tensor_dot_m1_matches_naive() {
+        // Regression: the old m==1 fast path treated rhs as [n, k] (contiguous
+        // columns) even though Tensor::dot rhs is row-major [k, n].
+        let m = 1usize;
+        let k = 17usize;
+        let n = 13usize;
+        let a: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.1 - 0.3).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.07 + 0.2).collect();
+        let ta = Tensor::from_slice(&a, &[m, k]);
+        let tb = Tensor::from_slice(&b, &[k, n]);
+        let c = ta.dot(&tb).unwrap();
+        assert_eq!(c.shape(), &[m, n]);
+        for j in 0..n {
+            let mut expected = 0.0f32;
+            for t in 0..k {
+                expected += a[t] * b[t * n + j];
+            }
+            let got = c.get_flat_f32(j);
+            assert!(
+                (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                "m=1 dot mismatch at col {j}: got {got} expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tensor_dot_nonsquare_matches_naive() {
+        let m = 7usize;
+        let k = 19usize;
+        let n = 11usize;
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 3) % 17) as f32 * 0.05 - 0.2)
+            .collect();
+        let b: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 5) % 13) as f32 * 0.04 + 0.1)
+            .collect();
+        let ta = Tensor::from_slice(&a, &[m, k]);
+        let tb = Tensor::from_slice(&b, &[k, n]);
+        let c = ta.dot(&tb).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let mut expected = 0.0f32;
+                for t in 0..k {
+                    expected += a[i * k + t] * b[t * n + j];
+                }
+                let got = c.get_flat_f32(i * n + j);
+                assert!(
+                    (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                    "dot mismatch at [{i},{j}]: got {got} expected {expected}"
+                );
+            }
         }
     }
 
