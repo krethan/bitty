@@ -1,4 +1,8 @@
+use rayon::prelude::*;
 use std::arch::x86_64::*;
+
+/// Work threshold (multiply-adds) below which matmul stays single-threaded.
+const PAR_GEMM_WORK: usize = 32_768;
 
 #[cfg(target_arch = "x86_64")]
 pub fn detect_simd_info() -> &'static str {
@@ -754,68 +758,6 @@ unsafe fn f32_matmul_row_avx2_unrolled(
     }
 }
 
-/// Same as `f32_matmul_row_avx2_unrolled` but with separate stride (`k_stride`)
-/// and length (`kk_len`), and accumulates into `out` instead of overwriting.
-#[target_feature(enable = "avx2,fma")]
-unsafe fn f32_matmul_row_partial_avx2(
-    a: *const f32,
-    b_t: *const f32,
-    out: *mut f32,
-    k_stride: usize,
-    kk_len: usize,
-    n: usize,
-) {
-    let mut j = 0;
-    while j + 4 <= n {
-        let mut s0 = _mm256_setzero_ps();
-        let mut s1 = _mm256_setzero_ps();
-        let mut s2 = _mm256_setzero_ps();
-        let mut s3 = _mm256_setzero_ps();
-        let mut t = 0;
-        while t + 8 <= kk_len {
-            let va = _mm256_loadu_ps(a.add(t));
-            s0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_t.add(j * k_stride + t)), s0);
-            s1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_t.add((j + 1) * k_stride + t)), s1);
-            s2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_t.add((j + 2) * k_stride + t)), s2);
-            s3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_t.add((j + 3) * k_stride + t)), s3);
-            t += 8;
-        }
-        let mut sum0 = hsum256(s0);
-        let mut sum1 = hsum256(s1);
-        let mut sum2 = hsum256(s2);
-        let mut sum3 = hsum256(s3);
-        while t < kk_len {
-            let av = *a.add(t);
-            sum0 += av * *b_t.add(j * k_stride + t);
-            sum1 += av * *b_t.add((j + 1) * k_stride + t);
-            sum2 += av * *b_t.add((j + 2) * k_stride + t);
-            sum3 += av * *b_t.add((j + 3) * k_stride + t);
-            t += 1;
-        }
-        *out.add(j) += sum0;
-        *out.add(j + 1) += sum1;
-        *out.add(j + 2) += sum2;
-        *out.add(j + 3) += sum3;
-        j += 4;
-    }
-    while j < n {
-        let mut s = _mm256_setzero_ps();
-        let mut t = 0;
-        while t + 8 <= kk_len {
-            let va = _mm256_loadu_ps(a.add(t));
-            s = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_t.add(j * k_stride + t)), s);
-            t += 8;
-        }
-        let mut sum = hsum256(s);
-        while t < kk_len {
-            sum += *a.add(t) * *b_t.add(j * k_stride + t);
-            t += 1;
-        }
-        *out.add(j) += sum;
-        j += 1;
-    }
-}
-
 pub fn f32_matmul_row(a: &[f32], b_t: &[f32], out_row: &mut [f32], k: usize, n: usize) {
     if is_x86_feature_detected!("avx2") && k >= 8 {
         unsafe {
@@ -855,71 +797,297 @@ pub fn f32_matmul_row(a: &[f32], b_t: &[f32], out_row: &mut [f32], k: usize, n: 
     }
 }
 
-const KB: usize = 128;
+/// Four output rows sharing each `b_t` load. `a` is `[4, k]`, `out` is `[4, n]`.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_matmul_4rows_avx2(a: *const f32, b_t: *const f32, out: *mut f32, k: usize, n: usize) {
+    let mut j = 0;
+    while j + 4 <= n {
+        let mut s00 = _mm256_setzero_ps();
+        let mut s01 = _mm256_setzero_ps();
+        let mut s02 = _mm256_setzero_ps();
+        let mut s03 = _mm256_setzero_ps();
+        let mut s10 = _mm256_setzero_ps();
+        let mut s11 = _mm256_setzero_ps();
+        let mut s12 = _mm256_setzero_ps();
+        let mut s13 = _mm256_setzero_ps();
+        let mut s20 = _mm256_setzero_ps();
+        let mut s21 = _mm256_setzero_ps();
+        let mut s22 = _mm256_setzero_ps();
+        let mut s23 = _mm256_setzero_ps();
+        let mut s30 = _mm256_setzero_ps();
+        let mut s31 = _mm256_setzero_ps();
+        let mut s32 = _mm256_setzero_ps();
+        let mut s33 = _mm256_setzero_ps();
+        let mut t = 0;
+        while t + 8 <= k {
+            let vb0 = _mm256_loadu_ps(b_t.add(j * k + t));
+            let vb1 = _mm256_loadu_ps(b_t.add((j + 1) * k + t));
+            let vb2 = _mm256_loadu_ps(b_t.add((j + 2) * k + t));
+            let vb3 = _mm256_loadu_ps(b_t.add((j + 3) * k + t));
+            let va0 = _mm256_loadu_ps(a.add(t));
+            let va1 = _mm256_loadu_ps(a.add(k + t));
+            let va2 = _mm256_loadu_ps(a.add(2 * k + t));
+            let va3 = _mm256_loadu_ps(a.add(3 * k + t));
+            s00 = _mm256_fmadd_ps(va0, vb0, s00);
+            s01 = _mm256_fmadd_ps(va0, vb1, s01);
+            s02 = _mm256_fmadd_ps(va0, vb2, s02);
+            s03 = _mm256_fmadd_ps(va0, vb3, s03);
+            s10 = _mm256_fmadd_ps(va1, vb0, s10);
+            s11 = _mm256_fmadd_ps(va1, vb1, s11);
+            s12 = _mm256_fmadd_ps(va1, vb2, s12);
+            s13 = _mm256_fmadd_ps(va1, vb3, s13);
+            s20 = _mm256_fmadd_ps(va2, vb0, s20);
+            s21 = _mm256_fmadd_ps(va2, vb1, s21);
+            s22 = _mm256_fmadd_ps(va2, vb2, s22);
+            s23 = _mm256_fmadd_ps(va2, vb3, s23);
+            s30 = _mm256_fmadd_ps(va3, vb0, s30);
+            s31 = _mm256_fmadd_ps(va3, vb1, s31);
+            s32 = _mm256_fmadd_ps(va3, vb2, s32);
+            s33 = _mm256_fmadd_ps(va3, vb3, s33);
+            t += 8;
+        }
+        let mut sums = [
+            [hsum256(s00), hsum256(s01), hsum256(s02), hsum256(s03)],
+            [hsum256(s10), hsum256(s11), hsum256(s12), hsum256(s13)],
+            [hsum256(s20), hsum256(s21), hsum256(s22), hsum256(s23)],
+            [hsum256(s30), hsum256(s31), hsum256(s32), hsum256(s33)],
+        ];
+        while t < k {
+            let b0 = *b_t.add(j * k + t);
+            let b1 = *b_t.add((j + 1) * k + t);
+            let b2 = *b_t.add((j + 2) * k + t);
+            let b3 = *b_t.add((j + 3) * k + t);
+            for (r, row) in sums.iter_mut().enumerate() {
+                let av = *a.add(r * k + t);
+                row[0] += av * b0;
+                row[1] += av * b1;
+                row[2] += av * b2;
+                row[3] += av * b3;
+            }
+            t += 1;
+        }
+        for (r, row) in sums.iter().enumerate() {
+            *out.add(r * n + j) = row[0];
+            *out.add(r * n + j + 1) = row[1];
+            *out.add(r * n + j + 2) = row[2];
+            *out.add(r * n + j + 3) = row[3];
+        }
+        j += 4;
+    }
+    while j < n {
+        for r in 0..4 {
+            let mut s = _mm256_setzero_ps();
+            let mut t = 0;
+            while t + 8 <= k {
+                let va = _mm256_loadu_ps(a.add(r * k + t));
+                s = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_t.add(j * k + t)), s);
+                t += 8;
+            }
+            let mut sum = hsum256(s);
+            while t < k {
+                sum += *a.add(r * k + t) * *b_t.add(j * k + t);
+                t += 1;
+            }
+            *out.add(r * n + j) = sum;
+        }
+        j += 1;
+    }
+}
+
+fn f32_matmul_4rows_scalar(a: &[f32], b_t: &[f32], out: &mut [f32], k: usize, n: usize) {
+    for j in 0..n {
+        let b_row = &b_t[j * k..j * k + k];
+        for r in 0..4 {
+            let a_row = &a[r * k..r * k + k];
+            let mut sum = 0.0f32;
+            for t in 0..k {
+                sum += a_row[t] * b_row[t];
+            }
+            out[r * n + j] = sum;
+        }
+    }
+}
+
+fn f32_matmul_rows(a: &[f32], b_t: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
+    let mut i = 0;
+    if is_x86_feature_detected!("avx2") && k >= 8 {
+        while i + 4 <= m {
+            unsafe {
+                f32_matmul_4rows_avx2(
+                    a.as_ptr().add(i * k),
+                    b_t.as_ptr(),
+                    out.as_mut_ptr().add(i * n),
+                    k,
+                    n,
+                );
+            }
+            i += 4;
+        }
+    } else {
+        while i + 4 <= m {
+            f32_matmul_4rows_scalar(&a[i * k..], b_t, &mut out[i * n..], k, n);
+            i += 4;
+        }
+    }
+    while i < m {
+        f32_matmul_row(&a[i * k..], b_t, &mut out[i * n..], k, n);
+        i += 1;
+    }
+}
+
+fn gemm_should_parallelize(m: usize, k: usize, n: usize) -> bool {
+    m >= 2
+        && m.saturating_mul(k).saturating_mul(n) >= PAR_GEMM_WORK
+        && rayon::current_num_threads() > 1
+}
 
 pub fn f32_matmul(a: &[f32], b_t: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
-    if k <= KB {
-        for i in 0..m {
-            f32_matmul_row(&a[i * k..], b_t, &mut out[i * n..], k, n);
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b_t.len(), n * k);
+    debug_assert_eq!(out.len(), m * n);
+    if gemm_should_parallelize(m, k, n) {
+        let full = (m / 4) * 4;
+        if full > 0 {
+            out[..full * n]
+                .par_chunks_mut(4 * n)
+                .enumerate()
+                .for_each(|(g, chunk)| {
+                    let i = g * 4;
+                    if is_x86_feature_detected!("avx2") && k >= 8 {
+                        unsafe {
+                            f32_matmul_4rows_avx2(
+                                a.as_ptr().add(i * k),
+                                b_t.as_ptr(),
+                                chunk.as_mut_ptr(),
+                                k,
+                                n,
+                            );
+                        }
+                    } else {
+                        f32_matmul_4rows_scalar(&a[i * k..], b_t, chunk, k, n);
+                    }
+                });
+        }
+        for i in full..m {
+            f32_matmul_row(&a[i * k..i * k + k], b_t, &mut out[i * n..i * n + n], k, n);
         }
         return;
     }
-    out.fill(0.0);
-    let mut kk = 0;
-    while kk < k {
-        let kk_end = (kk + KB).min(k);
-        let kk_len = kk_end - kk;
-        if is_x86_feature_detected!("avx2") && kk_len >= 8 {
-            for i in 0..m {
-                unsafe {
-                    f32_matmul_row_partial_avx2(
-                        a.as_ptr().add(i * k + kk),
-                        b_t.as_ptr().add(kk),
-                        out.as_mut_ptr().add(i * n),
-                        k,
-                        kk_len,
-                        n,
-                    );
-                }
-            }
+    f32_matmul_rows(a, b_t, out, m, k, n);
+}
+
+/// Row-major GEMM: `out[m, n] = a[m, k] * b[k, n]`. Avoids the transpose that
+/// [`Tensor::dot`] used to allocate on every call.
+///
+/// [`Tensor::dot`]: crate::Tensor::dot
+pub fn f32_gemm_nn(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(out.len(), m * n);
+    if m == 1 {
+        if n.saturating_mul(k) >= PAR_GEMM_WORK && rayon::current_num_threads() > 1 {
+            gemm_nn_row_parallel(a, b, out, k, n);
         } else {
-            for i in 0..m {
-                let a_row = &a[i * k + kk..][..kk_len];
-                let out_row = &mut out[i * n..];
-                let b_slice = &b_t[kk..];
-                for j in (0..n).step_by(4) {
-                    let remaining = n - j;
-                    let mut s0 = 0.0f32;
-                    let mut s1 = 0.0f32;
-                    let mut s2 = 0.0f32;
-                    let mut s3 = 0.0f32;
-                    for t in 0..kk_len {
-                        let av = a_row[t];
-                        s0 += av * b_slice[j * k + t];
-                        if remaining > 1 {
-                            s1 += av * b_slice[(j + 1) * k + t];
-                        }
-                        if remaining > 2 {
-                            s2 += av * b_slice[(j + 2) * k + t];
-                        }
-                        if remaining > 3 {
-                            s3 += av * b_slice[(j + 3) * k + t];
-                        }
-                    }
-                    out_row[j] += s0;
-                    if remaining > 1 {
-                        out_row[j + 1] += s1;
-                    }
-                    if remaining > 2 {
-                        out_row[j + 2] += s2;
-                    }
-                    if remaining > 3 {
-                        out_row[j + 3] += s3;
-                    }
-                }
+            gemm_nn_row(a, b, out, k, n);
+        }
+        return;
+    }
+    if gemm_should_parallelize(m, k, n) {
+        let full = (m / 4) * 4;
+        if full > 0 {
+            out[..full * n]
+                .par_chunks_mut(4 * n)
+                .enumerate()
+                .for_each(|(g, chunk)| {
+                    gemm_nn_4rows(&a[g * 4 * k..], b, chunk, k, n);
+                });
+        }
+        for i in full..m {
+            gemm_nn_row(&a[i * k..i * k + k], b, &mut out[i * n..i * n + n], k, n);
+        }
+        return;
+    }
+    let mut i = 0;
+    while i + 4 <= m {
+        gemm_nn_4rows(&a[i * k..], b, &mut out[i * n..], k, n);
+        i += 4;
+    }
+    while i < m {
+        gemm_nn_row(&a[i * k..i * k + k], b, &mut out[i * n..i * n + n], k, n);
+        i += 1;
+    }
+}
+
+fn gemm_nn_row(a_row: &[f32], b: &[f32], c_row: &mut [f32], k: usize, n: usize) {
+    c_row.fill(0.0);
+    for p in 0..k {
+        f32_axpy(&b[p * n..p * n + n], a_row[p], c_row);
+    }
+}
+
+fn gemm_nn_row_parallel(a_row: &[f32], b: &[f32], c_row: &mut [f32], k: usize, n: usize) {
+    let chunk = n.div_ceil(rayon::current_num_threads()).max(32);
+    c_row
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ci, c_part)| {
+            let j0 = ci * chunk;
+            c_part.fill(0.0);
+            for p in 0..k {
+                let b_part = &b[p * n + j0..p * n + j0 + c_part.len()];
+                f32_axpy(b_part, a_row[p], c_part);
+            }
+        });
+}
+
+fn gemm_nn_4rows(a: &[f32], b: &[f32], out: &mut [f32], k: usize, n: usize) {
+    out[..4 * n].fill(0.0);
+    if is_x86_feature_detected!("avx2") && n >= 8 {
+        unsafe {
+            gemm_nn_4rows_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), k, n);
+        }
+        return;
+    }
+    for p in 0..k {
+        let b_row = &b[p * n..p * n + n];
+        for r in 0..4 {
+            let scale = a[r * k + p];
+            let c_row = &mut out[r * n..r * n + n];
+            for j in 0..n {
+                c_row[j] += scale * b_row[j];
             }
         }
-        kk = kk_end;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_nn_4rows_avx2(a: *const f32, b: *const f32, out: *mut f32, k: usize, n: usize) {
+    for p in 0..k {
+        let va0 = _mm256_set1_ps(*a.add(p));
+        let va1 = _mm256_set1_ps(*a.add(k + p));
+        let va2 = _mm256_set1_ps(*a.add(2 * k + p));
+        let va3 = _mm256_set1_ps(*a.add(3 * k + p));
+        let mut j = 0;
+        while j + 8 <= n {
+            let vb = _mm256_loadu_ps(b.add(p * n + j));
+            let c0 = _mm256_loadu_ps(out.add(j));
+            let c1 = _mm256_loadu_ps(out.add(n + j));
+            let c2 = _mm256_loadu_ps(out.add(2 * n + j));
+            let c3 = _mm256_loadu_ps(out.add(3 * n + j));
+            _mm256_storeu_ps(out.add(j), _mm256_fmadd_ps(va0, vb, c0));
+            _mm256_storeu_ps(out.add(n + j), _mm256_fmadd_ps(va1, vb, c1));
+            _mm256_storeu_ps(out.add(2 * n + j), _mm256_fmadd_ps(va2, vb, c2));
+            _mm256_storeu_ps(out.add(3 * n + j), _mm256_fmadd_ps(va3, vb, c3));
+            j += 8;
+        }
+        while j < n {
+            let bv = *b.add(p * n + j);
+            *out.add(j) += *a.add(p) * bv;
+            *out.add(n + j) += *a.add(k + p) * bv;
+            *out.add(2 * n + j) += *a.add(2 * k + p) * bv;
+            *out.add(3 * n + j) += *a.add(3 * k + p) * bv;
+            j += 1;
+        }
     }
 }
 
