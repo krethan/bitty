@@ -11,10 +11,11 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use bitllm_quantization::ScaleMode;
 use bitllm_runtime::loader::{load_safetensors_weights, SafeTensorsLoader};
 use bitllm_runtime::{Model, Sampler};
 use bitllm_tokenizer::BpeTokenizer as Tokenizer;
-use bitllm_train::{mean_sq_error, QATConfig, QATLoss, QATModel, SelectMetric};
+use bitllm_train::{mean_sq_error, Optimizer, QATConfig, QATLoss, QATModel, SelectMetric};
 
 use crate::real_inference::{LONG_PROMPT, MODEL_DIR, PROMPT};
 
@@ -123,7 +124,12 @@ fn load_real_model() -> Model {
 }
 
 /// Token-window agreement vs FP32 teacher on the eval prompt: MSE and top-1 hit.
-fn eval_model(sc: &mut Model, ref_logits: &bitllm_tensor::Tensor, tokens: &[u32], vocab: usize) -> (f32, f64) {
+fn eval_model(
+    sc: &mut Model,
+    ref_logits: &bitllm_tensor::Tensor,
+    tokens: &[u32],
+    vocab: usize,
+) -> (f32, f64) {
     sc.clear_cache();
     let logits = sc.forward(tokens);
     let m = logits.as_f32_slice();
@@ -147,7 +153,10 @@ fn eval_model(sc: &mut Model, ref_logits: &bitllm_tensor::Tensor, tokens: &[u32]
             top1_hits += 1;
         }
     }
-    (mean_sq_error(&logits, ref_logits), top1_hits as f64 / rows as f64)
+    (
+        mean_sq_error(&logits, ref_logits),
+        top1_hits as f64 / rows as f64,
+    )
 }
 
 /// Sliding-window perplexity against the real next-token targets in `tokens`.
@@ -199,7 +208,10 @@ fn read_latent_tensor<R: Read>(r: &mut R, t: &mut bitllm_tensor::Tensor) -> io::
     if len != dst.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("latent tensor size mismatch: file {len}, model {}", dst.len()),
+            format!(
+                "latent tensor size mismatch: file {len}, model {}",
+                dst.len()
+            ),
         ));
     }
     let mut buf = [0u8; 4096 * 4];
@@ -303,10 +315,41 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(12);
+    let bits_preview: usize = std::env::var("QAT_BITS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    // Ternary QAT defaults to Adam (lr 1e-3). Q4 keeps the historical SGD
+    // recipe (lr 0.02) unless the caller overrides optimizer / LR.
+    let optimizer = match std::env::var("QAT_OPTIMIZER").as_deref() {
+        Ok("sgd") => Optimizer::Sgd,
+        Ok("momentum") => {
+            let mu: f32 = std::env::var("QAT_MOMENTUM")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.9);
+            Optimizer::Momentum { momentum: mu }
+        }
+        Ok("adamw") => {
+            let decay: f32 = std::env::var("QAT_WEIGHT_DECAY")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.01);
+            Optimizer::adamw(decay)
+        }
+        Ok("adam") => Optimizer::adam(),
+        Ok(other) => panic!("unknown QAT_OPTIMIZER {other}: use sgd|momentum|adam|adamw"),
+        Err(_) if bits_preview == 4 => Optimizer::Sgd,
+        Err(_) => Optimizer::adam(),
+    };
+    let default_lr = match optimizer {
+        Optimizer::Sgd | Optimizer::Momentum { .. } => 0.02,
+        Optimizer::Adam { .. } | Optimizer::AdamW { .. } => 0.001,
+    };
     let lr: f32 = std::env::var("QAT_LR")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0.02);
+        .unwrap_or(default_lr);
     let gs: usize = std::env::var("QAT_GS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -415,9 +458,8 @@ pub fn bench_real_qat() {
     // Load the training corpus: a plain-text file via QAT_CORPUS (preferred for
     // real scale), else fall back to the embedded sample.
     let corpus_text = match std::env::var("QAT_CORPUS") {
-        Ok(path) => fs::read_to_string(&path).unwrap_or_else(|e| {
-            panic!("failed to read corpus file {path}: {e}")
-        }),
+        Ok(path) => fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read corpus file {path}: {e}")),
         Err(_) => CORPUS.to_string(),
     };
     let corpus_tokens = tokenizer.encode(&corpus_text);
@@ -448,7 +490,7 @@ pub fn bench_real_qat() {
     let early_tokens: Vec<u32> = ppl_tokens[..early_eval_len].to_vec();
 
     println!(
-        "  corpus: {} chars -> {} tokens (eval held-out {}, early-eval {}, ppl ctx {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}\n",
+        "  corpus: {} chars -> {} tokens (eval held-out {}, early-eval {}, ppl ctx {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}, optimizer={optimizer:?}\n",
         corpus_text.len(),
         corpus_tokens.len(),
         eval_len,
@@ -461,11 +503,7 @@ pub fn bench_real_qat() {
         let avail = train_scope.len().saturating_sub(win_len);
         // Spread windows evenly across the (post-eval) corpus; wrap only if
         // there isn't room for n non-overlapping windows.
-        let stride = if avail >= n * win_len {
-            avail / n
-        } else {
-            7
-        };
+        let stride = if avail >= n * win_len { avail / n } else { 7 };
         (0..n)
             .map(|i| {
                 let start = (i * stride) % train_scope.len().max(win_len);
@@ -482,10 +520,27 @@ pub fn bench_real_qat() {
     let ref_logits = teacher.forward(&eval_tokens);
     let vocab = teacher.config.vocab_size;
 
+    // Ternary defaults to BitNet b1.58: mean-abs scale + zero threshold 0.5,
+    // so the packed weights actually use the zero state. Override with
+    // QAT_SCALE=absmax|mean and QAT_ZERO_THRESHOLD=<f32>.
+    let scale_mode = match std::env::var("QAT_SCALE").as_deref() {
+        Ok("absmax") => ScaleMode::AbsMax,
+        Ok("mean") | Ok("meanabs") | Ok("mean_abs") => ScaleMode::MeanAbs,
+        Ok(other) => panic!("unknown QAT_SCALE {other}: use absmax|mean"),
+        Err(_) if bits == 4 => ScaleMode::AbsMax,
+        Err(_) => ScaleMode::MeanAbs,
+    };
+    let zero_threshold: f32 = std::env::var("QAT_ZERO_THRESHOLD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if bits == 4 { 0.0 } else { 0.5 });
+
     let mut qcfg = if bits == 4 {
         QuantConfig::q4_grouped(gs)
     } else {
         QuantConfig::ternary_grouped_with_outliers(outlier, gs)
+            .with_scale_mode(scale_mode)
+            .with_zero_threshold(zero_threshold)
     };
     if !a8 {
         qcfg = qcfg.without_a8();
@@ -517,7 +572,8 @@ pub fn bench_real_qat() {
         .with_selection(selection)
         .with_lr(lr)
         .with_steps(steps)
-        .with_identity(identity);
+        .with_identity(identity)
+        .with_optimizer(optimizer);
     if top_k > 0 {
         qat_cfg = qat_cfg.with_top_k(top_k);
     }
@@ -571,16 +627,23 @@ pub fn bench_real_qat() {
     );
     println!(
         "  {:<8} {:>12} {:>10} {:>10}",
-        "FP32", format!("{:.4}", 0.0f32), "100.0%", format!("{fp32_ppl:.2}")
+        "FP32",
+        format!("{:.4}", 0.0f32),
+        "100.0%",
+        format!("{fp32_ppl:.2}")
     );
     println!(
         "  {:<8} {:>12} {:>10} {:>10}",
-        "naive", format!("{naive_mse:.4}"), format!("{:.1}%", naive_top1 * 100.0),
+        "naive",
+        format!("{naive_mse:.4}"),
+        format!("{:.1}%", naive_top1 * 100.0),
         format!("{naive_ppl:.2}")
     );
     println!(
         "  {:<8} {:>12} {:>10} {:>10}",
-        "qat", format!("{qat_mse:.4}"), format!("{:.1}%", qat_top1 * 100.0),
+        "qat",
+        format!("{qat_mse:.4}"),
+        format!("{:.1}%", qat_top1 * 100.0),
         format!("{qat_ppl:.2}")
     );
     println!(
@@ -597,7 +660,10 @@ pub fn bench_real_qat() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(40);
     let gen_prompt = tokenizer.encode_with_special(PROMPT, true, false);
-    println!("\n  --- Generation (greedy, {:?}, {gen_len} new tokens) ---", PROMPT);
+    println!(
+        "\n  --- Generation (greedy, {:?}, {gen_len} new tokens) ---",
+        PROMPT
+    );
 
     fn generate(model: &mut Model, tokenizer: &Tokenizer, prompt: &[u32], n: usize) -> String {
         model.clear_cache();
@@ -605,7 +671,9 @@ pub fn bench_real_qat() {
         model.clear_cache();
         let _ = model.forward(prompt);
         let gen = model.generate(prompt, n, &Sampler::greedy());
-        tokenizer.decode(&gen).unwrap_or_else(|_| "<decode error>".to_string())
+        tokenizer
+            .decode(&gen)
+            .unwrap_or_else(|_| "<decode error>".to_string())
     }
 
     let fp32_gen = generate(&mut load_real_model(), &tokenizer, &gen_prompt, gen_len);

@@ -21,6 +21,22 @@ impl QuantScheme {
     }
 }
 
+/// How the ternary (or binary) reconstruction scale is reduced from a group
+/// of weights.
+///
+/// [`ScaleMode::AbsMax`] is the historical default: `scale = max |w|`.
+/// [`ScaleMode::MeanAbs`] is the BitNet b1.58 rule: `scale = mean |w|`.
+/// Combined with `zero_threshold = 0.5`, mean-abs scaling is equivalent to
+/// `RoundClip(w / mean(|W|), -1, 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScaleMode {
+    /// `scale = max |w|` over the group (outliers excluded).
+    #[default]
+    AbsMax,
+    /// `scale = mean |w|` over the group (outliers excluded). BitNet b1.58.
+    MeanAbs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantConfig {
     pub scheme: QuantScheme,
@@ -44,11 +60,16 @@ pub struct QuantConfig {
     #[serde(default = "default_a8")]
     pub a8: bool,
     /// Absolute threshold for zero-state quantization, expressed as a fraction
-    /// of the per-group absmax scale.  Weights with |w| < zero_threshold × scale
+    /// of the per-group scale.  Weights with |w| < zero_threshold × scale
     /// are quantized to 0 (the ternary zero state).  `0.0` means only exact
-    /// zero weights become 0; `0.5` is the BitNet b1.58-style default.
+    /// zero weights become 0; `0.5` is the BitNet b1.58-style default
+    /// (round-to-nearest on `w / scale`).
     #[serde(default)]
     pub zero_threshold: f32,
+    /// Reduction used to compute each ternary scale. Defaults to absmax so
+    /// existing packed checkpoints keep their historical reconstruction.
+    #[serde(default)]
+    pub scale_mode: ScaleMode,
 }
 
 fn default_a8() -> bool {
@@ -63,6 +84,7 @@ impl QuantConfig {
             group_size: 0,
             a8: true,
             zero_threshold: 0.0,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
@@ -75,6 +97,7 @@ impl QuantConfig {
             group_size: 0,
             a8: true,
             zero_threshold: 0.0,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
@@ -88,6 +111,7 @@ impl QuantConfig {
             group_size,
             a8: true,
             zero_threshold: 0.0,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
@@ -100,6 +124,7 @@ impl QuantConfig {
             group_size,
             a8: true,
             zero_threshold: 0.0,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
@@ -113,12 +138,47 @@ impl QuantConfig {
             group_size: 0,
             a8: true,
             zero_threshold,
+            scale_mode: ScaleMode::AbsMax,
         }
+    }
+
+    /// BitNet b1.58 ternary: mean-absolute scale and a 0.5 zero threshold
+    /// (`RoundClip(w / mean(|W|), -1, 1)`). Combine with
+    /// [`Self::ternary_grouped`] via [`Self::with_scale_mode`] /
+    /// [`Self::with_zero_threshold`] when grouped scales are required.
+    pub fn ternary_bitnet() -> Self {
+        Self {
+            scheme: QuantScheme::Ternary,
+            outlier_frac: 0.0,
+            group_size: 0,
+            a8: true,
+            zero_threshold: 0.5,
+            scale_mode: ScaleMode::MeanAbs,
+        }
+    }
+
+    /// Group-wise BitNet b1.58 ternary (mean-abs scale, zero threshold 0.5).
+    pub fn ternary_bitnet_grouped(group_size: usize) -> Self {
+        Self::ternary_grouped(group_size)
+            .with_scale_mode(ScaleMode::MeanAbs)
+            .with_zero_threshold(0.5)
     }
 
     /// Return a copy with per-token int8 activations toggled to `enabled`.
     pub fn with_a8(mut self, enabled: bool) -> Self {
         self.a8 = enabled;
+        self
+    }
+
+    /// Return a copy with a custom zero-state threshold.
+    pub fn with_zero_threshold(mut self, zero_threshold: f32) -> Self {
+        self.zero_threshold = zero_threshold;
+        self
+    }
+
+    /// Return a copy with a custom scale reduction.
+    pub fn with_scale_mode(mut self, scale_mode: ScaleMode) -> Self {
+        self.scale_mode = scale_mode;
         self
     }
 
@@ -139,6 +199,7 @@ impl QuantConfig {
             group_size,
             a8: true,
             zero_threshold: 0.0,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
@@ -150,6 +211,7 @@ impl QuantConfig {
             group_size,
             a8: true,
             zero_threshold,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
@@ -162,6 +224,7 @@ impl QuantConfig {
             group_size: 0,
             a8: false,
             zero_threshold: 0.0,
+            scale_mode: ScaleMode::AbsMax,
         }
     }
 
