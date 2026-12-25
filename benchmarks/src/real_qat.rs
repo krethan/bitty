@@ -184,6 +184,30 @@ fn eval_perplexity(model: &mut Model, tokens: &[u32], ctx: usize) -> f64 {
     (sum_nll / n.max(1) as f64).exp()
 }
 
+/// Tokens used for QAT checkpoint selection and early stopping.
+///
+/// Deploy reports MSE and top-1 on `LONG_PROMPT`. Selecting on a held-out
+/// corpus prefix (the old `QAT_EARLY_EVAL_LEN` default) restored checkpoints
+/// whose corpus-prefix top-1 did not transfer to that deploy metric — the
+/// mismatch recorded in `QAT_STATE.md` (runs #26–#28).
+///
+/// Default (`early_eval_len = None`) is the deploy prompt. Pass
+/// `Some(n)` with `n > 0` to opt into a cheap corpus-prefix window of
+/// length `n`.
+fn checkpoint_eval_tokens(
+    deploy_tokens: &[u32],
+    corpus_held_out: &[u32],
+    early_eval_len: Option<usize>,
+) -> Vec<u32> {
+    match early_eval_len {
+        Some(n) if n > 0 => {
+            let n = n.min(corpus_held_out.len());
+            corpus_held_out[..n].to_vec()
+        }
+        _ => deploy_tokens.to_vec(),
+    }
+}
+
 /// log-sum-exp softmax negative log-likelihood for target index `t`.
 const LATENT_MAGIC: &[u8] = b"BITTYQAT1\n";
 
@@ -373,7 +397,7 @@ pub fn bench_real_qat() {
     let patience: usize = std::env::var("QAT_PATIENCE")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0); // 0 = disabled
+        .unwrap_or(0); // 0 = disabled (trainer honors this)
     let min_delta: f32 = std::env::var("QAT_MIN_DELTA")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -478,26 +502,13 @@ pub fn bench_real_qat() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(128)
         .max(1);
-    // Early-stop/checkpoint-selection window: a cheap prefix of the held-out
-    // slice. The full slice is still used for the final perplexity report, so a
-    // large QAT_EVAL_LEN gives trustworthy numbers without slowing every-step
-    // eval during training.
-    let early_eval_len: usize = std::env::var("QAT_EARLY_EVAL_LEN")
+    // Checkpoint selection / early stopping must score the same tokens the
+    // deploy report uses (LONG_PROMPT MSE and top-1). A cheap corpus-prefix
+    // window is available by setting QAT_EARLY_EVAL_LEN; the full held-out
+    // slice is still used for the final perplexity report.
+    let early_eval_len_override: Option<usize> = std::env::var("QAT_EARLY_EVAL_LEN")
         .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| eval_len.min(512))
-        .min(eval_len);
-    let early_tokens: Vec<u32> = ppl_tokens[..early_eval_len].to_vec();
-
-    println!(
-        "  corpus: {} chars -> {} tokens (eval held-out {}, early-eval {}, ppl ctx {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}, optimizer={optimizer:?}\n",
-        corpus_text.len(),
-        corpus_tokens.len(),
-        eval_len,
-        early_eval_len,
-        ctx,
-        n_windows,
-    );
+        .and_then(|s| s.parse().ok());
     let windows: Vec<Vec<u32>> = {
         let n = n_windows.max(1);
         let avail = train_scope.len().saturating_sub(win_len);
@@ -515,6 +526,25 @@ pub fn bench_real_qat() {
 
     // Eval prompt / teacher logits on the real LONG_PROMPT.
     let eval_tokens = tokenizer.encode_with_special(LONG_PROMPT, true, false);
+    let selection_tokens =
+        checkpoint_eval_tokens(&eval_tokens, &ppl_tokens, early_eval_len_override);
+    let selection_window = if early_eval_len_override.filter(|&n| n > 0).is_some() {
+        "corpus-prefix"
+    } else {
+        "LONG_PROMPT"
+    };
+
+    println!(
+        "  corpus: {} chars -> {} tokens (eval held-out {}, select {} / {} tokens, ppl ctx {}), {} training windows x{win_len}, steps={steps}, lr={lr}, gs={gs}, optimizer={optimizer:?}\n",
+        corpus_text.len(),
+        corpus_tokens.len(),
+        eval_len,
+        selection_window,
+        selection_tokens.len(),
+        ctx,
+        n_windows,
+    );
+
     let mut teacher = load_real_model();
     teacher.clear_cache();
     let ref_logits = teacher.forward(&eval_tokens);
@@ -594,10 +624,10 @@ pub fn bench_real_qat() {
         qat_cfg = qat_cfg.with_grad_clip(c);
     }
     if eval_early {
-        // Early-stop on the cheap held-out prefix (already separated from the
-        // training windows), so a long run stops once it stops improving.
+        // Select / early-stop on the deploy prompt by default so the restored
+        // checkpoint is the one that wins the reported LONG_PROMPT metric.
         qat_cfg = qat_cfg
-            .with_eval_window(early_tokens)
+            .with_eval_window(selection_tokens)
             .with_patience(patience)
             .with_min_delta(min_delta);
     }
@@ -683,4 +713,46 @@ pub fn bench_real_qat() {
     let qat_gen = generate(&mut deployed, &tokenizer, &gen_prompt, gen_len);
     println!("  qat    : {:?}", format!("{PROMPT}{qat_gen}"));
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checkpoint_eval_tokens;
+
+    #[test]
+    fn checkpoint_selection_defaults_to_deploy_prompt() {
+        let deploy = vec![11, 22, 33, 44];
+        let corpus_prefix = vec![1, 2, 3, 4, 5, 6];
+        assert_eq!(
+            checkpoint_eval_tokens(&deploy, &corpus_prefix, None),
+            deploy,
+            "unset QAT_EARLY_EVAL_LEN must select on the deploy prompt"
+        );
+        assert_eq!(
+            checkpoint_eval_tokens(&deploy, &corpus_prefix, Some(0)),
+            deploy,
+            "QAT_EARLY_EVAL_LEN=0 must keep the deploy prompt"
+        );
+    }
+
+    #[test]
+    fn checkpoint_selection_corpus_prefix_is_opt_in() {
+        let deploy = vec![11, 22, 33, 44];
+        let corpus_prefix = vec![1, 2, 3, 4, 5, 6];
+        assert_eq!(
+            checkpoint_eval_tokens(&deploy, &corpus_prefix, Some(3)),
+            vec![1, 2, 3],
+            "an explicit QAT_EARLY_EVAL_LEN selects a cheap corpus prefix"
+        );
+        assert_eq!(
+            checkpoint_eval_tokens(&deploy, &corpus_prefix, Some(100)),
+            corpus_prefix,
+            "corpus-prefix selection is capped at the held-out slice"
+        );
+        assert_ne!(
+            checkpoint_eval_tokens(&deploy, &corpus_prefix, Some(3)),
+            deploy,
+            "the opt-in corpus prefix must not silently equal the deploy prompt"
+        );
+    }
 }

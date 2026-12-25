@@ -57,7 +57,9 @@ IDENTITY="${QAT_IDENTITY:-0}"
 # HIGH value (e.g. 100) only if you see divergence.
 GRAD_CLIP="${QAT_GRAD_CLIP:-}"
 
-# Early stopping on the held-out eval (patience = steps with no improvement).
+# Early stopping on the deploy-prompt eval (patience = steps with no
+# improvement). QAT_PATIENCE=0 disables early stopping and runs the full
+# step budget; the best checkpoint is still restored.
 PATIENCE="${QAT_PATIENCE:-200}"
 MIN_DELTA="${QAT_MIN_DELTA:-1e-4}"
 EARLY="${QAT_EARLY:-1}"

@@ -1,8 +1,11 @@
 # BitLLM Architecture
 
-## System Overview
+BitLLM is a Rust workspace for packed low-bit LLM inference and
+quantization-aware training. Activations stay FP32. Attention and FFN
+projection weights are stored packed (2-bit ternary, 1-bit binary, or 4-bit
+Q4) and multiplied with fused kernels that never fully dequantize the matrix.
 
-BitLLM implements a layered architecture for quantized LLM inference:
+## System Overview
 
 ```
 ┌─────────────────────────────────────────────┐
@@ -10,96 +13,180 @@ BitLLM implements a layered architecture for quantized LLM inference:
 │   (REST API, OpenAI compat, CLI)            │
 ├─────────────────────────────────────────────┤
 │              Runtime Layer                   │
-│   (Transformer, Attention, KV-cache)        │
+│   (Transformer, BitLinear, KV-cache)         │
 ├─────────────────────────────────────────────┤
 │            Quantization Layer                │
-│   (1-bit ternary, fused XNOR+LUT GEMM)      │
+│   (ternary / binary / Q4, fused LUT GEMM)   │
 ├─────────────────────────────────────────────┤
 │             Tensor Layer                     │
-│   (F32 + BIT1 dtypes, arithmetic, matmul)   │
+│   (F32 + Ternary + Binary dtypes)           │
 ├─────────────────────────────────────────────┤
 │           Tokenizer Layer                    │
 │   (BPE, encoding, decoding)                 │
 ├─────────────────────────────────────────────┤
-│          Distributed Layer                   │
-│   (Tensor parallelism, device mesh)         │
+│     Train / Distributed / GPU / Cognition    │
 └─────────────────────────────────────────────┘
 ```
 
-## Tensor Crate (`bitllm-tensor`)
+## Workspace crates
 
-The foundation of BitLLM. Provides a `Tensor` struct backed by raw `Vec<u8>` storage with automatic dtype-aware encoding/decoding.
+| Crate | Role |
+|---|---|
+| `bitllm-tensor` | Tensor storage, F32 SIMD math, packed ternary/binary dtypes |
+| `bitllm-quantization` | Quantizers, packed layouts, fused ternary/binary/Q4 matmul |
+| `bitllm-tokenizer` | BPE tokenizer, HuggingFace `tokenizer.json`, SentencePiece |
+| `bitllm-runtime` | Model graph, loaders (safetensors/GGUF), sampling, KV-cache |
+| `bitllm-server` | OpenAI-compatible HTTP server and `bitllm` CLI |
+| `bitllm-distributed` | Tensor-parallel partition / all-gather / reduce-sum |
+| `bitllm-train` | STE-QAT and ternary LoRA |
+| `bitllm-rocm` | ROCm GPU abstractions (`gpu` feature of `bitllm-runtime`) |
+| `bitllm-cognition` | Experimental hyperdimensional / far-context primitives |
+| `bitllm-cognitive-model` | Experimental non-transformer cognitive core |
+| `bitllm-benchmarks` | `run_benchmarks` harness, including real-model QAT |
 
-### Supported DTypes
+`crates/hip_tern` (AMD RDNA3 HIP ternary attention) stays in the tree but is
+excluded from the default workspace until a HIP toolchain is present.
 
-| Type | Bits | Storage | Use Case |
-|------|------|---------|----------|
-| F32 | 32 | 4 bytes/elem | Activations, computation |
-| BIT1 | 1 | 8 elem/byte | Packed 1-bit weights |
+## Tensor crate (`bitllm-tensor`)
 
-Model files stored as F16/BF16/INT8/INT4 (safetensors, GGUF) are converted to F32 at load time.
+`Tensor` is backed by raw byte storage with dtype-aware packing.
 
-### Key Operations
+| Type | Bits | Storage | Use |
+|---|---|---|---|
+| F32 | 32 | 4 bytes/elem | Activations, norms, embeddings, lm_head |
+| Ternary | 2 | 4 elem/byte | Packed `{-1, 0, +1}` weights |
+| Binary | 1 | 8 elem/byte | Packed sign weights |
 
-- **Element access**: `get_flat_f32()`, `set_flat_f32()` with automatic dtype decoding
-- **Shape ops**: `reshape()`, `transpose()`, `flatten()`
-- **Arithmetic**: `add()`, `sub()`, `mul()`, `dot()` (matmul)
-- **Conversion**: `to_dtype()`, `to_f32()`, `to_bit1()`
+Safetensors / GGUF checkpoints stored as F16, BF16, INT8, or INT4 are converted
+to F32 at load time. Packed ternary/binary tensors are produced by the
+quantization crate, not by the checkpoint loader.
 
-## Quantization Crate (`bitllm-quantization`)
+Key operations: `get_flat_f32` / `set_flat_f32`, reshape/transpose, `add` /
+`sub` / `mul` / `dot`, and SIMD (`AVX2` / NEON / scalar) matmul and exp.
 
-### Ternary (1-bit) Quantization
+## Quantization crate (`bitllm-quantization`)
 
-Weights are quantized to {-1, +1} scaled by the per-tensor absmax: `w_q = sign(w) * max(|w|)`. Achieves ~32x compression ratio over F32.
+### Schemes
 
-### Fused 1-bit Matrix Multiply
+| Scheme | Values | Packing | Raw compression vs FP32 |
+|---|---|---|---|
+| Ternary | `{-1, 0, +1} × scale` | 2 bits, 4 weights/byte | 16× |
+| Binary | `{-1, +1} × scale` | 1 bit, 8 weights/byte | 32× |
+| Q4 | symmetric int4 in `[-7, 7]` | 4 bits, 2 weights/byte | 8× |
 
-`fused_bit1_matmul` operates directly on packed BIT1 weights using an XNOR + LUT inner loop: for each group of 8 input elements a 256-entry LUT maps sign-match masks to magnitude sums, so each packed byte contributes its dot-product term in O(1).
+Ternary 2-bit fields decode as `01 → +1`, `00 → −1`, and `10`/`11 → 0`.
+Q4 packs two nibbles per byte (low nibble first). Both layouts are
+**chunk-major**: packed byte `q` of output row `j` lives at `data[q * n + j]`,
+so a decode kernel can scan one input chunk across consecutive output columns.
 
-## Runtime Crate (`bitllm-runtime`)
+Scales are **per output row, per group**, indexed `row * num_groups + g`.
+Legacy tensors that stored one scale per group (shared across rows) still
+dequantize through the same helpers. `group_size == 0` keeps a single scale
+per row (or a global scale on older tensors).
 
-### Model Architecture
+Ternary scale reduction is selected by `QuantConfig.scale_mode`:
 
-LLaMA-style transformer with:
-- Token + position embeddings
-- Multi-head self-attention with GQA support
-- SwiGLU feed-forward network
-- RMSNorm normalization
-- KV-cache for autoregressive generation
+- `AbsMax` (library default): `scale = max |w|` over the group, outliers excluded.
+- `MeanAbs` (BitNet b1.58): `scale = mean |w|` over the group, outliers excluded.
 
-### Layers
+`zero_threshold` snaps weights with `|w| < threshold × scale` to the ternary
+zero state. BitNet b1.58 is `MeanAbs` plus `zero_threshold = 0.5`, equivalent
+to `RoundClip(w / mean(|W|), -1, 1)`. `QuantConfig::ternary_bitnet()` and
+`ternary_bitnet_grouped(gs)` build that config.
 
-- **Attention**: Multi-head with configurable KV-head grouping
-- **Linear**: Dense layer with optional quantization
-- **RMSNorm**: Root mean square normalization
-- **Embedding**: Token lookup table
+Q4 uses a per-row, per-group step of `absmax / 7`, so the largest weight in
+the group maps to the ±7 int4 level.
 
-### Sampling
+Optional outlier channels keep the top `outlier_frac` of weights (by `|w|`)
+in exact FP32 and add a dense correction at matmul time. The ternary/Q4 scale
+is computed **excluding** those outliers.
 
-- Greedy (argmax)
-- Temperature sampling
-- Top-k filtering
-- Top-p (nucleus) sampling
+### Fused matmul
 
-## Distributed Crate (`bitllm-distributed`)
+Kernels operate on the packed bytes directly:
 
-### Tensor Parallelism
+- **Ternary / binary**: for each group of 4 ternary weights (one packed byte)
+  a 256-entry LUT maps the raw byte to the partial dot product with the
+  matching input quad. The table is built by splitting the byte into low and
+  high nibbles. The int8-activation (W1A8 / W4A8) path uses the same LUT with
+  i32 accumulation and a per-token absmax activation scale.
+- **Q4**: a 256-entry stack LUT per input pair, scanning each packed weight
+  row sequentially.
 
-- **Partition**: Split tensors along arbitrary dimensions
-- **All-gather**: Reconstruct full tensor from partitions
-- **Reduce-sum**: Combine partial results
+Decode (`m` smaller than the Rayon pool) parallelizes **across output
+columns**. Prefill (`m` at least the thread count) parallelizes across input
+rows. Reproduce the decode microbenchmark with:
 
-### Device Mesh
+```bash
+cargo run --release -p bitllm-quantization --example decode_matmul_bench
+```
 
-Logical topology for multi-device execution. Currently supports CPU-based partitioning; ROCm GPU support planned.
+## Runtime crate (`bitllm-runtime`)
 
-## Server Crate (`bitllm-server`)
+Decoder-only transformer with architecture-specific knobs loaded from
+HuggingFace JSON or GGUF:
 
-Axum-based HTTP server providing:
-- `POST /v1/chat/completions` - Chat interface
-- `POST /v1/completions` - Text completion
-- `GET /v1/models` - List available models
-- `GET /health` - Health check
+- Architectures: Llama, Mistral, GPT-2, Phi, Gemma/Gemma2, Qwen2, Qwen3, Custom
+- Norms: RMSNorm (Llama-family) or LayerNorm (GPT-2, Phi); Gemma2 one-centered
+  RMSNorm (`1 + w`) and optional post-FFN RMSNorm
+- Positions: RoPE (half-split pairing) except GPT-2 / Phi learned positions
+- Attention: multi-head with GQA; Gemma QK-norm; Gemma2 logit scale and
+  attention / final logit softcaps; sliding-window attention when configured
+- FFN: SiLU-gated SwiGLU, GELU-gated, or plain GELU
+- KV-cache for autoregressive decode
+
+`Model::quantize_ternary_with_config` replaces each FP32 `TransformerLayer`
+with a `BitTransformerLayer` whose seven projections (`q,k,v,o,up,gate,down`)
+are `BitLinear` packed weights. Embeddings, norms, and (by default) `lm_head`
+stay FP32. `quantize_lm_head` optionally packs the readout with per-neuron
+scales.
+
+Sampling: greedy, temperature, top-k, top-p.
+
+Loaders: safetensors and GGUF, including Qwen bias tensors and tied embeddings.
+
+## Train crate (`bitllm-train`)
+
+End-to-end STE-QAT (`crates/train/src/qat.rs`) trains the deployed quantized
+graph as the student against a frozen FP32 teacher of the same model. Only
+the seven latent projection weights per layer are updated; embeddings, norms,
+and the head stay frozen.
+
+- Losses: logit MSE, reverse KL, argmax-margin hinge, argmax-CE, and
+  `KL + ce_mix · ArgmaxCE`
+- Straight-through estimator through each quantizer (`∂Q/∂W ≜ 1`)
+- Optimizers: SGD (library default), momentum, Adam, AdamW
+- Ternary real-model harness defaults: BitNet mean-abs + zero threshold 0.5,
+  Adam (`lr = 1e-3`). Q4 keeps the historical SGD recipe unless overridden.
+- Checkpoint selection: eval-MSE, eval top-1, or hybrid (max top-1 among
+  checkpoints whose eval-MSE stays within `mse_ratio` of the run best)
+- `patience = 0` disables early stopping; a positive patience stops after
+  that many non-improving evals. The best selected checkpoint is restored
+  either way.
+- The real-model harness (`benchmarks/src/real_qat.rs`) selects checkpoints
+  on the same `LONG_PROMPT` tokens used for the deploy MSE / top-1 report.
+  Set `QAT_EARLY_EVAL_LEN` to score a cheap held-out corpus prefix instead.
+
+Ternary LoRA (`lora.rs`) trains packed low-rank adapters without FP32 shadow
+weights.
+
+QAT requires `sub_ln = false`: the FP32 teacher graph has no SubLN block.
+
+## Distributed crate (`bitllm-distributed`)
+
+Tensor parallelism primitives: partition a tensor along a dimension,
+all-gather the shards, and reduce-sum partial results. `DeviceMesh` is the
+logical multi-device topology. Execution is CPU-side today; ROCm GPU support
+is behind the runtime `gpu` feature.
+
+## Server crate (`bitllm-server`)
+
+Axum HTTP server and `bitllm` CLI:
+
+- `POST /v1/chat/completions`
+- `POST /v1/completions`
+- `GET /v1/models`
+- `GET /health`
 
 ## Data Flow
 
@@ -112,17 +199,16 @@ Embedding Lookup
     ↓
 Transformer Layers × N
   ├── Attention (with KV-cache)
-  │     ├── Q/K/V projections
+  │     ├── Q/K/V projections  (FP32 Linear or packed BitLinear)
   │     ├── Scaled dot-product attention
   │     └── Output projection
   └── FFN
-        ├── Gate projection (SwiGLU)
-        ├── Up projection
+        ├── Gate / Up projections
         └── Down projection
     ↓
 Final Norm
     ↓
-LM Head (logits)
+LM Head (logits; FP32 unless quantize_lm_head)
     ↓
 Sampler → Output Token
 ```
