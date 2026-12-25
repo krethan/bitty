@@ -539,7 +539,7 @@ pub(crate) fn apply_qk_norm(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scaled_dot_product_attention(
+pub(crate) fn scaled_dot_product_attention(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,

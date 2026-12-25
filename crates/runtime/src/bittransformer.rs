@@ -1,11 +1,12 @@
 use crate::attention::{
-    apply_rotary_emb_batch, apply_rotary_emb_inplace_with_cache,
-    scaled_dot_product_attention_batched, KvCache, RoPECache,
+    apply_qk_norm, apply_rotary_emb_batch, apply_rotary_emb_inplace_with_cache,
+    reshape_for_attention, scaled_dot_product_attention, scaled_dot_product_attention_batched,
+    sdp_batched_output_to_hidden, sdp_output_to_hidden, KvCache, RoPECache,
 };
 use crate::bitlinear::BitLinear;
 use crate::config::ModelConfig;
 use crate::layers::RmsNorm;
-use crate::model::TransformerLayer;
+use crate::model::{activate_ffn, TransformerLayer};
 use crate::GpuContext;
 use bitllm_quantization::QuantConfig;
 use bitllm_tensor::{DType, Tensor};
@@ -19,10 +20,14 @@ pub struct BitTransformerLayer {
     pub ffn_gate: BitLinear,
     pub ffn_down: BitLinear,
     pub ffn_norm: RmsNorm,
-    /// When set, the layer uses the BitNet b1.58 mixed-precision residual:
-    /// the block input is `x - SubLN(x)` (bounded, for W1A8 stability) and
-    /// the residual add stays in f32. The residual stream is never quantized.
-    pub sub_ln: Option<RmsNorm>,
+    /// Gemma-2 post-feedforward RMSNorm, applied to the MLP output before the
+    /// residual add. Copied from the FP32 layer at quantization time.
+    pub post_ffn_norm: Option<RmsNorm>,
+    /// BitNet b1.58 FFN sub-layer RMSNorm, applied to the activated MLP
+    /// hidden state immediately before `ffn_down`. `None` unless
+    /// [`ModelConfig::sub_ln`] is set. Identity (ones) weights are used when
+    /// the FP32 layer has no corresponding checkpoint tensor.
+    pub ffn_sub_norm: Option<RmsNorm>,
     pub config: ModelConfig,
 }
 
@@ -36,6 +41,9 @@ pub struct BitAttention {
     pub q_norm: Option<RmsNorm>,
     /// Gemma-style per-head K norm (RMSNorm over each head, applied before RoPE).
     pub k_norm: Option<RmsNorm>,
+    /// BitNet b1.58 attention sub-layer RMSNorm, applied to the concatenated
+    /// head outputs immediately before `o_proj`.
+    pub attn_sub_norm: Option<RmsNorm>,
     pub config: ModelConfig,
 }
 
@@ -56,6 +64,7 @@ impl BitAttention {
             o_proj,
             q_norm,
             k_norm,
+            attn_sub_norm: None,
             config,
         }
     }
@@ -74,7 +83,7 @@ impl BitAttention {
     pub fn forward_gpu(
         &self,
         input: &Tensor,
-        cache: Option<&mut KvCache>,
+        mut cache: Option<&mut KvCache>,
         layer_idx: usize,
         slot: usize,
         position: usize,
@@ -93,57 +102,62 @@ impl BitAttention {
 
         let mut q_reshaped = reshape_for_attention(&q, num_heads, head_dim);
         let mut k_reshaped = reshape_for_attention(&k, num_kv_heads, head_dim);
-        let mut v_reshaped = reshape_for_attention(&v, num_kv_heads, head_dim);
+        let v_reshaped = reshape_for_attention(&v, num_kv_heads, head_dim);
 
-        gpu_rope(
-            &mut q_reshaped,
-            &mut k_reshaped,
-            position,
-            head_dim,
-            self.config.rope_theta,
-            gpu,
-            rope_cache,
-        );
+        if let Some(ref q_norm) = self.q_norm {
+            apply_qk_norm(&mut q_reshaped, q_norm, num_heads, head_dim);
+        }
+        if let Some(ref k_norm) = self.k_norm {
+            apply_qk_norm(&mut k_reshaped, k_norm, num_kv_heads, head_dim);
+        }
 
-        let output = if let Some(cache) = cache {
-            cache.update(layer_idx, slot, &k_reshaped, &v_reshaped, position);
-            let (used_k, used_v, kv_len) = cache.get_kv_used(layer_idx, slot);
-            k_reshaped = used_k.clone();
-            v_reshaped = used_v.clone();
-            scaled_dot_product_attention(
-                &q_reshaped,
-                &k_reshaped,
-                &v_reshaped,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                seq_len,
-                kv_len,
-                slot,
+        if self.config.use_rope {
+            gpu_rope(
+                &mut q_reshaped,
+                &mut k_reshaped,
                 position,
-                self.config.attn_logit_scale(),
-                self.config.attn_logit_softcap(),
-            )
-        } else {
-            scaled_dot_product_attention(
-                &q_reshaped,
-                &k_reshaped,
-                &v_reshaped,
-                num_heads,
-                num_kv_heads,
                 head_dim,
-                seq_len,
-                k_reshaped.shape()[1],
-                0,
-                position,
-                self.config.attn_logit_scale(),
-                self.config.attn_logit_softcap(),
-            )
+                self.config.rope_theta,
+                gpu,
+                rope_cache,
+            );
+        }
+
+        if let Some(c) = cache.as_mut() {
+            c.update(layer_idx, slot, &k_reshaped, &v_reshaped, position);
+        }
+        let (k_ref, v_ref, kv_seq_len) = match cache.as_ref() {
+            Some(c) => c.get_kv_used(layer_idx, slot),
+            None => (&k_reshaped, &v_reshaped, k_reshaped.shape()[1]),
         };
 
-        let reshaped =
-            crate::attention::sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
-        self.o_proj.forward(&reshaped)
+        let window = self.config.sliding_window;
+        let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
+        let mut scores = vec![0.0f32; kv_seq_len];
+        let mut acc = vec![0.0f32; head_dim];
+        let output = scaled_dot_product_attention(
+            &q_reshaped,
+            k_ref,
+            v_ref,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            seq_len,
+            kv_seq_len,
+            kv_start,
+            slot,
+            position,
+            &mut scores,
+            &mut acc,
+            self.config.attn_logit_scale(),
+            self.config.attn_logit_softcap(),
+        );
+
+        let mut hidden = sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
+        if let Some(ref sub) = self.attn_sub_norm {
+            hidden = sub.forward_gpu(&hidden, gpu);
+        }
+        self.o_proj.forward(&hidden)
     }
 
     /// Batched decode: `input` is `[batch, hidden_size]` with one current token
@@ -152,9 +166,20 @@ impl BitAttention {
     pub fn forward_batch(
         &self,
         input: &Tensor,
+        cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        positions: &[usize],
+    ) -> Tensor {
+        self.forward_batch_gpu(input, cache, layer_idx, positions, None)
+    }
+
+    pub fn forward_batch_gpu(
+        &self,
+        input: &Tensor,
         mut cache: Option<&mut KvCache>,
         layer_idx: usize,
         positions: &[usize],
+        rope_cache: Option<&RoPECache>,
     ) -> Tensor {
         let batch = input.shape()[0];
         let num_heads = self.config.num_heads;
@@ -170,16 +195,27 @@ impl BitAttention {
         let mut k_reshaped = reshape_for_attention(&k, num_kv_heads, head_dim);
         let v_reshaped = reshape_for_attention(&v, num_kv_heads, head_dim);
 
-        apply_rotary_emb_batch(&mut q_reshaped, positions, head_dim, theta, None);
-        apply_rotary_emb_batch(&mut k_reshaped, positions, head_dim, theta, None);
+        if let Some(ref q_norm) = self.q_norm {
+            apply_qk_norm(&mut q_reshaped, q_norm, num_heads, head_dim);
+        }
+        if let Some(ref k_norm) = self.k_norm {
+            apply_qk_norm(&mut k_reshaped, k_norm, num_kv_heads, head_dim);
+        }
+
+        if self.config.use_rope {
+            apply_rotary_emb_batch(&mut q_reshaped, positions, head_dim, theta, rope_cache);
+            apply_rotary_emb_batch(&mut k_reshaped, positions, head_dim, theta, rope_cache);
+        }
+
+        let max_seq_len = self.config.max_seq_len;
+        let window = self.config.sliding_window;
+        let mut scores = vec![0.0f32; max_seq_len];
+        let mut acc = vec![0.0f32; head_dim];
 
         let output = match cache.as_mut() {
             Some(c) => {
                 c.update_batch(layer_idx, &k_reshaped, &v_reshaped, positions);
                 let kv_lens = c.kv_lens();
-                let max_seq_len = c.k[layer_idx].shape()[2];
-                let mut scores = vec![0.0f32; max_seq_len];
-                let mut acc = vec![0.0f32; head_dim];
                 scaled_dot_product_attention_batched(
                     &q_reshaped,
                     &c.k[layer_idx],
@@ -189,7 +225,7 @@ impl BitAttention {
                     head_dim,
                     batch,
                     kv_lens,
-                    None,
+                    window,
                     &mut scores,
                     &mut acc,
                     self.config.attn_logit_scale(),
@@ -198,8 +234,6 @@ impl BitAttention {
             }
             None => {
                 let ones: Vec<usize> = vec![1; batch];
-                let mut scores = vec![0.0f32; 1];
-                let mut acc = vec![0.0f32; head_dim];
                 scaled_dot_product_attention_batched(
                     &q_reshaped,
                     &k_reshaped,
@@ -209,7 +243,7 @@ impl BitAttention {
                     head_dim,
                     batch,
                     &ones,
-                    None,
+                    window,
                     &mut scores,
                     &mut acc,
                     self.config.attn_logit_scale(),
@@ -218,9 +252,11 @@ impl BitAttention {
             }
         };
 
-        let reshaped =
-            crate::attention::sdp_batched_output_to_hidden(&output, batch, num_heads, head_dim);
-        self.o_proj.forward(&reshaped)
+        let mut hidden = sdp_batched_output_to_hidden(&output, batch, num_heads, head_dim);
+        if let Some(ref sub) = self.attn_sub_norm {
+            hidden = sub.forward(&hidden);
+        }
+        self.o_proj.forward(&hidden)
     }
 }
 
@@ -241,7 +277,8 @@ impl BitTransformerLayer {
             ffn_gate,
             ffn_down,
             ffn_norm,
-            sub_ln: None,
+            post_ffn_norm: None,
+            ffn_sub_norm: None,
             config,
         }
     }
@@ -267,50 +304,16 @@ impl BitTransformerLayer {
         gpu: Option<&GpuContext>,
         rope_cache: Option<&RoPECache>,
     ) -> Tensor {
-        // Attention block with residual. When SubLN is enabled the block input
-        // is `x - RMSNorm(x)` (bounded activations for W1A8) and the residual
-        // `x` stays in full precision — the mixed-precision residual path.
-        let (residual, block_input) = match &self.sub_ln {
-            Some(sub_ln) => {
-                let normed = sub_ln.forward_gpu(input, gpu);
-                let block_input = input.sub(&normed).unwrap();
-                (input.clone(), block_input)
-            }
-            None => {
-                let normed = self.attn_norm.forward_gpu(input, gpu);
-                (input.clone(), normed)
-            }
-        };
-        let attn_out = self.attention.forward_gpu(
-            &block_input,
-            cache,
-            layer_idx,
-            slot,
-            position,
-            gpu,
-            rope_cache,
-        );
-        let h = gpu_add(&residual, &attn_out, gpu);
+        let normed = self.attn_norm.forward_gpu(input, gpu);
+        let attn_out = self
+            .attention
+            .forward_gpu(&normed, cache, layer_idx, slot, position, gpu, rope_cache);
+        let h = gpu_add(input, &attn_out, gpu);
 
-        // FFN block with residual
-        let (residual2, ffn_input) = match &self.sub_ln {
-            Some(sub_ln) => {
-                let normed = sub_ln.forward_gpu(&h, gpu);
-                let ffn_input = h.sub(&normed).unwrap();
-                (h, ffn_input)
-            }
-            None => {
-                let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
-                (h, normed2)
-            }
-        };
-        let up = self.ffn_up.forward(&ffn_input);
-        let gate = self.ffn_gate.forward(&ffn_input);
-        let gated = silu(&gate);
-        let activated = hadamard(&gated, &up);
-        let ffn_out = self.ffn_down.forward(&activated);
-
-        gpu_add(&residual2, &ffn_out, gpu)
+        let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
+        let ffn_out = self.ffn_forward(&normed2, gpu);
+        let ffn_out = self.post_ffn(ffn_out, gpu);
+        gpu_add(&h, &ffn_out, gpu)
     }
 
     /// Batched decode layer forward: `input` is `[batch, hidden_size]` with one
@@ -322,43 +325,18 @@ impl BitTransformerLayer {
         layer_idx: usize,
         positions: &[usize],
         gpu: Option<&GpuContext>,
+        rope_cache: Option<&RoPECache>,
     ) -> Tensor {
-        // Attention block with residual (SubLN-aware, see `forward_gpu`).
-        let (residual, block_input) = match &self.sub_ln {
-            Some(sub_ln) => {
-                let normed = sub_ln.forward_gpu(input, gpu);
-                let block_input = input.sub(&normed).unwrap();
-                (input.clone(), block_input)
-            }
-            None => {
-                let normed = self.attn_norm.forward_gpu(input, gpu);
-                (input.clone(), normed)
-            }
-        };
+        let normed = self.attn_norm.forward_gpu(input, gpu);
         let attn_out = self
             .attention
-            .forward_batch(&block_input, cache, layer_idx, positions);
-        let h = gpu_add(&residual, &attn_out, gpu);
+            .forward_batch_gpu(&normed, cache, layer_idx, positions, rope_cache);
+        let h = gpu_add(input, &attn_out, gpu);
 
-        // FFN block with residual
-        let (residual2, ffn_input) = match &self.sub_ln {
-            Some(sub_ln) => {
-                let normed = sub_ln.forward_gpu(&h, gpu);
-                let ffn_input = h.sub(&normed).unwrap();
-                (h, ffn_input)
-            }
-            None => {
-                let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
-                (h, normed2)
-            }
-        };
-        let up = self.ffn_up.forward(&ffn_input);
-        let gate = self.ffn_gate.forward(&ffn_input);
-        let gated = silu(&gate);
-        let activated = hadamard(&gated, &up);
-        let ffn_out = self.ffn_down.forward(&activated);
-
-        gpu_add(&residual2, &ffn_out, gpu)
+        let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
+        let ffn_out = self.ffn_forward(&normed2, gpu);
+        let ffn_out = self.post_ffn(ffn_out, gpu);
+        gpu_add(&h, &ffn_out, gpu)
     }
 
     /// Create a BitTransformerLayer from an fp32 TransformerLayer by quantizing weights to packed ternary.
@@ -376,7 +354,7 @@ impl BitTransformerLayer {
         let v_proj = BitLinear::from_linear_with_config(&layer.attention.v_proj, config);
         let o_proj = BitLinear::from_linear_with_config(&layer.attention.o_proj, config);
 
-        let attention = BitAttention::new(
+        let mut attention = BitAttention::new(
             q_proj,
             k_proj,
             v_proj,
@@ -385,6 +363,12 @@ impl BitTransformerLayer {
             layer.attention.k_norm.clone(),
             layer_config.clone(),
         );
+        if layer_config.sub_ln {
+            attention.attn_sub_norm = Some(identity_rms_norm(
+                layer_config.hidden_size,
+                layer_config.norm_eps,
+            ));
+        }
 
         let ffn_up = BitLinear::from_linear_with_config(&layer.ffn_up, config);
         let ffn_gate = BitLinear::from_linear_with_config(&layer.ffn_gate, config);
@@ -397,9 +381,10 @@ impl BitTransformerLayer {
             ffn_gate,
             ffn_down,
             ffn_norm: layer.ffn_norm.clone(),
-            sub_ln: if layer_config.sub_ln {
-                Some(RmsNorm::new(
-                    Tensor::ones(&[layer_config.hidden_size], DType::F32),
+            post_ffn_norm: layer.post_ffn_norm.clone(),
+            ffn_sub_norm: if layer_config.sub_ln {
+                Some(identity_rms_norm(
+                    layer_config.ff_dim(),
                     layer_config.norm_eps,
                 ))
             } else {
@@ -408,135 +393,33 @@ impl BitTransformerLayer {
             config: layer_config,
         }
     }
-}
 
-fn reshape_for_attention(tensor: &Tensor, num_heads: usize, head_dim: usize) -> Tensor {
-    let seq_len = tensor.shape()[0];
-    let mut result = Tensor::zeros(&[num_heads, seq_len, head_dim], DType::F32);
-    let src = tensor.as_f32_slice();
-    let dst = result.as_f32_slice_mut();
-
-    for h in 0..num_heads {
-        for pos in 0..seq_len {
-            let src_base = pos * num_heads * head_dim + h * head_dim;
-            let dst_base = h * seq_len * head_dim + pos * head_dim;
-            dst[dst_base..dst_base + head_dim].copy_from_slice(&src[src_base..src_base + head_dim]);
-        }
-    }
-
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scaled_dot_product_attention(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    seq_len: usize,
-    kv_seq_len: usize,
-    slot: usize,
-    position: usize,
-    attn_scale: f32,
-    softcap: f32,
-) -> Tensor {
-    // Cache tensors are [batch, num_kv_heads, max_seq_len, head_dim]; a bare
-    // (non-cached) k/v is [num_heads, seq_len, head_dim].
-    let batch_layout = k.shape().len() == 4;
-    let kv_stride = if batch_layout {
-        k.shape()[2]
-    } else {
-        k.shape()[1]
-    };
-    let kv_groups = num_heads / num_kv_heads;
-
-    let mut output = Tensor::zeros(&[num_heads, seq_len, head_dim], DType::F32);
-
-    let q_ptr = q.as_f32_slice();
-    let k_ptr = k.as_f32_slice();
-    let v_ptr = v.as_f32_slice();
-    let out_ptr = output.as_f32_slice_mut();
-
-    for h in 0..num_heads {
-        let kv_h = h / kv_groups;
-        let head_base = if batch_layout {
-            (slot * num_kv_heads + kv_h) * kv_stride * head_dim
+    fn ffn_forward(&self, ffn_input: &Tensor, gpu: Option<&GpuContext>) -> Tensor {
+        let up = self.ffn_up.forward(ffn_input);
+        let activated = if self.config.default_activation().is_gated() {
+            let gate = self.ffn_gate.forward(ffn_input);
+            activate_ffn(&self.config, &up, Some(&gate))
         } else {
-            kv_h * kv_stride * head_dim
+            activate_ffn(&self.config, &up, None)
         };
-        for pos_q in 0..seq_len {
-            let q_row = &q_ptr[h * seq_len * head_dim + pos_q * head_dim..][..head_dim];
-
-            // Causal mask: a query may only attend to keys at or before its own
-            // position. Cache keys are absolute; bare keys are block-relative.
-            let max_k = if batch_layout {
-                position + pos_q
-            } else {
-                pos_q
-            };
-            let attn_len = (max_k + 1).min(kv_seq_len);
-
-            // Compute attention scores
-            let mut scores = Vec::with_capacity(attn_len);
-            for pos_k in 0..attn_len {
-                let k_row = &k_ptr[head_base + pos_k * head_dim..][..head_dim];
-                let dot = q_row
-                    .iter()
-                    .zip(k_row.iter())
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>();
-                let score = if softcap > 0.0 {
-                    let s = dot * attn_scale;
-                    softcap * (s / softcap).tanh()
-                } else {
-                    dot * attn_scale
-                };
-                scores.push(score);
-            }
-
-            // Numerically stable softmax
-            let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut exp_scores: Vec<f32> = scores.iter().map(|s| (s - max_score).exp()).collect();
-            let sum_exp: f32 = exp_scores.iter().sum();
-            let inv_sum = 1.0 / sum_exp;
-            for s in exp_scores.iter_mut() {
-                *s *= inv_sum;
-            }
-
-            // Weighted sum of values
-            let out_row = &mut out_ptr[h * seq_len * head_dim + pos_q * head_dim..][..head_dim];
-            out_row.fill(0.0);
-            for (pos_k, weight) in exp_scores.iter().enumerate() {
-                let v_row = &v_ptr[head_base + pos_k * head_dim..][..head_dim];
-                for d in 0..head_dim {
-                    out_row[d] += weight * v_row[d];
-                }
-            }
-        }
+        let activated = match &self.ffn_sub_norm {
+            Some(n) => n.forward_gpu(&activated, gpu),
+            None => activated,
+        };
+        self.ffn_down.forward(&activated)
     }
 
-    output
+    /// Apply the Gemma-2 post-feedforward norm (if present) to the MLP output.
+    fn post_ffn(&self, ffn_out: Tensor, gpu: Option<&GpuContext>) -> Tensor {
+        match &self.post_ffn_norm {
+            Some(n) => n.forward_gpu(&ffn_out, gpu),
+            None => ffn_out,
+        }
+    }
 }
 
-#[inline]
-fn silu(x: &Tensor) -> Tensor {
-    let mut result = Tensor::zeros(x.shape(), DType::F32);
-    let in_slice = x.as_f32_slice();
-    let out_slice = result.as_f32_slice_mut();
-    bitllm_tensor::simd::f32_silu(in_slice, out_slice);
-    result
-}
-
-#[inline]
-fn hadamard(a: &Tensor, b: &Tensor) -> Tensor {
-    let mut result = Tensor::zeros(a.shape(), DType::F32);
-    let a_slice = a.as_f32_slice();
-    let b_slice = b.as_f32_slice();
-    let out_slice = result.as_f32_slice_mut();
-    bitllm_tensor::simd::f32_mul(a_slice, b_slice, out_slice);
-    result
+fn identity_rms_norm(dim: usize, eps: f32) -> RmsNorm {
+    RmsNorm::new(Tensor::ones(&[dim], DType::F32), eps)
 }
 
 #[inline]
@@ -577,56 +460,446 @@ fn gpu_rope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Activation, Architecture, NormType};
+    use crate::layers::Linear;
     use crate::model::Model;
     use crate::sampler::Sampler;
+    use bitllm_quantization::ternary_dequantize;
 
-    /// Manual `x - RMSNorm(x)` with unit (ones) weights, for verifying the
-    /// SubLN math against an independent implementation.
-    fn manual_sub_ln(input: &Tensor, eps: f32) -> Tensor {
-        let hidden = input
-            .shape()
-            .last()
-            .copied()
-            .unwrap_or(input.num_elements());
-        let slice = input.as_f32_slice();
-        let mean_sq: f64 = slice.iter().map(|v| (v * v) as f64).sum::<f64>() / hidden as f64;
-        let rms = (mean_sq + eps as f64).sqrt();
-        let mut out = input.clone();
-        let o = out.as_f32_slice_mut();
-        for v in o.iter_mut() {
-            *v = *v - (*v as f64 / rms) as f32;
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        a.as_f32_slice()
+            .iter()
+            .zip(b.as_f32_slice())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn randomize_linear(linear: &mut Linear) {
+        linear.weight = Tensor::random(linear.weight.shape(), DType::F32);
+        if let Some(bias) = linear.bias.as_mut() {
+            *bias = Tensor::random(bias.shape(), DType::F32);
         }
-        out
+    }
+
+    fn randomize_norm(norm: &mut RmsNorm) {
+        // Keep gains near 1 so RMSNorm stays well-conditioned, but not exactly
+        // identity — otherwise a dropped norm can hide behind a no-op.
+        let n = norm.weight.num_elements();
+        let data: Vec<f32> = (0..n).map(|i| 0.75 + 0.05 * (i % 7) as f32).collect();
+        norm.weight = Tensor::from_slice(&data, norm.weight.shape());
+        if let Some(bias) = norm.bias.as_mut() {
+            let b: Vec<f32> = (0..bias.num_elements())
+                .map(|i| 0.01 * ((i % 5) as f32 - 2.0))
+                .collect();
+            *bias = Tensor::from_slice(&b, bias.shape());
+        }
+    }
+
+    fn randomize_layer(layer: &mut TransformerLayer) {
+        randomize_linear(&mut layer.attention.q_proj);
+        randomize_linear(&mut layer.attention.k_proj);
+        randomize_linear(&mut layer.attention.v_proj);
+        randomize_linear(&mut layer.attention.o_proj);
+        if let Some(q) = layer.attention.q_norm.as_mut() {
+            randomize_norm(q);
+        }
+        if let Some(k) = layer.attention.k_norm.as_mut() {
+            randomize_norm(k);
+        }
+        randomize_linear(&mut layer.ffn_up);
+        randomize_linear(&mut layer.ffn_gate);
+        randomize_linear(&mut layer.ffn_down);
+        randomize_norm(&mut layer.attn_norm);
+        randomize_norm(&mut layer.ffn_norm);
+        if let Some(post) = layer.post_ffn_norm.as_mut() {
+            randomize_norm(post);
+        }
+    }
+
+    fn dequant_linear(bit: &BitLinear) -> Linear {
+        Linear::new(ternary_dequantize(&bit.weight_q), bit.bias.clone())
+    }
+
+    /// Rebuild an FP32 layer whose projection weights are the dequantized
+    /// BitLinear weights, so a forward comparison isolates graph differences
+    /// from quantization error.
+    fn fp32_from_dequant(
+        bit: &BitTransformerLayer,
+        template: &TransformerLayer,
+    ) -> TransformerLayer {
+        let mut fp32 = TransformerLayer {
+            attention: template.attention.clone_frozen(),
+            attn_norm: bit.attn_norm.clone(),
+            ffn_up: dequant_linear(&bit.ffn_up),
+            ffn_gate: dequant_linear(&bit.ffn_gate),
+            ffn_down: dequant_linear(&bit.ffn_down),
+            ffn_norm: bit.ffn_norm.clone(),
+            post_ffn_norm: bit.post_ffn_norm.clone(),
+            config: bit.config.clone(),
+        };
+        fp32.attention.q_proj = dequant_linear(&bit.attention.q_proj);
+        fp32.attention.k_proj = dequant_linear(&bit.attention.k_proj);
+        fp32.attention.v_proj = dequant_linear(&bit.attention.v_proj);
+        fp32.attention.o_proj = dequant_linear(&bit.attention.o_proj);
+        fp32.attention.q_norm = bit.attention.q_norm.clone();
+        fp32.attention.k_norm = bit.attention.k_norm.clone();
+        fp32
+    }
+
+    fn layer_input(seq: usize, hidden: usize) -> Tensor {
+        let data: Vec<f32> = (0..seq * hidden)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.15)
+            .collect();
+        Tensor::from_slice(&data, &[seq, hidden])
+    }
+
+    fn assert_quantized_matches_fp32(config: ModelConfig, label: &str) {
+        let mut fp32 = TransformerLayer::new_dummy(&config);
+        randomize_layer(&mut fp32);
+        let quant = QuantConfig::ternary().without_a8();
+        let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
+        let reference = fp32_from_dequant(&bit, &fp32);
+
+        let input = layer_input(3, config.hidden_size);
+        let expected = reference.forward(&input, None, 0, 0);
+        let got = bit.forward(&input, None, 0, 0);
+        let diff = max_abs_diff(&got, &expected);
+        // Fused ternary GEMM vs FP32 dequant matmul is not bit-identical;
+        // a wrong FFN activation moves the residual well above this band.
+        assert!(
+            diff < 5e-3,
+            "{label}: quantized layer diverged from dequantized FP32 reference (max abs diff {diff})"
+        );
+
+        let mut mismatched = TransformerLayer {
+            attention: reference.attention.clone_frozen(),
+            attn_norm: reference.attn_norm.clone(),
+            ffn_up: Linear::new(
+                reference.ffn_up.weight.clone(),
+                reference.ffn_up.bias.clone(),
+            ),
+            ffn_gate: Linear::new(
+                reference.ffn_gate.weight.clone(),
+                reference.ffn_gate.bias.clone(),
+            ),
+            ffn_down: Linear::new(
+                reference.ffn_down.weight.clone(),
+                reference.ffn_down.bias.clone(),
+            ),
+            ffn_norm: reference.ffn_norm.clone(),
+            post_ffn_norm: reference.post_ffn_norm.clone(),
+            config: reference.config.clone(),
+        };
+        mismatched.attention.q_proj = Linear::new(
+            reference.attention.q_proj.weight.clone(),
+            reference.attention.q_proj.bias.clone(),
+        );
+        mismatched.attention.k_proj = Linear::new(
+            reference.attention.k_proj.weight.clone(),
+            reference.attention.k_proj.bias.clone(),
+        );
+        mismatched.attention.v_proj = Linear::new(
+            reference.attention.v_proj.weight.clone(),
+            reference.attention.v_proj.bias.clone(),
+        );
+        mismatched.attention.o_proj = Linear::new(
+            reference.attention.o_proj.weight.clone(),
+            reference.attention.o_proj.bias.clone(),
+        );
+        mismatched.config.activation = match config.activation {
+            Activation::SiluGated => Activation::Gelu,
+            Activation::GeluGated | Activation::Gelu => Activation::SiluGated,
+        };
+        let wrong_out = mismatched.forward(&input, None, 0, 0);
+        let wrong_diff = max_abs_diff(&got, &wrong_out);
+        assert!(
+            wrong_diff > diff * 10.0 && wrong_diff > 1e-2,
+            "{label}: wrong FFN activation should diverge from the quantized output (match {diff}, mismatch {wrong_diff})"
+        );
+
+        let batch_in = layer_input(2, config.hidden_size);
+        let positions = [0usize, 1];
+        let expected_b = reference.forward_batch_gpu(&batch_in, None, 0, &positions, None, None);
+        let got_b = bit.forward_batch_gpu(&batch_in, None, 0, &positions, None, None);
+        let diff_b = max_abs_diff(&got_b, &expected_b);
+        assert!(
+            diff_b < 5e-3,
+            "{label}: batched quantized layer diverged from FP32 reference (max abs diff {diff_b})"
+        );
     }
 
     #[test]
-    fn test_sub_ln_math() {
-        // The layer computes block input = x - RMSNorm(x).
-        let hidden = 8;
-        let data: Vec<f32> = (0..hidden).map(|i| (i as f32 - 3.0) * 0.5).collect();
-        let input = Tensor::from_slice(&data, &[1, hidden]);
-        let sub_ln = RmsNorm::new(Tensor::ones(&[hidden], DType::F32), 1e-5);
-        let normed = sub_ln.forward(&input);
-        let got = input.sub(&normed).unwrap();
-        let expected = manual_sub_ln(&input, 1e-5);
+    fn test_quantized_layer_preserves_post_ffn_norm() {
+        let config = ModelConfig {
+            architecture: Architecture::Gemma,
+            activation: Activation::GeluGated,
+            qk_norm: true,
+            post_ffn_norm: true,
+            one_centered_norm: true,
+            sliding_window: Some(8),
+            attn_logit_softcap: Some(50.0),
+            ..ModelConfig::tiny_test()
+        };
+        let mut model = Model::new(config.clone());
+        randomize_layer(&mut model.layers[0]);
+        model.quantize_ternary_with_config(&QuantConfig::ternary().without_a8());
 
-        let g = got.as_f32_slice();
-        let e = expected.as_f32_slice();
-        for i in 0..hidden {
-            assert!(
-                (g[i] - e[i]).abs() < 1e-5,
-                "i={}: got {} expected {}",
-                i,
-                g[i],
-                e[i]
+        let bit = &model.bit_layers.as_ref().unwrap()[0];
+        assert!(
+            bit.post_ffn_norm.is_some(),
+            "quantized Gemma-2 layer must keep post_ffn_norm"
+        );
+        assert!(bit.attention.q_norm.is_some() && bit.attention.k_norm.is_some());
+        assert!(bit.attn_norm.one_centered);
+        assert!(bit.post_ffn_norm.as_ref().unwrap().one_centered);
+        assert_eq!(bit.config.activation, Activation::GeluGated);
+    }
+
+    #[test]
+    fn test_ffn_activation_modes_match_fp32_reference() {
+        let silu = ModelConfig {
+            activation: Activation::SiluGated,
+            architecture: Architecture::Llama,
+            ..ModelConfig::tiny_test()
+        };
+        assert_quantized_matches_fp32(silu, "SiLU-gated");
+
+        let gelu_gated = ModelConfig {
+            activation: Activation::GeluGated,
+            architecture: Architecture::Gemma,
+            qk_norm: true,
+            one_centered_norm: true,
+            post_ffn_norm: true,
+            ..ModelConfig::tiny_test()
+        };
+        assert_quantized_matches_fp32(gelu_gated, "GELU-gated + post_ffn_norm");
+
+        let gelu = ModelConfig {
+            activation: Activation::Gelu,
+            architecture: Architecture::Gpt2,
+            norm_type: NormType::LayerNorm,
+            use_rope: false,
+            position_embeddings: Some(128),
+            ..ModelConfig::tiny_test()
+        };
+        assert_quantized_matches_fp32(gelu.clone(), "plain GELU / GPT-2");
+
+        let mut gpt2 = TransformerLayer::new_dummy(&gelu);
+        randomize_layer(&mut gpt2);
+        let hidden = gelu.hidden_size;
+        gpt2.attention.q_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
+        gpt2.attention.k_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
+        gpt2.attention.v_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
+        gpt2.attention.o_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
+        gpt2.ffn_up.bias = Some(Tensor::random(&[gelu.ff_dim()], DType::F32));
+        gpt2.ffn_down.bias = Some(Tensor::random(&[hidden], DType::F32));
+        let quant = QuantConfig::ternary().without_a8();
+        let bit = BitTransformerLayer::from_fp32_layer_q(&gpt2, &quant);
+        let reference = fp32_from_dequant(&bit, &gpt2);
+        let input = layer_input(3, hidden);
+        let expected = reference.forward(&input, None, 0, 0);
+        let got = bit.forward(&input, None, 0, 0);
+        let diff = max_abs_diff(&got, &expected);
+        assert!(
+            diff < 5e-3,
+            "plain GELU / GPT-2 with biases: quantized layer diverged from dequantized FP32 reference (max abs diff {diff})"
+        );
+    }
+
+    #[test]
+    fn test_q4_quantized_layer_matches_fp32_reference() {
+        let config = ModelConfig {
+            activation: Activation::GeluGated,
+            architecture: Architecture::Gemma,
+            qk_norm: true,
+            post_ffn_norm: true,
+            one_centered_norm: true,
+            ..ModelConfig::tiny_test()
+        };
+        let mut fp32 = TransformerLayer::new_dummy(&config);
+        randomize_layer(&mut fp32);
+        let quant = QuantConfig::q4_grouped(8).without_a8();
+        let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
+        assert!(bit.post_ffn_norm.is_some());
+        let reference = fp32_from_dequant(&bit, &fp32);
+        let input = layer_input(2, config.hidden_size);
+        let expected = reference.forward(&input, None, 0, 0);
+        let got = bit.forward(&input, None, 0, 0);
+        let diff = max_abs_diff(&got, &expected);
+        assert!(
+            diff < 5e-3,
+            "Q4 quantized Gemma-style layer diverged from dequantized FP32 reference (max abs diff {diff})"
+        );
+    }
+
+    #[test]
+    fn test_quantized_layer_applies_projection_bias() {
+        let hidden = ModelConfig::tiny_test().hidden_size;
+        let mut fp32 = TransformerLayer::new_dummy(&ModelConfig::tiny_test());
+        randomize_layer(&mut fp32);
+        fp32.attention.q_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
+        fp32.ffn_up.bias = Some(Tensor::random(&[fp32.config.ff_dim()], DType::F32));
+        fp32.ffn_down.bias = Some(Tensor::random(&[hidden], DType::F32));
+
+        let quant = QuantConfig::ternary().without_a8();
+        let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
+        assert!(bit.attention.q_proj.bias.is_some());
+        assert!(bit.ffn_up.bias.is_some());
+        assert!(bit.ffn_down.bias.is_some());
+
+        let reference = fp32_from_dequant(&bit, &fp32);
+        let input = layer_input(2, hidden);
+        let expected = reference.forward(&input, None, 0, 0);
+        let got = bit.forward(&input, None, 0, 0);
+        let diff = max_abs_diff(&got, &expected);
+        assert!(
+            diff < 5e-3,
+            "quantized layer dropped or mis-broadcast projection bias (max abs diff {diff})"
+        );
+    }
+
+    #[test]
+    fn test_sub_ln_does_not_collapse_near_unit_rms() {
+        // The previous SubLN formula `x - RMSNorm(x)` collapses toward zero
+        // whenever RMS(x) ≈ 1. BitNet b1.58 SubLN is an extra RMSNorm before
+        // o_proj / down_proj, so a unit-RMS residual must stay O(1).
+        let hidden = 8;
+        let data: Vec<f32> = (0..hidden)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let input = Tensor::from_slice(&data, &[1, hidden]);
+        let rms = {
+            let mean_sq: f32 = data.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+            mean_sq.sqrt()
+        };
+        assert!((rms - 1.0).abs() < 1e-6, "fixture must have RMS ≈ 1");
+
+        let norm = RmsNorm::new(Tensor::ones(&[hidden], DType::F32), 1e-5);
+        let collapsed = input.sub(&norm.forward(&input)).unwrap();
+        let collapsed_rms = {
+            let s = collapsed.as_f32_slice();
+            (s.iter().map(|v| v * v).sum::<f32>() / hidden as f32).sqrt()
+        };
+        assert!(
+            collapsed_rms < 1e-4,
+            "sanity: x - RMSNorm(x) collapses at RMS ≈ 1 (got {collapsed_rms})"
+        );
+
+        let kept = norm.forward(&input);
+        let kept_rms = {
+            let s = kept.as_f32_slice();
+            (s.iter().map(|v| v * v).sum::<f32>() / hidden as f32).sqrt()
+        };
+        assert!(
+            kept_rms > 0.9,
+            "BitNet SubLN (RMSNorm) must keep unit-RMS activations, got {kept_rms}"
+        );
+    }
+
+    #[test]
+    fn test_sub_ln_applies_extra_norms_before_output_projections() {
+        let config = ModelConfig {
+            sub_ln: true,
+            ..ModelConfig::tiny_test()
+        };
+        let mut fp32 = TransformerLayer::new_dummy(&config);
+        randomize_layer(&mut fp32);
+        let quant = QuantConfig::ternary().without_a8();
+        let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
+
+        assert!(
+            bit.attention.attn_sub_norm.is_some(),
+            "sub_ln must install attn_sub_norm before o_proj"
+        );
+        assert!(
+            bit.ffn_sub_norm.is_some(),
+            "sub_ln must install ffn_sub_norm before down_proj"
+        );
+        assert_eq!(
+            bit.ffn_sub_norm.as_ref().unwrap().weight.shape(),
+            &[config.ff_dim()]
+        );
+
+        // Pre-norms stay in the graph: a SubLN layer is not `x - RMSNorm(x)`.
+        let input = layer_input(2, config.hidden_size);
+        let with_sub = bit.forward(&input, None, 0, 0);
+
+        let mut without = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
+        without.attention.attn_sub_norm = None;
+        without.ffn_sub_norm = None;
+        let without_sub = without.forward(&input, None, 0, 0);
+        let diff = max_abs_diff(&with_sub, &without_sub);
+        assert!(
+            diff > 1e-3,
+            "enabling SubLN must change the layer output (diff {diff})"
+        );
+
+        // Manual reference: same quantized projections, extra RMSNorm before
+        // o_proj and down_proj, pre-norms unchanged.
+        let normed = bit.attn_norm.forward(&input);
+        let attn_out = {
+            // Re-run attention without the sub-norm, then apply it by hand.
+            let mut attn = BitAttention::new(
+                BitLinear::from_quantized(
+                    bit.attention.q_proj.weight_q.clone(),
+                    bit.attention.q_proj.scale.clone(),
+                    bit.attention.q_proj.bias.clone(),
+                ),
+                BitLinear::from_quantized(
+                    bit.attention.k_proj.weight_q.clone(),
+                    bit.attention.k_proj.scale.clone(),
+                    bit.attention.k_proj.bias.clone(),
+                ),
+                BitLinear::from_quantized(
+                    bit.attention.v_proj.weight_q.clone(),
+                    bit.attention.v_proj.scale.clone(),
+                    bit.attention.v_proj.bias.clone(),
+                ),
+                BitLinear::from_quantized(
+                    bit.attention.o_proj.weight_q.clone(),
+                    bit.attention.o_proj.scale.clone(),
+                    bit.attention.o_proj.bias.clone(),
+                ),
+                bit.attention.q_norm.clone(),
+                bit.attention.k_norm.clone(),
+                bit.config.clone(),
             );
-        }
+            attn.q_proj.a8 = bit.attention.q_proj.a8;
+            attn.k_proj.a8 = bit.attention.k_proj.a8;
+            attn.v_proj.a8 = bit.attention.v_proj.a8;
+            attn.o_proj.a8 = bit.attention.o_proj.a8;
+            let raw = attn.forward(&normed, None, 0, 0);
+            attn.attn_sub_norm = bit.attention.attn_sub_norm.clone();
+            let with = attn.forward(&normed, None, 0, 0);
+            let delta = max_abs_diff(&raw, &with);
+            assert!(
+                delta > 1e-4,
+                "attn_sub_norm before o_proj must change the attention output"
+            );
+            with
+        };
+        let mut h = input.clone();
+        h.add_assign(&attn_out).unwrap();
+        let ffn_in = bit.ffn_norm.forward(&h);
+        let up = bit.ffn_up.forward(&ffn_in);
+        let gate = bit.ffn_gate.forward(&ffn_in);
+        let activated = activate_ffn(&bit.config, &up, Some(&gate));
+        let sub = bit.ffn_sub_norm.as_ref().unwrap().forward(&activated);
+        let ffn_out = bit.ffn_down.forward(&sub);
+        let mut expected = h;
+        expected.add_assign(&ffn_out).unwrap();
+
+        let diff = max_abs_diff(&with_sub, &expected);
+        assert!(
+            diff < 5e-3,
+            "SubLN layer forward must match RMSNorm-before-o_proj/down_proj reference (diff {diff})"
+        );
     }
 
     #[test]
     fn test_sub_ln_layer_forward_and_generate() {
-        // Quantized model with the mixed-precision residual enabled must
-        // generate through both the single-sequence and batched paths.
+        // Quantized model with SubLN enabled must generate through both the
+        // single-sequence and batched paths.
         let config = ModelConfig {
             sub_ln: true,
             ..ModelConfig::tiny_test()
@@ -637,8 +910,10 @@ mod tests {
         let layers = model.bit_layers.as_ref().unwrap();
         assert_eq!(layers.len(), config.num_layers);
         assert!(
-            layers.iter().all(|l| l.sub_ln.is_some()),
-            "every quantized layer should carry a SubLN norm when config.sub_ln"
+            layers
+                .iter()
+                .all(|l| l.attention.attn_sub_norm.is_some() && l.ffn_sub_norm.is_some()),
+            "every quantized layer should carry BitNet SubLN norms when config.sub_ln"
         );
 
         let sampler = Sampler::greedy();

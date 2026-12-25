@@ -163,10 +163,12 @@ pub struct ModelConfig {
     pub max_seq_len: usize,
     pub rope_theta: f32,
     pub tie_word_embeddings: bool,
-    /// BitNet b1.58-style mixed-precision residual: when true, quantized
-    /// blocks use `SubLN(x) = x - RMSNorm(x)` as their input (bounded
-    /// activations for W1A8) and add the residual back in f32. The residual
-    /// stream is never quantized.
+    /// BitNet b1.58 sub-layer normalization. When true, quantized layers keep
+    /// the usual pre-attention / pre-FFN norms and apply an extra RMSNorm
+    /// immediately before `o_proj` (`attn_sub_norm`, `hidden_size`) and
+    /// `down_proj` (`ffn_sub_norm`, `intermediate_size`). FP32 layers do not
+    /// carry these weights, so quantization initializes them to identity
+    /// (ones).
     #[serde(default)]
     pub sub_ln: bool,
     /// RoPE scaling configuration for extended context (LLaMA-2/3).

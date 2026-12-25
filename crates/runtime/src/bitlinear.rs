@@ -1,12 +1,12 @@
-use crate::layers::Linear;
+use crate::layers::{add_bias_1d, Linear};
 use bitllm_quantization::QuantConfig;
 use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
     binary_quantize, binary_quantize_per_neuron, fused_binary_matmul, fused_q4_int8_matmul,
     fused_q4_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
-    quantize_grouped_with_outliers, quantize_per_neuron_with_threshold,
-    quantize_q4_grouped, quantize_with_outliers, quantize_with_outliers_and_threshold,
+    quantize_grouped_with_outliers, quantize_per_neuron_with_threshold, quantize_q4_grouped,
+    quantize_with_outliers, quantize_with_outliers_and_threshold,
 };
 use bitllm_tensor::{DType, Tensor};
 
@@ -154,7 +154,7 @@ impl BitLinear {
                 if self.a8 {
                     fused_q4_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
                     if let Some(ref bias) = self.bias {
-                        result.add_assign(bias).unwrap();
+                        add_bias_1d(&mut result, bias);
                     }
                     return result;
                 } else {
@@ -165,7 +165,7 @@ impl BitLinear {
                 if self.a8 {
                     fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
                     if let Some(ref bias) = self.bias {
-                        result.add_assign(bias).unwrap();
+                        add_bias_1d(&mut result, bias);
                     }
                     return result;
                 } else {
@@ -175,7 +175,7 @@ impl BitLinear {
         }
 
         if let Some(ref bias) = self.bias {
-            result.add_assign(bias).unwrap();
+            add_bias_1d(&mut result, bias);
         }
 
         result
@@ -359,7 +359,11 @@ mod tests {
                 let mut expected = 0.0f32;
                 for t in 0..k {
                     let byte = lin.weight_q.data[j * k_bytes + t / 8];
-                    let wv = if (byte >> (t % 8)) & 1 == 1 { scale } else { -scale };
+                    let wv = if (byte >> (t % 8)) & 1 == 1 {
+                        scale
+                    } else {
+                        -scale
+                    };
                     let xv = if input_data[t] > 0.0 { 1.0 } else { -1.0 };
                     expected += xv * wv;
                 }

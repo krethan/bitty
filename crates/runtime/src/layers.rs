@@ -5,7 +5,7 @@ use crate::GpuContext;
 
 /// Add a 1-D bias `[n]` to every row of a `[m, n]` tensor in place.
 /// Falls back to `add_assign` for already-compatible shapes.
-fn add_bias_1d(result: &mut Tensor, bias: &Tensor) {
+pub(crate) fn add_bias_1d(result: &mut Tensor, bias: &Tensor) {
     let m = result.shape()[0];
     let n = result.shape().last().copied().unwrap_or(1);
     let b = bias.as_f32_slice();
