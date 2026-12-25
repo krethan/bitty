@@ -2,12 +2,14 @@
 //!
 //! Usage:
 //!   cargo run --release -p bitllm-quantization --example decode_matmul_bench
+//!   BITTY_FORCE_SCALAR=1 cargo run --release -p bitllm-quantization --example decode_matmul_bench
 
 use bitllm_quantization::q4::quantize_q4_grouped;
 use bitllm_quantization::qmatmul::{
     fused_q4_int8_matmul, fused_q4_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
 };
 use bitllm_quantization::ternary::quantize_grouped_with_outliers;
+use bitllm_tensor::simd::f32_matmul;
 use bitllm_tensor::Tensor;
 use std::hint::black_box;
 use std::time::Instant;
@@ -24,9 +26,27 @@ fn time_ms<F: FnMut()>(iters: usize, mut f: F) -> f64 {
 }
 
 fn main() {
-    let shapes = [(1usize, 2048usize, 2048usize), (1, 4096, 4096)];
+    // Decode GEMV shapes: small hidden, SmolLM2-135M projections, and square
+    // LLM-class widths where packed-weight bandwidth dominates.
+    let shapes = [
+        (1usize, 256usize, 256usize),
+        (1, 576, 576),
+        (1, 576, 1536),
+        (1, 1024, 1024),
+        (1, 2048, 2048),
+        (1, 4096, 4096),
+    ];
     let threads = rayon::current_num_threads();
+    let scalar = std::env::var_os("BITTY_FORCE_SCALAR").is_some();
     println!("rayon threads: {threads}");
+    println!(
+        "kernels: {}",
+        if scalar {
+            "scalar (BITTY_FORCE_SCALAR)"
+        } else {
+            "AVX2 when available"
+        }
+    );
     println!(
         "{:<28} {:>6} {:>6} {:>6} {:>12}",
         "kernel", "m", "k", "n", "ms/iter"
@@ -41,7 +61,19 @@ fn main() {
             .map(|i| ((i * 7 % 31) as f32 - 15.0) / 15.0)
             .collect();
         let mut out = vec![0.0f32; m * n];
-        let iters = if k <= 2048 { 40 } else { 12 };
+        let iters = if k <= 576 {
+            80
+        } else if k <= 2048 {
+            40
+        } else {
+            12
+        };
+
+        let ms = time_ms(iters, || {
+            f32_matmul(&input, &weight, &mut out, m, k, n);
+            black_box(&out);
+        });
+        println!("{:<28} {:>6} {:>6} {:>6} {:>12.3}", "fp32", m, k, n, ms);
 
         let w_tern = quantize_grouped_with_outliers(&w_tensor, 0.0, 64);
         let ms = time_ms(iters, || {
@@ -81,8 +113,7 @@ fn main() {
             "q4_int8_grouped", m, k, n, ms
         );
 
-        // Prefill sanity: m>1 should stay in the same ballpark after the change.
-        if m == 1 {
+        if m == 1 && k >= 2048 {
             let m_pref = 32usize;
             let input_pref: Vec<f32> = (0..m_pref * k)
                 .map(|i| ((i * 7 % 31) as f32 - 15.0) / 15.0)

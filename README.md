@@ -7,7 +7,7 @@ BitLLM dramatically reduces memory requirements for running large language model
 ## Features
 
 - **2-bit packed ternary quantization**: Weights encoded as sign + zero bits (2 bits/weight, 16× raw compression vs FP32), approaching the theoretical 1.58-bit ternary representation
-- **Fused packed-ternary matrix multiplication**: Sign/zero mask + subset-sum LUT kernels operating directly on 2-bit packed data
+- **Fused packed-ternary matrix multiplication**: AVX2/FMA SIMD kernels (scalar LUT fallback) operating directly on 2-bit packed data
 - **INT8 activation quantization (W1A8)**: Per-token absmax activation scaling for integer accumulation
 - **Grouped quantization**: Per-group scales to handle tensors with heterogeneous magnitude bands
 - **Outlier channel correction**: Top-fraction weights kept exact in FP32 and corrected at matmul time
@@ -101,6 +101,7 @@ End-to-end prefill + KV-cache decode tokens/sec (synthetic shape, or a real chec
 
 ```bash
 cargo run --release -p bitllm-runtime --example quantized_decode_bench
+cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --all-shapes
 ```
 
 ## API

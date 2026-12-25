@@ -5,11 +5,15 @@
 //!
 //! ```bash
 //! cargo run --release -p bitllm-runtime --example quantized_decode_bench
+//! cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --shape smollm2
+//! cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --all-shapes
 //! cargo run --release -p bitllm-runtime --example quantized_decode_bench -- \
 //!     --safetensors /path/to/model.safetensors --config-json /path/to/config.json
 //! cargo run --release -p bitllm-runtime --example quantized_decode_bench -- \
 //!     --gguf /path/to/model.gguf
 //! ```
+//!
+//! Set `BITTY_FORCE_SCALAR=1` to keep the scalar quantized kernels.
 
 use bitllm_quantization::QuantConfig;
 use bitllm_runtime::gguf::GgufLoader;
@@ -25,6 +29,8 @@ struct Args {
     prefill: usize,
     decode: usize,
     warmup: usize,
+    shape: String,
+    all_shapes: bool,
 }
 
 fn parse_args() -> Args {
@@ -36,6 +42,8 @@ fn parse_args() -> Args {
         prefill: 32,
         decode: 64,
         warmup: 2,
+        shape: "small".to_string(),
+        all_shapes: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -51,6 +59,10 @@ fn parse_args() -> Args {
             "--warmup" => {
                 out.warmup = args.next().and_then(|s| s.parse().ok()).unwrap_or(2);
             }
+            "--shape" => {
+                out.shape = args.next().unwrap_or_else(|| "small".to_string());
+            }
+            "--all-shapes" => out.all_shapes = true,
             other => {
                 eprintln!("unknown arg {other}");
             }
@@ -59,16 +71,49 @@ fn parse_args() -> Args {
     out
 }
 
-fn representative_config() -> ModelConfig {
-    ModelConfig {
-        vocab_size: 1024,
-        hidden_size: 256,
-        num_layers: 4,
-        num_heads: 8,
-        num_kv_heads: Some(8),
-        intermediate_size: 512,
-        max_seq_len: 256,
-        ..ModelConfig::tiny_test()
+fn shape_config(name: &str) -> ModelConfig {
+    match name {
+        "smollm2" | "h576" => ModelConfig {
+            vocab_size: 49152,
+            hidden_size: 576,
+            num_layers: 30,
+            num_heads: 9,
+            num_kv_heads: Some(3),
+            intermediate_size: 1536,
+            max_seq_len: 256,
+            tie_word_embeddings: true,
+            ..ModelConfig::tiny_test()
+        },
+        "h1024" => ModelConfig {
+            vocab_size: 4096,
+            hidden_size: 1024,
+            num_layers: 8,
+            num_heads: 16,
+            num_kv_heads: Some(16),
+            intermediate_size: 4096,
+            max_seq_len: 256,
+            ..ModelConfig::tiny_test()
+        },
+        "h2048" => ModelConfig {
+            vocab_size: 4096,
+            hidden_size: 2048,
+            num_layers: 4,
+            num_heads: 16,
+            num_kv_heads: Some(16),
+            intermediate_size: 8192,
+            max_seq_len: 256,
+            ..ModelConfig::tiny_test()
+        },
+        _ => ModelConfig {
+            vocab_size: 1024,
+            hidden_size: 256,
+            num_layers: 4,
+            num_heads: 8,
+            num_kv_heads: Some(8),
+            intermediate_size: 512,
+            max_seq_len: 256,
+            ..ModelConfig::tiny_test()
+        },
     }
 }
 
@@ -148,8 +193,11 @@ fn load_fp32(args: &Args) -> Model {
         load_safetensors_weights(&mut model, &loader, &config, None);
         model
     } else {
-        let mut model = Model::new(representative_config());
+        let mut model = Model::new(shape_config(&args.shape));
         fill_model(&mut model);
+        if model.config.tie_word_embeddings {
+            model.tie_embeddings();
+        }
         model
     }
 }
@@ -258,9 +306,8 @@ fn print_row(name: &str, s: &RunStats) {
     );
 }
 
-fn main() {
-    let args = parse_args();
-    let fp32_src = load_fp32(&args);
+fn run_one(args: &Args) {
+    let fp32_src = load_fp32(args);
     let cfg = fp32_src.config.clone();
     println!("=== Quantized decode bench ===");
     println!(
@@ -280,6 +327,11 @@ fn main() {
         args.warmup,
         rayon::current_num_threads()
     );
+    if std::env::var_os("BITTY_FORCE_SCALAR").is_some() {
+        println!("quant kernels: scalar (BITTY_FORCE_SCALAR)");
+    } else {
+        println!("quant kernels: AVX2 when available");
+    }
     if args.gguf.is_none() && args.safetensors.is_none() {
         println!("weights: synthetic representative transformer (no external checkpoint)");
     }
@@ -317,4 +369,17 @@ fn main() {
         fp32_stats.weight_mib / q4_stats.weight_mib.max(1e-9),
         fp32_stats.weight_mib / tern_stats.weight_mib.max(1e-9)
     );
+}
+
+fn main() {
+    let mut args = parse_args();
+    if args.all_shapes && args.gguf.is_none() && args.safetensors.is_none() {
+        for shape in ["small", "smollm2", "h1024", "h2048"] {
+            args.shape = shape.to_string();
+            run_one(&args);
+            println!();
+        }
+    } else {
+        run_one(&args);
+    }
 }

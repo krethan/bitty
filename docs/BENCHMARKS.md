@@ -15,6 +15,7 @@ cargo run --release -p bitllm-quantization --example decode_matmul_bench
 
 # End-to-end prefill + KV-cache decode (FP32 vs Q4 vs ternary)
 cargo run --release -p bitllm-runtime --example quantized_decode_bench
+cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --all-shapes
 
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
@@ -123,46 +124,75 @@ far from usable generation.
 
 ## Decode matmul microbenchmark
 
-Local run of `decode_matmul_bench` (release, 4 Rayon threads, Intel Xeon,
-`m = 1` decode and `m = 32` prefill). Times are milliseconds per iteration
-on this machine; rerun the example for current hardware.
+Local run of `decode_matmul_bench` (release, 4 Rayon threads, Intel Xeon with
+AVX2+FMA, `m = 1` decode). Times are milliseconds per iteration on this
+machine; rerun the example for current hardware. `BITTY_FORCE_SCALAR=1`
+measures the scalar LUT fallback on the same binary.
 
-| Kernel | Shape | ms/iter |
-|---|---|---|
-| ternary f32 grouped | 1×2048×2048 | 1.723 |
-| ternary int8 grouped | 1×2048×2048 | 1.800 |
-| Q4 f32 grouped | 1×2048×2048 | 1.926 |
-| Q4 int8 grouped | 1×2048×2048 | 3.634 |
-| ternary f32 prefill | 32×2048×2048 | 23.138 |
-| Q4 f32 prefill | 32×2048×2048 | 28.541 |
-| ternary f32 grouped | 1×4096×4096 | 3.800 |
-| ternary int8 grouped | 1×4096×4096 | 3.953 |
-| Q4 f32 grouped | 1×4096×4096 | 6.069 |
-| Q4 int8 grouped | 1×4096×4096 | 7.485 |
-| ternary f32 prefill | 32×4096×4096 | 73.665 |
-| Q4 f32 prefill | 32×4096×4096 | 103.791 |
+| Kernel | Shape | FP32 | Scalar | AVX2 |
+|---|---|---|---|---|
+| ternary f32 grouped | 1×256×256 | 0.004 | 0.038 | 0.018 |
+| Q4 f32 grouped | 1×256×256 | 0.004 | 0.066 | 0.021 |
+| ternary f32 grouped | 1×576×1536 | 0.109 | 0.103 | 0.059 |
+| Q4 f32 grouped | 1×576×1536 | 0.109 | 0.212 | 0.061 |
+| ternary f32 grouped | 1×1024×1024 | 0.133 | 0.158 | 0.064 |
+| Q4 f32 grouped | 1×1024×1024 | 0.133 | 0.315 | 0.079 |
+| ternary f32 grouped | 1×2048×2048 | 0.567 | 0.402 | 0.203 |
+| Q4 f32 grouped | 1×2048×2048 | 0.567 | 0.852 | 0.251 |
+| ternary f32 grouped | 1×4096×4096 | 2.291 | 1.292 | 0.752 |
+| Q4 f32 grouped | 1×4096×4096 | 2.291 | 2.660 | 0.885 |
+
+On 576×1536 and larger decode GEMVs the AVX2 packed kernels beat both the
+scalar LUT path and FP32. The 256-wide case is still FP32-bound: the working
+set fits in cache and the already-vectorized FP32 GEMV wins.
 
 Decode parallelizes across output columns when `m` is smaller than the thread
 pool; prefill parallelizes across input rows.
 
 ## End-to-end quantized decode
 
-`quantized_decode_bench` measures prefill + autoregressive KV-cache decode on a
-synthetic 4-layer transformer (`hidden=256`, `heads=8`, `ff=512`, `vocab=1024`)
-so it runs without external weights. Embeddings, norms, and `lm_head` stay
-FP32, so total weight compression is below the raw packing ratios. Release
-run on a 4-thread CPU (`prefill=32`, `decode=64`):
+`quantized_decode_bench` measures prefill + autoregressive KV-cache decode.
+The default synthetic transformer is `hidden=256` (`--shape small`). Pass
+`--shape smollm2` (hidden=576, 30 layers, GQA), `--shape h1024`,
+`--shape h2048`, or `--all-shapes` for bandwidth-bound LLM widths.
+Embeddings, norms, and `lm_head` stay FP32, so total weight compression is
+below the raw packing ratios.
 
-| Mode | Prefill tok/s | Decode tok/s | E2E tok/s | PPL | Weights MiB |
+Release run on a 4-thread CPU. Small shape uses `prefill=32`, `decode=64`;
+larger shapes use `prefill=16`, `decode=32`.
+
+### Small (`hidden=256`)
+
+| Mode | Decode tok/s before (scalar `main`) | Decode tok/s after (AVX2) |
+|---|---|---|
+| FP32 | 2229.7 | 2442.7 |
+| Q4 (gs=64, A8) | 370.6 | 1122.4 |
+| Ternary BitNet (gs=64, A8) | 614.0 | 1311.6 |
+
+AVX2 is **3.03×** scalar Q4 and **2.14×** scalar ternary on this shape. FP32
+decode is still faster here because the model is cache-resident.
+
+### SmolLM2-135M shape (`hidden=576`, 30 layers, GQA 9/3)
+
+| Mode | Prefill tok/s | Decode tok/s | Weights MiB |
+|---|---|---|---|
+| FP32 | 147.3 | 17.0 | 621.13 |
+| Q4 AVX2 | 151.7 | 43.0 | 279.42 |
+| Ternary AVX2 | 161.8 | 35.5 | 254.10 |
+| Q4 scalar | 52.9 | 14.6 | 279.42 |
+| Ternary scalar | 136.8 | 25.1 | 254.10 |
+
+Q4 AVX2 decode is **2.53× FP32** and **2.95×** scalar Q4. Ternary AVX2 is
+**2.09× FP32** and **1.41×** scalar ternary.
+
+### `hidden=1024` (8 layers) and `hidden=2048` (4 layers)
+
+| Shape | FP32 decode | Q4 AVX2 | Ternary AVX2 | Q4 vs FP32 | Ternary vs FP32 |
 |---|---|---|---|---|---|
-| FP32 | 11906.9 | 2337.0 | 3192.2 | 969.23 | 12.01 |
-| Q4 (gs=64, A8) | 2193.9 | 539.6 | 720.8 | 948.65 | 3.57 |
-| Ternary BitNet (gs=64, A8) | 3937.7 | 775.5 | 1059.0 | 911.29 | 2.95 |
+| h1024 | 22.8 | 72.1 | 86.5 | 3.16× | 3.79× |
+| h2048 | 11.3 | 40.5 | 57.3 | 3.58× | 5.07× |
 
-On this small shape the recently optimized FP32 GEMM is still faster than the
-packed kernels; the packed path's win is memory (Q4 3.36×, ternary 4.08× vs
-FP32 weights) and it remains the deploy format for larger checkpoints. Pass
-`--safetensors` / `--gguf` to score a real model.
+Pass `--safetensors` / `--gguf` to score a real model.
 
 ## Weight memory (raw packing, activations remain FP32)
 
