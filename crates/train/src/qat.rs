@@ -191,11 +191,17 @@ pub struct QATConfig {
     /// Log a per-step progress line (step, train-MSE, eval-MSE, eval top-1)
     /// every `log_interval` steps. `None` disables progress logging.
     pub log_interval: Option<usize>,
-    /// If set, evaluate on this window each step for early stopping. Training
-    /// stops if MSE hasn't improved by `min_delta` for `patience` consecutive
-    /// steps.
+    /// If set, evaluate on this window each step. Checkpoint selection and
+    /// early stopping both use this window, so it must be the same tokens the
+    /// caller later scores at deploy time. Training stops if the selection
+    /// metric has not improved for `patience` consecutive evals, unless
+    /// `patience == 0` (early stopping disabled; the best checkpoint is still
+    /// restored at the end of the run).
     pub eval_window: Option<Vec<u32>>,
-    /// Early stopping patience (steps without improvement before stopping).
+    /// Early stopping patience (evals without improvement before stopping).
+    /// `0` disables early stopping so the run always consumes the full step
+    /// budget. A positive value stops after that many consecutive
+    /// non-improving evals.
     pub patience: usize,
     /// Minimum MSE improvement to reset the early stopping counter.
     pub min_delta: f32,
@@ -334,6 +340,8 @@ impl QATConfig {
         self
     }
 
+    /// Set early-stopping patience. `0` disables early stopping; the best
+    /// eval checkpoint is still restored when an eval window is configured.
     pub fn with_patience(mut self, patience: usize) -> Self {
         self.patience = patience;
         self
@@ -1847,7 +1855,10 @@ impl QATModel {
                         best_checkpoint = Some(self.model.deep_clone());
                     } else {
                         patience_counter += 1;
-                        if patience_counter >= self.config.patience {
+                        // patience == 0 disables early stopping. The previous
+                        // `counter >= patience` check treated 0 as "stop on the
+                        // first non-improving eval".
+                        if self.config.patience > 0 && patience_counter >= self.config.patience {
                             // Restore the best-checkpoint weights so the caller
                             // deploys the peak model, not post-peak degraded
                             // weights. Only restore when an eval window exists
@@ -2834,6 +2845,37 @@ mod tests {
             "cosine decay training should reduce loss: {} -> {}",
             start,
             end
+        );
+    }
+
+    #[test]
+    fn patience_zero_disables_early_stopping() {
+        // QAT_PATIENCE=0 is documented as "disabled". A zero patience must
+        // consume the full step budget even when the eval metric stops
+        // improving; the old `counter >= patience` check halted on the first
+        // non-improving eval.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let train_windows = vec![(0..16).collect()];
+        let eval_window: Vec<u32> = (16..32).collect();
+        let steps = 12usize;
+
+        let mut qat = QATModel::new(
+            random_model(&config, 55),
+            QATConfig::new()
+                .with_lr(0.05)
+                .with_steps(steps)
+                .with_log_interval(1)
+                .with_eval_window(eval_window)
+                .with_patience(0)
+                .with_min_delta(1e-6),
+        );
+        qat.train(&train_windows);
+
+        assert_eq!(
+            qat.eval_trace.len(),
+            steps,
+            "patience=0 must disable early stopping and run all {steps} steps, got {} evals",
+            qat.eval_trace.len()
         );
     }
 

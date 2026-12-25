@@ -2,6 +2,18 @@
 
 Resume context for the SmolLM2-135M Q4 quantization-recovery project.
 
+## HARNESS FIXES (checkpoint selection + patience)
+- `QAT_PATIENCE=0` now disables early stopping. The trainer previously treated
+  `patience == 0` as "stop on the first non-improving eval" because it checked
+  `counter >= patience`. A zero patience now runs the full step budget and
+  still restores the best eval checkpoint.
+- Checkpoint selection / early stopping now scores the same `LONG_PROMPT`
+  tokens used for the deploy MSE and top-1 report. The previous default
+  (`QAT_EARLY_EVAL_LEN` = min(held-out, 512) corpus prefix) is what produced
+  the documented mismatch: e.g. run #28 early-eval top-1 72.1% deployed as
+  60.8% on `LONG_PROMPT`. Set `QAT_EARLY_EVAL_LEN` to opt back into a cheap
+  corpus-prefix window.
+
 ## CRITICAL FIX (2026-11-06): Q4 QUANTIZER WAS BROKEN — prior conclusions invalid
 - `quantize_q4_grouped` normalized by the group absmax (`inv_scale = 1/max_val`)
   then rounded to int4, so every value landed in [-1, 1] and only {-1, 0, +1}
