@@ -209,16 +209,20 @@ fn bytes_to_tensor(dtype: &str, data: &[u8], shape: &[usize]) -> Result<Tensor, 
     Ok(match dtype {
         "F32" | "float32" | "Float32" => {
             let floats: Vec<f32> = data
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect();
             Tensor::from_slice(&floats, shape)
         }
         "F16" | "float16" | "Float16" | "half" => {
             let floats: Vec<f32> = data
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
-                    let u = u16::from_le_bytes(c.try_into().unwrap());
+                    let u = u16::from_le_bytes(*c);
                     f16_to_f32(u)
                 })
                 .collect();
@@ -226,8 +230,10 @@ fn bytes_to_tensor(dtype: &str, data: &[u8], shape: &[usize]) -> Result<Tensor, 
         }
         "BF16" | "bfloat16" | "BFloat16" => {
             let floats: Vec<f32> = data
-                .chunks_exact(2)
-                .map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
                 .collect();
             Tensor::from_slice(&floats, shape)
         }

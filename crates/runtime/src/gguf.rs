@@ -451,8 +451,10 @@ impl GgufLoader {
                 let data =
                     &self.mmap[tensor_data_start as usize..tensor_data_start as usize + bytes];
                 let floats: Vec<f32> = data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect();
                 let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
                 Ok(Tensor::from_slice(&floats, &shape))
@@ -462,8 +464,10 @@ impl GgufLoader {
                 let n = shape.iter().product::<usize>();
                 let raw = &self.mmap[tensor_data_start as usize..];
                 let floats: Vec<f32> = raw[..n * 2]
-                    .chunks_exact(2)
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
                     .collect();
                 Ok(Tensor::from_slice(&floats, &shape))
             }
@@ -472,8 +476,10 @@ impl GgufLoader {
                 let n = shape.iter().product::<usize>();
                 let raw = &self.mmap[tensor_data_start as usize..];
                 let floats: Vec<f32> = raw[..n * 2]
-                    .chunks_exact(2)
-                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
                     .collect();
                 Ok(Tensor::from_slice(&floats, &shape))
             }

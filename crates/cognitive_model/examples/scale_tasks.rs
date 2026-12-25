@@ -1,5 +1,5 @@
-use bitllm_cognitive_model::{CognitiveCell, SyntheticTask, TokenDecoder, TokenEncoder};
 use bitllm_cognitive_model::tasks::LongContextRecallTask;
+use bitllm_cognitive_model::{CognitiveCell, SyntheticTask, TokenDecoder, TokenEncoder};
 use rand::SeedableRng;
 use std::time::Instant;
 

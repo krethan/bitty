@@ -38,12 +38,7 @@ impl Transform {
     ///
     /// Uses `state = bundle(state, permute(input, position + 1))` so that
     /// order is preserved.
-    pub fn step(
-        &self,
-        input: &HyperVector,
-        state: &mut CognitiveState,
-        position: usize,
-    ) {
+    pub fn step(&self, input: &HyperVector, state: &mut CognitiveState, position: usize) {
         let positioned = permute(input, position + 1);
         state.data = bundle(&[&state.data, &positioned]);
     }
@@ -109,12 +104,7 @@ impl CognitiveCell {
     ///
     /// The router inspects the combined `input + state` query and selects
     /// which operation(s) to perform.  Returns the resulting state.
-    pub fn step(
-        &mut self,
-        input: &HyperVector,
-        state: &mut CognitiveState,
-        position: usize,
-    ) {
+    pub fn step(&mut self, input: &HyperVector, state: &mut CognitiveState, position: usize) {
         let query = bind(input, &state.data);
         let routes = self.router.route(&query);
         for (op_idx, _strength) in routes {

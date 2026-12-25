@@ -29,11 +29,7 @@ pub struct TaskMeasurement {
 ///
 /// Returns one `TaskMeasurement` per task.  This is intentionally lightweight
 /// so it can be run from a unit test or a small binary.
-pub fn measure_default_tasks(
-    dims: usize,
-    n_trials: usize,
-    seed: u64,
-) -> Vec<TaskMeasurement> {
+pub fn measure_default_tasks(dims: usize, n_trials: usize, seed: u64) -> Vec<TaskMeasurement> {
     use rand::SeedableRng;
 
     let encoder = TokenEncoder::new(1024, dims, seed);
@@ -70,7 +66,15 @@ mod tests {
     use bitllm_cognition::ContextMemoryConfig;
     use rand::SeedableRng;
 
-    fn setup(dims: usize, seed: u64) -> (CognitiveCell, TokenEncoder, TokenDecoder, rand::rngs::StdRng) {
+    fn setup(
+        dims: usize,
+        seed: u64,
+    ) -> (
+        CognitiveCell,
+        TokenEncoder,
+        TokenDecoder,
+        rand::rngs::StdRng,
+    ) {
         let encoder = TokenEncoder::new(1024, dims, seed);
         let decoder = TokenDecoder::new(encoder.clone());
         let cell = CognitiveCell::new(dims, seed);
@@ -83,10 +87,7 @@ mod tests {
         let (mut cell, encoder, decoder, mut rng) = setup(4096, 42);
         let task = tasks::CopyTask::new(1024, 4);
         let acc = evaluate_task(&task, &mut cell, &encoder, &decoder, 50, &mut rng);
-        assert!(
-            acc >= 0.9,
-            "copy task accuracy too low: {acc}"
-        );
+        assert!(acc >= 0.9, "copy task accuracy too low: {acc}");
     }
 
     #[test]
@@ -94,10 +95,7 @@ mod tests {
         let (mut cell, encoder, decoder, mut rng) = setup(4096, 42);
         let task = tasks::ReverseTask::new(1024, 4);
         let acc = evaluate_task(&task, &mut cell, &encoder, &decoder, 50, &mut rng);
-        assert!(
-            acc >= 0.9,
-            "reverse task accuracy too low: {acc}"
-        );
+        assert!(acc >= 0.9, "reverse task accuracy too low: {acc}");
     }
 
     #[test]
@@ -105,10 +103,7 @@ mod tests {
         let (mut cell, encoder, decoder, mut rng) = setup(4096, 42);
         let task = tasks::AssociativeRecallTask::new(1024, 4);
         let acc = evaluate_task(&task, &mut cell, &encoder, &decoder, 50, &mut rng);
-        assert!(
-            acc >= 0.9,
-            "associative recall accuracy too low: {acc}"
-        );
+        assert!(acc >= 0.9, "associative recall accuracy too low: {acc}");
     }
 
     #[test]
@@ -116,10 +111,7 @@ mod tests {
         let (mut cell, encoder, decoder, mut rng) = setup(4096, 42);
         let task = tasks::LongContextRecallTask::new(1024, 64);
         let acc = evaluate_task(&task, &mut cell, &encoder, &decoder, 50, &mut rng);
-        assert!(
-            acc >= 0.75,
-            "long-context recall accuracy too low: {acc}"
-        );
+        assert!(acc >= 0.75, "long-context recall accuracy too low: {acc}");
     }
 
     #[test]
@@ -127,10 +119,7 @@ mod tests {
         let (mut cell, encoder, decoder, mut rng) = setup(4096, 42);
         let task = tasks::ChainReasoningTask::new(6);
         let acc = evaluate_task(&task, &mut cell, &encoder, &decoder, 20, &mut rng);
-        assert!(
-            acc >= 0.9,
-            "chain reasoning accuracy too low: {acc}"
-        );
+        assert!(acc >= 0.9, "chain reasoning accuracy too low: {acc}");
     }
 
     #[test]
@@ -152,9 +141,6 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let task = tasks::ContextMemoryRecallTask::new(1024, 256);
         let acc = evaluate_task(&task, &mut cell, &encoder, &decoder, 50, &mut rng);
-        assert!(
-            acc >= 0.85,
-            "context memory recall accuracy too low: {acc}"
-        );
+        assert!(acc >= 0.85, "context memory recall accuracy too low: {acc}");
     }
 }

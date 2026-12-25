@@ -214,17 +214,17 @@ impl HyperVector {
             let bit_shift = shift % 64;
             let word_shift = shift / 64;
             if bit_shift == 0 {
-                for w in 0..words {
+                for (w, slot) in result.data.iter_mut().enumerate().take(words) {
                     let src = (w + words - word_shift) % words;
-                    result.data[w] = self.data[src];
+                    *slot = self.data[src];
                 }
             } else {
-                for w in 0..words {
+                for (w, slot) in result.data.iter_mut().enumerate().take(words) {
                     let src = (w + words - word_shift - 1) % words;
                     let next = (src + 1) % words;
                     let low = self.data[src] >> (64 - bit_shift);
                     let high = self.data[next] << bit_shift;
-                    result.data[w] = low | high;
+                    *slot = low | high;
                 }
             }
             return result;

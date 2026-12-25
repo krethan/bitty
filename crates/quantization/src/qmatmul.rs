@@ -33,7 +33,7 @@ fn apply_outlier_correction(
         let idx_usize = *idx as usize;
         let j = idx_usize / k;
         let t = idx_usize % k;
-        let g = if gs == 0 { 0 } else { t / gs };
+        let g = t.checked_div(gs).unwrap_or(0);
         let packed_val = packed_outlier_weight(weight, data, num_groups, gs, n, j, t, g);
         let correction = exact_val - packed_val;
 
@@ -197,10 +197,8 @@ fn parallel_matmul_rows<T, Body>(
 /// Returns (sign_mask, zero_mask) as 4-bit values.
 #[inline]
 fn unpack_ternary_byte(byte: u8) -> (u8, u8) {
-    let sign_mask = ((byte >> 0) & 1)
-        | (((byte >> 2) & 1) << 1)
-        | (((byte >> 4) & 1) << 2)
-        | (((byte >> 6) & 1) << 3);
+    let sign_mask =
+        (byte & 1) | (((byte >> 2) & 1) << 1) | (((byte >> 4) & 1) << 2) | (((byte >> 6) & 1) << 3);
     let zero_mask = ((byte >> 1) & 1)
         | (((byte >> 3) & 1) << 1)
         | (((byte >> 5) & 1) << 2)
@@ -297,16 +295,16 @@ fn tern_from_2bit(v: u8) -> i32 {
 #[inline]
 fn build_lut_f32(x: &[f32; 4]) -> [f32; 256] {
     let mut lo = [0.0f32; 16];
-    for v in 0..16usize {
+    for (v, slot) in lo.iter_mut().enumerate() {
         let w0 = tern_from_2bit((v & 0b11) as u8) as f32;
         let w1 = tern_from_2bit(((v >> 2) & 0b11) as u8) as f32;
-        lo[v] = w0 * x[0] + w1 * x[1];
+        *slot = w0 * x[0] + w1 * x[1];
     }
     let mut hi = [0.0f32; 16];
-    for v in 0..16usize {
+    for (v, slot) in hi.iter_mut().enumerate() {
         let w2 = tern_from_2bit((v & 0b11) as u8) as f32;
         let w3 = tern_from_2bit(((v >> 2) & 0b11) as u8) as f32;
-        hi[v] = w2 * x[2] + w3 * x[3];
+        *slot = w2 * x[2] + w3 * x[3];
     }
     let mut t = [0.0f32; 256];
     for b in 0..256usize {
@@ -319,16 +317,16 @@ fn build_lut_f32(x: &[f32; 4]) -> [f32; 256] {
 #[inline]
 fn build_lut_i32(xq: &[i32; 4]) -> [i32; 256] {
     let mut lo = [0i32; 16];
-    for v in 0..16usize {
+    for (v, slot) in lo.iter_mut().enumerate() {
         let w0 = tern_from_2bit((v & 0b11) as u8);
         let w1 = tern_from_2bit(((v >> 2) & 0b11) as u8);
-        lo[v] = w0 * xq[0] + w1 * xq[1];
+        *slot = w0 * xq[0] + w1 * xq[1];
     }
     let mut hi = [0i32; 16];
-    for v in 0..16usize {
+    for (v, slot) in hi.iter_mut().enumerate() {
         let w2 = tern_from_2bit((v & 0b11) as u8);
         let w3 = tern_from_2bit(((v >> 2) & 0b11) as u8);
-        hi[v] = w2 * xq[2] + w3 * xq[3];
+        *slot = w2 * xq[2] + w3 * xq[3];
     }
     let mut t = [0i32; 256];
     for b in 0..256usize {
@@ -546,12 +544,12 @@ fn fused_ternary_matmul_per_neuron(
             // Generic path: per-neuron scale, any k.
             for j in j_start..j_end {
                 let mut sum = 0.0f32;
-                for t in 0..k {
+                for (t, &x) in in_row.iter().enumerate().take(k) {
                     let q = t / 4;
                     let pos = t % 4;
                     let byte = data[q * n + j];
                     let v = tern_from_2bit((byte >> (2 * pos)) & 0b11) as f32;
-                    sum += in_row[t] * v;
+                    sum += x * v;
                 }
                 out_row[j - j_start] = sum * weight.scales[j];
             }
@@ -1092,12 +1090,12 @@ fn fused_ternary_int8_matmul_per_neuron_fallback(
 
         for j in j_start..j_end {
             let mut sum = 0i32;
-            for t in 0..k {
+            for (t, &x) in in_row.iter().enumerate().take(k) {
                 let q = t / 4;
                 let pos = t % 4;
                 let byte = data[q * n + j];
                 let v = tern_from_2bit((byte >> (2 * pos)) & 0b11);
-                let xq = ((in_row[t] * inv_scale).round() as i32).clamp(-127, 127);
+                let xq = ((x * inv_scale).round() as i32).clamp(-127, 127);
                 sum += v * xq;
             }
             out_row[j - j_start] = sum as f32 * act_scale * scales[j];
@@ -1706,11 +1704,11 @@ pub fn fused_ternary_matmul_gather(
                     mag0[off] = val.abs();
                 }
                 let mut lut0 = [0.0f32; 16];
-                for off in 0..4 {
+                for (off, &mag) in mag0.iter().enumerate() {
                     let step = 1 << off;
                     for mask in (step..16).rev() {
                         if (mask & step) != 0 {
-                            lut0[mask] = lut0[mask ^ step] + mag0[off];
+                            lut0[mask] = lut0[mask ^ step] + mag;
                         }
                     }
                 }
@@ -1727,11 +1725,11 @@ pub fn fused_ternary_matmul_gather(
                     mag1[off] = val.abs();
                 }
                 let mut lut1 = [0.0f32; 16];
-                for off in 0..4 {
+                for (off, &mag) in mag1.iter().enumerate() {
                     let step = 1 << off;
                     for mask in (step..16).rev() {
                         if (mask & step) != 0 {
-                            lut1[mask] = lut1[mask ^ step] + mag1[off];
+                            lut1[mask] = lut1[mask ^ step] + mag;
                         }
                     }
                 }
@@ -1806,11 +1804,11 @@ pub fn fused_ternary_matmul_gather(
                     mag[off] = val.abs();
                 }
                 let mut lut = [0.0f32; 16];
-                for off in 0..4 {
+                for (off, &m) in mag.iter().enumerate() {
                     let step = 1 << off;
                     for mask in (step..16).rev() {
                         if (mask & step) != 0 {
-                            lut[mask] = lut[mask ^ step] + mag[off];
+                            lut[mask] = lut[mask ^ step] + m;
                         }
                     }
                 }

@@ -188,7 +188,7 @@ pub fn bench_train() -> Vec<TrainRow> {
             rank,
             init_scale: init_scale as f64,
             sweeps: r.sweeps,
-            train_mse: r.train_mse as f64,
+            train_mse: r.train_mse,
             weight_bytes: r.weight_bytes,
             fp32_bytes: r.fp32_bytes,
             compression_ratio: compression,

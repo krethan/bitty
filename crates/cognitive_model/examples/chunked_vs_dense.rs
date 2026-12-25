@@ -53,10 +53,8 @@ fn chunked_recall(context_len: usize, n_trials: usize, chunk_items: usize) -> (f
         let mut mem = ContextMemory::new(config.clone());
 
         // Build noisy sequence with one KEY->VALUE pair.
-        let mut tokens: Vec<u32> = (0..context_len)
-            .map(|_| rng.gen_range(3..1024))
-            .collect();
-        let key_pos = rng.gen_range(0..context_len.saturating_sub(1)) as usize;
+        let mut tokens: Vec<u32> = (0..context_len).map(|_| rng.gen_range(3..1024)).collect();
+        let key_pos = rng.gen_range(0..context_len.saturating_sub(1));
         tokens[key_pos] = KEY_TOKEN;
         tokens[key_pos + 1] = VALUE_TOKEN;
 
@@ -91,9 +89,7 @@ fn chunked_recall(context_len: usize, n_trials: usize, chunk_items: usize) -> (f
 
     // Measure footprint of a memory after one representative fill.
     let mut mem = ContextMemory::new(config);
-    let representative: Vec<u32> = (0..context_len)
-        .map(|_| rng.gen_range(3..1024))
-        .collect();
+    let representative: Vec<u32> = (0..context_len).map(|_| rng.gen_range(3..1024)).collect();
     for &t in &representative {
         mem.push(t);
     }
@@ -119,7 +115,14 @@ fn main() {
     println!();
     println!(
         "{:>8} {:>12} {:>10} {:>14}  {:>12} {:>10} {:>14} {:>12}",
-        "context", "dense_acc", "dense_s", "dense_bytes", "chunk_acc", "chunk_s", "chunk_bytes", "compression"
+        "context",
+        "dense_acc",
+        "dense_s",
+        "dense_bytes",
+        "chunk_acc",
+        "chunk_s",
+        "chunk_bytes",
+        "compression"
     );
     println!("{}", "-".repeat(98));
 

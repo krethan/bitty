@@ -397,7 +397,14 @@ pub fn bench_perplexity() -> Vec<PerplexityRow> {
     );
     println!();
 
-    vec![fp32_row, ternary_row, ternary_a8_row, ternary_ol_row, ternary_ol_a8_row, binary_row]
+    vec![
+        fp32_row,
+        ternary_row,
+        ternary_a8_row,
+        ternary_ol_row,
+        ternary_ol_a8_row,
+        binary_row,
+    ]
 }
 
 #[cfg(test)]

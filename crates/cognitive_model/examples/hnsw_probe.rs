@@ -31,9 +31,7 @@ fn run_trial(
     for _ in 0..n_trials {
         let mut mem = ContextMemory::new(config.clone());
 
-        let mut tokens: Vec<u32> = (0..context_len)
-            .map(|_| rng.gen_range(3..1024))
-            .collect();
+        let mut tokens: Vec<u32> = (0..context_len).map(|_| rng.gen_range(3..1024)).collect();
         let key_pos = rng.gen_range(0..context_len.saturating_sub(1));
         tokens[key_pos] = KEY_TOKEN;
         tokens[key_pos + 1] = VALUE_TOKEN;
@@ -75,7 +73,11 @@ fn run_trial(
     }
     let elapsed = start.elapsed();
     let memory_bytes = (last_records + last_window) * (DIMS / 8);
-    (correct as f32 / n_trials as f32, elapsed.as_secs_f64(), memory_bytes)
+    (
+        correct as f32 / n_trials as f32,
+        elapsed.as_secs_f64(),
+        memory_bytes,
+    )
 }
 
 fn main() {
@@ -105,11 +107,19 @@ fn main() {
         let (hnsw_acc, hnsw_time, hnsw_mem) = run_trial(context_len, *chunk_items, true, n_trials);
         println!(
             "{:>8} {:>10} {:>11.1}% {:>12.3} {:>14}",
-            chunk_items, "flat", flat_acc * 100.0, flat_time, flat_mem
+            chunk_items,
+            "flat",
+            flat_acc * 100.0,
+            flat_time,
+            flat_mem
         );
         println!(
             "{:>8} {:>10} {:>11.1}% {:>12.3} {:>14}",
-            chunk_items, "hnsw", hnsw_acc * 100.0, hnsw_time, hnsw_mem
+            chunk_items,
+            "hnsw",
+            hnsw_acc * 100.0,
+            hnsw_time,
+            hnsw_mem
         );
         println!();
     }

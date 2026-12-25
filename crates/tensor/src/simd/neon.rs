@@ -4,9 +4,7 @@ use std::arch::aarch64::*;
 /// Each 16 input bytes produce 16 byte popcounts (widened to u32).
 #[target_feature(enable = "neon")]
 unsafe fn xnor_popcount_1bit_neon(a: *const u8, b: *const u8, popcounts: *mut u32, n_bytes: usize) {
-    let lut = vld1q_u8([
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-    ].as_ptr());
+    let lut = vld1q_u8([0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4].as_ptr());
     let low_mask = vdupq_n_u8(0x0F);
     let all_ones = vdupq_n_u8(0xFF);
 
@@ -24,10 +22,22 @@ unsafe fn xnor_popcount_1bit_neon(a: *const u8, b: *const u8, popcounts: *mut u3
         // Widen byte popcounts to u32 and store.
         let lo16 = vmovl_u8(vget_low_u8(counts));
         let hi16 = vmovl_u8(vget_high_u8(counts));
-        vst1q_u32(popcounts.add(off) as *mut u32, vmovl_u16(vget_low_u16(lo16)));
-        vst1q_u32(popcounts.add(off + 4) as *mut u32, vmovl_u16(vget_high_u16(lo16)));
-        vst1q_u32(popcounts.add(off + 8) as *mut u32, vmovl_u16(vget_low_u16(hi16)));
-        vst1q_u32(popcounts.add(off + 12) as *mut u32, vmovl_u16(vget_high_u16(hi16)));
+        vst1q_u32(
+            popcounts.add(off) as *mut u32,
+            vmovl_u16(vget_low_u16(lo16)),
+        );
+        vst1q_u32(
+            popcounts.add(off + 4) as *mut u32,
+            vmovl_u16(vget_high_u16(lo16)),
+        );
+        vst1q_u32(
+            popcounts.add(off + 8) as *mut u32,
+            vmovl_u16(vget_low_u16(hi16)),
+        );
+        vst1q_u32(
+            popcounts.add(off + 12) as *mut u32,
+            vmovl_u16(vget_high_u16(hi16)),
+        );
     }
 
     let offset = chunks * 16;
@@ -53,8 +63,7 @@ pub fn xnor_popcount_1bit(a: &[u8], b: &[u8], popcounts: &mut [u32], n_bits: usi
     let rem = n_bits % 8;
     if rem != 0 {
         let mask = (1u8 << rem) - 1;
-        popcounts[n_bytes - 1] =
-            ((!a[n_bytes - 1] ^ b[n_bytes - 1]) & mask).count_ones();
+        popcounts[n_bytes - 1] = ((!a[n_bytes - 1] ^ b[n_bytes - 1]) & mask).count_ones();
     }
 }
 
@@ -62,9 +71,7 @@ pub fn xnor_popcount_1bit(a: &[u8], b: &[u8], popcounts: &mut [u32], n_bits: usi
 /// with `vaddvq_u32` horizontal sum. No intermediate buffer.
 #[target_feature(enable = "neon")]
 unsafe fn xnor_popcount_total_1bit_neon(a: *const u8, b: *const u8, n_bytes: usize) -> u64 {
-    let lut = vld1q_u8([
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-    ].as_ptr());
+    let lut = vld1q_u8([0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4].as_ptr());
     let low_mask = vdupq_n_u8(0x0F);
     let all_ones = vdupq_n_u8(0xFF);
 
@@ -119,7 +126,11 @@ unsafe fn xnor_popcount_total_1bit_neon(a: *const u8, b: *const u8, n_bytes: usi
     }
 
     // Scalar tail for bytes not covered by 32-byte or 16-byte chunks.
-    let simd_end = if offset + 16 <= n_bytes { offset + 16 } else { offset };
+    let simd_end = if offset + 16 <= n_bytes {
+        offset + 16
+    } else {
+        offset
+    };
     for i in simd_end..n_bytes {
         total += (!*a.add(i) ^ *b.add(i)).count_ones() as u64;
     }

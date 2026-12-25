@@ -75,5 +75,10 @@ fn bench_copy_sequence(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_encode_one_token, bench_recall_one, bench_copy_sequence);
+criterion_group!(
+    benches,
+    bench_encode_one_token,
+    bench_recall_one,
+    bench_copy_sequence
+);
 criterion_main!(benches);
