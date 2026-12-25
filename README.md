@@ -65,16 +65,43 @@ available.
 | Ternary + outlier | 2 + outliers | ~15× | Top-fraction weights kept exact FP32 |
 | Ternary grouped | 2 | 16× | Per-group absmax scales |
 
-Load with packed ternary weights (fused sign/zero mask + LUT matmul at inference):
+Load with packed weights (fused kernels at inference). `--quantize` accepts
+`ternary`, `q4`, or `binary` on SafeTensors, GGUF, and built-in configs:
 
 ```bash
+# Grouped ternary (default group size 64, W1A8)
 cargo run --release --bin bitllm -- serve \
   --safetensors model.safetensors \
   --config-json config.json \
   --quantize ternary
+
+# BitNet b1.58 ternary (mean-abs scale, zero threshold 0.5)
+cargo run --release --bin bitllm -- serve \
+  --gguf model.gguf \
+  --quantize ternary --quant-bitnet --quant-group-size 64
+
+# Per-row grouped Q4
+cargo run --release --bin bitllm -- serve \
+  --safetensors model.safetensors \
+  --config-json config.json \
+  --quantize q4 --quant-group-size 64
+
+# Restore a QAT latent checkpoint, then quantize for deploy
+cargo run --release --bin bitllm -- serve \
+  --safetensors model.safetensors \
+  --config-json config.json \
+  --latent qat.latent \
+  --quantize q4 --no-quant-a8
 ```
 
-Embeddings, norms, and lm_head stay F32; attention/FFN projections are packed ternary.
+Embeddings, norms, and lm_head stay F32; attention/FFN projections are packed.
+`--quant-a8` is on by default; `--no-quant-a8` keeps the exact f32-activation kernels.
+
+End-to-end prefill + KV-cache decode tokens/sec (synthetic shape, or a real checkpoint):
+
+```bash
+cargo run --release -p bitllm-runtime --example quantized_decode_bench
+```
 
 ## API
 

@@ -87,8 +87,21 @@ pub struct ModelSwapRequest {
     pub config_json: Option<String>,
     /// Built-in config name: `"tiny"` or `"small"`.
     pub config: Option<String>,
-    /// Optional on-load weight quantization: `"ternary"` (2-bit packed).
+    /// Optional on-load weight quantization: `"ternary"`, `"q4"`, or `"binary"`.
     pub quantize: Option<String>,
+    #[serde(default)]
+    pub quant_group_size: Option<usize>,
+    #[serde(default)]
+    pub quant_a8: Option<bool>,
+    #[serde(default)]
+    pub quant_bitnet: bool,
+    #[serde(default)]
+    pub quant_zero_threshold: Option<f32>,
+    #[serde(default)]
+    pub quant_outlier_frac: Option<f64>,
+    /// Optional QAT latent checkpoint restored before quantization.
+    #[serde(default)]
+    pub latent: Option<String>,
     /// Optional new model id reported by `/v1/models`.
     pub name: Option<String>,
 }

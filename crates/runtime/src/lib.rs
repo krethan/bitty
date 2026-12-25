@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod layers;
 pub mod loader;
 pub mod model;
+pub mod quant;
 pub mod record;
 pub mod sampler;
 pub mod scheduler;
@@ -36,6 +37,7 @@ impl GpuContext {
 }
 
 pub use bitlinear::BitLinear;
+pub use bitllm_quantization::{QuantConfig, QuantScheme, ScaleMode};
 pub use bittransformer::{BitAttention, BitTransformerLayer};
 pub use config::{Activation, Architecture, ModelConfig, NormType};
 pub use loader::{
@@ -44,4 +46,5 @@ pub use loader::{
     PhiWeightMapper, QwenWeightMapper, SafeTensorsLoader, WeightMapper, WeightTarget,
 };
 pub use model::Model;
+pub use quant::{apply_deploy_quantization, QuantLoadSpec, LATENT_MAGIC};
 pub use sampler::{Sampler, SamplingStrategy};
