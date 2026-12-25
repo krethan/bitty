@@ -341,7 +341,10 @@ impl Model {
     pub const DEFAULT_GROUP_SIZE: usize = 64;
 
     /// Like [`quantize_ternary`], with an explicit quantization config (e.g.
-    /// outlier channels via [`QuantConfig::ternary_with_outliers`]).
+    /// outlier channels via [`QuantConfig::ternary_with_outliers`], Q4 via
+    /// [`QuantConfig::q4_grouped`], or BitNet via [`QuantConfig::ternary_bitnet`]).
+    /// Prefer [`Self::quantize_with_config`] at deploy time; this name is kept
+    /// for existing QAT / benchmark callers.
     pub fn quantize_ternary_with_config(&mut self, config: &QuantConfig) {
         self.bit_layers = Some(
             self.layers
@@ -426,7 +429,7 @@ impl Model {
     }
 
     pub fn is_ternary(&self) -> bool {
-        self.bit_layers.is_some()
+        self.is_quantized()
     }
 
     /// Tie word embeddings: copy the embedding weight to lm_head.
@@ -900,6 +903,11 @@ impl Model {
         if tokens.is_empty() {
             return;
         }
+
+        // Each generate call is an independent request: start from an empty
+        // KV cache so autoregressive decode does not continue from a prior
+        // prompt's positions.
+        self.clear_cache();
 
         #[cfg(feature = "gpu")]
         let gpu_ctx = self.gpu.clone();

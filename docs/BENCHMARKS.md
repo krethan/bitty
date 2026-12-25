@@ -13,6 +13,9 @@ cargo test --workspace
 # Decode / prefill quantized matmul microbenchmark
 cargo run --release -p bitllm-quantization --example decode_matmul_bench
 
+# End-to-end prefill + KV-cache decode (FP32 vs Q4 vs ternary)
+cargo run --release -p bitllm-runtime --example quantized_decode_bench
+
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 
@@ -141,6 +144,25 @@ on this machine; rerun the example for current hardware.
 
 Decode parallelizes across output columns when `m` is smaller than the thread
 pool; prefill parallelizes across input rows.
+
+## End-to-end quantized decode
+
+`quantized_decode_bench` measures prefill + autoregressive KV-cache decode on a
+synthetic 4-layer transformer (`hidden=256`, `heads=8`, `ff=512`, `vocab=1024`)
+so it runs without external weights. Embeddings, norms, and `lm_head` stay
+FP32, so total weight compression is below the raw packing ratios. Release
+run on a 4-thread CPU (`prefill=32`, `decode=64`):
+
+| Mode | Prefill tok/s | Decode tok/s | E2E tok/s | PPL | Weights MiB |
+|---|---|---|---|---|---|
+| FP32 | 11906.9 | 2337.0 | 3192.2 | 969.23 | 12.01 |
+| Q4 (gs=64, A8) | 2193.9 | 539.6 | 720.8 | 948.65 | 3.57 |
+| Ternary BitNet (gs=64, A8) | 3937.7 | 775.5 | 1059.0 | 911.29 | 2.95 |
+
+On this small shape the recently optimized FP32 GEMM is still faster than the
+packed kernels; the packed path's win is memory (Q4 3.36×, ternary 4.08× vs
+FP32 weights) and it remains the deploy format for larger checkpoints. Pass
+`--safetensors` / `--gguf` to score a real model.
 
 ## Weight memory (raw packing, activations remain FP32)
 

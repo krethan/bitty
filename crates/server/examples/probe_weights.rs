@@ -20,21 +20,14 @@ fn main() -> anyhow::Result<()> {
     let opts = if first.ends_with(".gguf") {
         ModelLoadOptions {
             gguf: Some(first),
-            safetensors: None,
-            config_json: None,
-            config: "tiny".to_string(),
-            quantize: None,
-            device: bitllm_tensor::Device::Cpu,
+            ..Default::default()
         }
     } else {
         let dir = PathBuf::from(first);
         ModelLoadOptions {
-            gguf: None,
             safetensors: Some(dir.join("model.safetensors").display().to_string()),
             config_json: Some(dir.join("config.json").display().to_string()),
-            config: "tiny".to_string(),
-            quantize: None,
-            device: bitllm_tensor::Device::Cpu,
+            ..Default::default()
         }
     };
     let loaded = load_model(&opts)?;

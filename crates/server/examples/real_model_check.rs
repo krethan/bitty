@@ -36,11 +36,8 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(gguf_path.exists(), "missing {}", gguf_path.display());
         ModelLoadOptions {
             gguf: Some(gguf_path.display().to_string()),
-            safetensors: None,
-            config_json: None,
-            config: "tiny".to_string(),
             quantize: quantize.clone(),
-            device: bitllm_tensor::Device::Cpu,
+            ..Default::default()
         }
     } else {
         let dir = dir.ok_or_else(|| {
@@ -57,12 +54,10 @@ fn main() -> anyhow::Result<()> {
             }
         }
         ModelLoadOptions {
-            gguf: None,
             safetensors: Some(safetensors.display().to_string()),
             config_json: Some(config_json.display().to_string()),
-            config: "tiny".to_string(),
             quantize: quantize.clone(),
-            device: bitllm_tensor::Device::Cpu,
+            ..Default::default()
         }
     };
 

@@ -367,6 +367,12 @@ async fn handle_swap_model(
         config_json: request.config_json.clone(),
         config: request.config.clone().unwrap_or_else(|| "tiny".to_string()),
         quantize: request.quantize.clone(),
+        quant_group_size: request.quant_group_size,
+        quant_a8: request.quant_a8,
+        quant_bitnet: request.quant_bitnet,
+        quant_zero_threshold: request.quant_zero_threshold,
+        quant_outlier_frac: request.quant_outlier_frac,
+        latent: request.latent.clone(),
         device: Device::Cpu,
     };
 

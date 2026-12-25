@@ -2,16 +2,77 @@
 
 use anyhow::Context;
 use bitllm_runtime::model::Model;
-use bitllm_runtime::{load_safetensors_weights, ModelConfig};
+use bitllm_runtime::{
+    apply_deploy_quantization, load_safetensors_weights, ModelConfig, QuantLoadSpec,
+};
+use std::path::Path;
 
 /// Sources and options for building a model.
+#[derive(Clone)]
 pub struct ModelLoadOptions {
     pub gguf: Option<String>,
     pub safetensors: Option<String>,
     pub config_json: Option<String>,
     pub config: String,
+    /// Scheme name: `"ternary"`, `"q4"`, or `"binary"`.
     pub quantize: Option<String>,
+    pub quant_group_size: Option<usize>,
+    /// `None` keeps the scheme default (A8 on for ternary/Q4).
+    pub quant_a8: Option<bool>,
+    pub quant_bitnet: bool,
+    pub quant_zero_threshold: Option<f32>,
+    pub quant_outlier_frac: Option<f64>,
+    /// Optional QAT latent checkpoint (`BITTYQAT1` / `QAT_SAVE_LATENT` format)
+    /// applied to FP32 projections before quantization.
+    pub latent: Option<String>,
     pub device: bitllm_tensor::Device,
+}
+
+impl Default for ModelLoadOptions {
+    fn default() -> Self {
+        Self {
+            gguf: None,
+            safetensors: None,
+            config_json: None,
+            config: "tiny".to_string(),
+            quantize: None,
+            quant_group_size: None,
+            quant_a8: None,
+            quant_bitnet: false,
+            quant_zero_threshold: None,
+            quant_outlier_frac: None,
+            latent: None,
+            device: bitllm_tensor::Device::Cpu,
+        }
+    }
+}
+
+impl ModelLoadOptions {
+    pub fn quant_spec(&self) -> anyhow::Result<Option<QuantLoadSpec>> {
+        match &self.quantize {
+            None => {
+                if self.quant_bitnet
+                    || self.quant_group_size.is_some()
+                    || self.quant_a8.is_some()
+                    || self.quant_zero_threshold.is_some()
+                    || self.quant_outlier_frac.is_some()
+                {
+                    anyhow::bail!(
+                        "quantization knobs (--quant-*) require --quantize ternary|q4|binary"
+                    );
+                }
+                Ok(None)
+            }
+            Some(scheme) => Ok(Some(QuantLoadSpec {
+                scheme: scheme.clone(),
+                group_size: self.quant_group_size,
+                a8: self.quant_a8,
+                bitnet: self.quant_bitnet,
+                zero_threshold: self.quant_zero_threshold,
+                outlier_frac: self.quant_outlier_frac,
+            })),
+        }
+    }
 }
 
 /// A loaded model plus the id/name resolved from its metadata.
@@ -19,6 +80,41 @@ pub struct LoadedModel {
     pub model: Model,
     pub name: String,
     pub source: String,
+}
+
+fn finish_load(mut model: Model, opts: &ModelLoadOptions) -> anyhow::Result<Model> {
+    let spec = opts.quant_spec()?;
+    apply_deploy_quantization(
+        &mut model,
+        spec.as_ref(),
+        opts.latent.as_deref().map(Path::new),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(spec) = spec.as_ref() {
+        log::info!(
+            "Quantized serving mode: scheme={} layers={} bitnet={} a8={:?} group_size={:?}",
+            spec.scheme,
+            model.bit_layers.as_ref().map(|l| l.len()).unwrap_or(0),
+            spec.bitnet,
+            spec.a8,
+            spec.group_size
+        );
+        anyhow::ensure!(
+            model.is_quantized(),
+            "quantized serving requested but bit_layers is empty"
+        );
+        anyhow::ensure!(
+            model.layers.is_empty(),
+            "FP32 layers still present after quantization"
+        );
+        anyhow::ensure!(
+            model.bit_layers.as_ref().unwrap().len() == model.config.num_layers,
+            "quantized layer count {} != config {}",
+            model.bit_layers.as_ref().unwrap().len(),
+            model.config.num_layers
+        );
+    }
+    Ok(model)
 }
 
 /// Load a model from a GGUF file, a SafeTensors file, or a built-in config.
@@ -42,6 +138,7 @@ pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
         );
         let mut model = Model::new(model_config.clone());
         load_gguf_weights(&mut model, &loader, opts.device, &model_config);
+        let model = finish_load(model, opts)?;
         Ok(LoadedModel {
             model,
             name,
@@ -88,8 +185,9 @@ pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
         );
 
         let mut model = Model::new(model_config.clone());
-        let stats =
-            load_safetensors_weights(&mut model, &loader, &model_config, opts.quantize.as_deref());
+        // Load FP32 first so latent restore and scheme-specific QuantConfig
+        // both see the original projections. Quantization happens in finish_load.
+        let stats = load_safetensors_weights(&mut model, &loader, &model_config, None);
         log::info!(
             "Loaded {} tensors, skipped {}",
             stats.loaded,
@@ -98,6 +196,7 @@ pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
         if !stats.skipped.is_empty() {
             log::debug!("Skipped tensors: {:?}", stats.skipped);
         }
+        let model = finish_load(model, opts)?;
         Ok(LoadedModel {
             model,
             name,
@@ -108,8 +207,9 @@ pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
             "small" => ModelConfig::llama_small(),
             _ => ModelConfig::tiny_test(),
         };
+        let model = finish_load(Model::new(model_config), opts)?;
         Ok(LoadedModel {
-            model: Model::new(model_config),
+            model,
             name: "bitllm-model".to_string(),
             source: format!("config:{}", opts.config),
         })

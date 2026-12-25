@@ -869,9 +869,20 @@ pub fn load_safetensors_weights(
         model.tie_embeddings();
     }
 
-    // After FP32 weights are loaded, pack linear layers into fused ternary kernels.
-    if quantize == Some("ternary") {
-        model.quantize_ternary();
+    // After FP32 weights are loaded, pack linear layers into fused kernels.
+    // `"ternary"` keeps the historical grouped-64 deploy path; `"q4"` and
+    // `"binary"` are accepted so CLI/server callers can pass the scheme name
+    // through unchanged. Richer knobs (BitNet, A8, group size, latent) go
+    // through [`crate::quant::apply_deploy_quantization`].
+    if let Some(scheme) = quantize {
+        match scheme {
+            "ternary" => model.quantize_ternary(),
+            "q4" | "int4" => model.quantize_q4(),
+            "binary" => model.quantize_binary(),
+            other => {
+                log::warn!("unknown quantize scheme '{other}', leaving FP32 weights in place");
+            }
+        }
     }
 
     stats

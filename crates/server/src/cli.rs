@@ -19,6 +19,7 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     Serve {
         #[arg(short, long, default_value = "127.0.0.1")]
@@ -45,9 +46,34 @@ pub enum Commands {
         #[arg(long)]
         config_json: Option<String>,
 
-        /// Optional on-load weight quantization: "ternary" (2-bit packed ternary)
+        /// Optional on-load weight quantization: "ternary", "q4", or "binary"
         #[arg(long)]
         quantize: Option<String>,
+
+        /// Per-group scale block along the reduction dim (default 64).
+        #[arg(long)]
+        quant_group_size: Option<usize>,
+
+        /// Disable per-token int8 activations (keep the exact f32 path).
+        #[arg(long)]
+        no_quant_a8: bool,
+
+        /// BitNet b1.58 ternary: mean-abs scale and zero threshold 0.5.
+        #[arg(long)]
+        quant_bitnet: bool,
+
+        /// Override the ternary/Q4 zero-state threshold.
+        #[arg(long)]
+        quant_zero_threshold: Option<f32>,
+
+        /// Fraction of largest-magnitude weights kept exact FP32.
+        #[arg(long)]
+        quant_outlier_frac: Option<f64>,
+
+        /// QAT latent checkpoint (`BITTYQAT1` / `QAT_SAVE_LATENT`) restored
+        /// onto FP32 projections before quantization.
+        #[arg(long)]
+        latent: Option<String>,
 
         #[arg(long, default_value_t = 0)]
         gpu: i32,
@@ -79,6 +105,12 @@ pub async fn run() -> anyhow::Result<()> {
             safetensors,
             config_json,
             quantize,
+            quant_group_size,
+            no_quant_a8,
+            quant_bitnet,
+            quant_zero_threshold,
+            quant_outlier_frac,
+            latent,
             gpu,
             queue_depth,
         } => {
@@ -103,6 +135,12 @@ pub async fn run() -> anyhow::Result<()> {
                 config_json,
                 config,
                 quantize,
+                quant_group_size,
+                quant_a8: if no_quant_a8 { Some(false) } else { None },
+                quant_bitnet,
+                quant_zero_threshold,
+                quant_outlier_frac,
+                latent,
                 device,
             };
             let loaded = load_model(&opts)?;
