@@ -12,6 +12,7 @@ cargo test --workspace
 
 # Decode / prefill quantized matmul microbenchmark
 cargo run --release -p bitllm-quantization --example decode_matmul_bench
+cargo run --release -p bitllm-quantization --example prefill_matmul_bench
 
 # End-to-end prefill + KV-cache decode (FP32 vs Q4 vs ternary)
 cargo run --release -p bitllm-runtime --example quantized_decode_bench
@@ -146,8 +147,29 @@ On 576×1536 and larger decode GEMVs the AVX2 packed kernels beat both the
 scalar LUT path and FP32. The 256-wide case is still FP32-bound: the working
 set fits in cache and the already-vectorized FP32 GEMV wins.
 
-Decode parallelizes across output columns when `m` is smaller than the thread
-pool; prefill parallelizes across input rows.
+Decode (`m = 1`) keeps the column kernels from the AVX2 decode work.
+Prefill (`m > 1`) uses the GEMM kernels below.
+
+## Prefill matmul microbenchmark
+
+Local run of `prefill_matmul_bench` (release, 4 Rayon threads, Intel Xeon
+AVX2+FMA). Times are milliseconds per iteration. Scalar is the same binary
+with `BITTY_FORCE_SCALAR=1`.
+
+| Kernel | Shape | FP32 | Scalar | AVX2 GEMM | vs scalar |
+|---|---|---|---|---|---|
+| ternary f32 grouped | 32×576×1536 | 0.635 | 1.741 | 0.693 | 2.51× |
+| Q4 f32 grouped | 32×576×1536 | 0.635 | 3.437 | 0.740 | 4.64× |
+| ternary f32 grouped | 32×1024×1024 | 0.672 | 2.333 | 0.876 | 2.66× |
+| Q4 f32 grouped | 32×1024×1024 | 0.672 | 4.491 | 1.092 | 4.11× |
+| ternary f32 grouped | 32×2048×2048 | 2.562 | 7.177 | 2.943 | 2.44× |
+| Q4 f32 grouped | 32×2048×2048 | 2.562 | 14.352 | 3.259 | 4.40× |
+| ternary f32 grouped | 64×2048×2048 | 4.241 | 16.169 | 7.369 | 2.19× |
+| Q4 f32 grouped | 64×2048×2048 | 4.241 | 29.172 | 7.602 | 3.84× |
+
+On these prefill tiles the AVX2 GEMM is well ahead of the scalar LUT path.
+FP32 GEMM is still faster on the cache-resident widths; packed Q4/ternary
+close the gap as `k` and `n` grow.
 
 ## End-to-end quantized decode
 
@@ -160,6 +182,33 @@ below the raw packing ratios.
 
 Release run on a 4-thread CPU. Small shape uses `prefill=32`, `decode=64`;
 larger shapes use `prefill=16`, `decode=32`.
+
+### Prefill before vs after GEMM (this VM)
+
+`quantized_decode_bench` on the same shapes as the decode tables. **Before**
+is `main` after the AVX2 decode kernels (prefill still ran those kernels once
+per row). **After** is the `m > 1` GEMM. Decode tok/s stays on the `m = 1`
+path.
+
+| Shape | Mode | Prefill before | Prefill after | Decode before | Decode after | Prefill vs FP32 after |
+|---|---|---|---|---|---|---|
+| small, prefill=32 | FP32 | 11463.3 | 11764.6 | 1992.8 | 2414.9 | 1.00× |
+| small | Q4 | 6194.8 | 5986.7 | 1253.4 | 1211.6 | 0.51× |
+| small | Ternary | 7107.9 | 5777.0 | 1217.5 | 1250.3 | 0.49× |
+| smollm2, prefill=16 | FP32 | 108.8 | 120.1 | 16.6 | 16.2 | 1.00× |
+| smollm2 | Q4 | 135.3 | 124.8 | 37.0 | 28.8 | 1.04× |
+| smollm2 | Ternary | 197.8 | 152.9 | 39.5 | 40.2 | 1.27× |
+| h1024, prefill=16 | FP32 | 191.0 | 157.6 | 18.2 | 16.9 | 1.00× |
+| h1024 | Q4 | 194.8 | 166.4 | 91.1 | 78.7 | 1.06× |
+| h1024 | Ternary | 197.7 | 219.2 | 112.5 | 96.8 | 1.39× |
+| h2048, prefill=16 | FP32 | 152.4 | 88.5 | 11.5 | 10.7 | 1.00× |
+| h2048 | Q4 | 76.0 | 77.7 | 35.3 | 41.0 | 0.88× |
+| h2048 | Ternary | 129.8 | 107.5 | 84.2 | 56.6 | 1.21× |
+
+Scalar prefill on the same binary (`BITTY_FORCE_SCALAR=1`) was 2228.5 / 4298.9
+tok/s (Q4 / ternary) on the small shape, 52.7 / 128.6 on SmolLM2, 64.9 / 147.9
+on h1024, and 41.9 / 58.4 on h2048. End-to-end tok/s on this 4-thread VM moves
+around between runs; the microbenchmark above is the stabler kernel comparison.
 
 ### Small (`hidden=256`)
 

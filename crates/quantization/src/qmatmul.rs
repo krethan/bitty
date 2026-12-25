@@ -139,7 +139,8 @@ fn apply_int8_outlier_correction_rows(
 }
 
 /// Decode (`m` smaller than the thread pool) splits each output row across
-/// cores. Prefill keeps the existing input-row parallelization.
+/// cores. Prefill (`m > 1`) uses the AVX2 GEMM kernels when available, which
+/// unpack each weight tile once and reuse it across a block of rows.
 #[inline]
 fn parallel_over_output_cols(m: usize, n: usize) -> bool {
     n > 1 && m < rayon::current_num_threads()
@@ -271,6 +272,10 @@ pub fn fused_ternary_matmul(
     n: usize,
 ) {
     if simd::avx2_enabled() {
+        if m > 1 && simd::ternary_f32_gemm(input, weight, out, m, k, n) {
+            apply_outlier_correction(out, input, weight, m, k, n, None, None);
+            return;
+        }
         parallel_matmul_rows_simd(input, out, m, k, n, |in_row, out_chunk, j0, j1| {
             let handled = simd::ternary_f32_cols(in_row, weight, out_chunk, j0, j1, k, n);
             debug_assert!(handled);
@@ -923,6 +928,23 @@ fn fused_ternary_int8_matmul_avx2(
     k: usize,
     n: usize,
 ) {
+    if m > 1 {
+        let mut act_scales = Vec::with_capacity(m);
+        let mut xq = vec![0i32; m * k];
+        for i in 0..m {
+            let in_row = &input[i * k..i * k + k];
+            let (act_scale, inv_scale) = token_int8_scales(in_row);
+            act_scales.push(act_scale);
+            for t in 0..k {
+                xq[i * k + t] = (in_row[t] * inv_scale).round().clamp(-127.0, 127.0) as i32;
+            }
+        }
+        let handled = simd::ternary_i8_gemm(&xq, &act_scales, weight, out, m, k, n);
+        debug_assert!(handled);
+        apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
+        return;
+    }
+
     if parallel_over_output_cols(m, n) {
         let chunk = output_col_chunk_len_simd(n);
         for i in 0..m {
@@ -1980,6 +2002,10 @@ pub fn fused_q4_matmul(
         weight.config.scheme
     );
     if simd::avx2_enabled() {
+        if m > 1 && simd::q4_f32_gemm(input, weight, out, m, k, n) {
+            apply_outlier_correction(out, input, weight, m, k, n, None, None);
+            return;
+        }
         parallel_matmul_rows_simd(input, out, m, k, n, |in_row, out_chunk, j0, j1| {
             let handled = simd::q4_f32_cols(in_row, weight, out_chunk, j0, j1, k, n);
             debug_assert!(handled);
@@ -2232,7 +2258,10 @@ fn fused_q4_int8_matmul_avx2(
         }
     }
 
-    if parallel_over_output_cols(m, n) {
+    if m > 1 {
+        let handled = simd::q4_i8_gemm(&input_q, &act_scales, weight, out, m, k, n);
+        debug_assert!(handled);
+    } else if parallel_over_output_cols(m, n) {
         let chunk = output_col_chunk_len_simd(n);
         for i in 0..m {
             let xq = &input_q[i * k..i * k + k];

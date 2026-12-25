@@ -495,6 +495,48 @@ mod tests {
         }
     }
 
+    fn fill_linear_pattern(linear: &mut Linear, seed: u32) {
+        let n = linear.weight.num_elements();
+        let data: Vec<f32> = (0..n)
+            .map(|i| {
+                let x = ((i as u32).wrapping_mul(1664525).wrapping_add(seed) % 10000) as f32;
+                (x / 10000.0 - 0.5) * 0.2
+            })
+            .collect();
+        linear.weight = Tensor::from_slice(&data, linear.weight.shape());
+        if let Some(bias) = linear.bias.as_mut() {
+            let b: Vec<f32> = (0..bias.num_elements())
+                .map(|i| {
+                    let x =
+                        ((i as u32).wrapping_mul(1664525).wrapping_add(seed + 17) % 10000) as f32;
+                    (x / 10000.0 - 0.5) * 0.05
+                })
+                .collect();
+            *bias = Tensor::from_slice(&b, bias.shape());
+        }
+    }
+
+    fn fill_layer_pattern(layer: &mut TransformerLayer) {
+        fill_linear_pattern(&mut layer.attention.q_proj, 11);
+        fill_linear_pattern(&mut layer.attention.k_proj, 13);
+        fill_linear_pattern(&mut layer.attention.v_proj, 17);
+        fill_linear_pattern(&mut layer.attention.o_proj, 19);
+        if let Some(q) = layer.attention.q_norm.as_mut() {
+            randomize_norm(q);
+        }
+        if let Some(k) = layer.attention.k_norm.as_mut() {
+            randomize_norm(k);
+        }
+        fill_linear_pattern(&mut layer.ffn_up, 23);
+        fill_linear_pattern(&mut layer.ffn_gate, 29);
+        fill_linear_pattern(&mut layer.ffn_down, 31);
+        randomize_norm(&mut layer.attn_norm);
+        randomize_norm(&mut layer.ffn_norm);
+        if let Some(post) = layer.post_ffn_norm.as_mut() {
+            randomize_norm(post);
+        }
+    }
+
     fn randomize_layer(layer: &mut TransformerLayer) {
         randomize_linear(&mut layer.attention.q_proj);
         randomize_linear(&mut layer.attention.k_proj);
@@ -555,7 +597,7 @@ mod tests {
 
     fn assert_quantized_matches_fp32(config: ModelConfig, label: &str) {
         let mut fp32 = TransformerLayer::new_dummy(&config);
-        randomize_layer(&mut fp32);
+        fill_layer_pattern(&mut fp32);
         let quant = QuantConfig::ternary().without_a8();
         let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
         let reference = fp32_from_dequant(&bit, &fp32);
@@ -685,14 +727,23 @@ mod tests {
         assert_quantized_matches_fp32(gelu.clone(), "plain GELU / GPT-2");
 
         let mut gpt2 = TransformerLayer::new_dummy(&gelu);
-        randomize_layer(&mut gpt2);
+        fill_layer_pattern(&mut gpt2);
         let hidden = gelu.hidden_size;
-        gpt2.attention.q_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
-        gpt2.attention.k_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
-        gpt2.attention.v_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
-        gpt2.attention.o_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
-        gpt2.ffn_up.bias = Some(Tensor::random(&[gelu.ff_dim()], DType::F32));
-        gpt2.ffn_down.bias = Some(Tensor::random(&[hidden], DType::F32));
+        fill_linear_pattern(&mut gpt2.attention.q_proj, 41);
+        fill_linear_pattern(&mut gpt2.attention.k_proj, 43);
+        fill_linear_pattern(&mut gpt2.attention.v_proj, 47);
+        fill_linear_pattern(&mut gpt2.attention.o_proj, 53);
+        fill_linear_pattern(&mut gpt2.ffn_up, 59);
+        fill_linear_pattern(&mut gpt2.ffn_down, 61);
+        gpt2.attention.q_proj.bias = Some(Tensor::from_slice(&vec![0.01f32; hidden], &[hidden]));
+        gpt2.attention.k_proj.bias = Some(Tensor::from_slice(&vec![-0.02f32; hidden], &[hidden]));
+        gpt2.attention.v_proj.bias = Some(Tensor::from_slice(&vec![0.015f32; hidden], &[hidden]));
+        gpt2.attention.o_proj.bias = Some(Tensor::from_slice(&vec![-0.01f32; hidden], &[hidden]));
+        gpt2.ffn_up.bias = Some(Tensor::from_slice(
+            &vec![0.02f32; gelu.ff_dim()],
+            &[gelu.ff_dim()],
+        ));
+        gpt2.ffn_down.bias = Some(Tensor::from_slice(&vec![-0.015f32; hidden], &[hidden]));
         let quant = QuantConfig::ternary().without_a8();
         let bit = BitTransformerLayer::from_fp32_layer_q(&gpt2, &quant);
         let reference = fp32_from_dequant(&bit, &gpt2);
@@ -717,7 +768,7 @@ mod tests {
             ..ModelConfig::tiny_test()
         };
         let mut fp32 = TransformerLayer::new_dummy(&config);
-        randomize_layer(&mut fp32);
+        fill_layer_pattern(&mut fp32);
         let quant = QuantConfig::q4_grouped(8).without_a8();
         let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
         assert!(bit.post_ffn_norm.is_some());
@@ -736,7 +787,7 @@ mod tests {
     fn test_quantized_layer_applies_projection_bias() {
         let hidden = ModelConfig::tiny_test().hidden_size;
         let mut fp32 = TransformerLayer::new_dummy(&ModelConfig::tiny_test());
-        randomize_layer(&mut fp32);
+        fill_layer_pattern(&mut fp32);
         let bias = |n: usize| {
             let data: Vec<f32> = (0..n).map(|i| 0.05 * ((i % 7) as f32 - 3.0)).collect();
             Tensor::from_slice(&data, &[n])

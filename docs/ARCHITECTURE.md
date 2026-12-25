@@ -106,11 +106,13 @@ is computed **excluding** those outliers.
 Kernels operate on the packed bytes directly:
 
 - **Ternary / Q4 AVX2**: on x86_64 with AVX2+FMA, decode SIMD-scans consecutive
-  output columns. `vpshufb` unpacks 32 packed bytes at a time (ternary 2-bit
-  fields or Q4 nibbles) into `{-1,0,+1}` / `[-7,7]` lanes, then FMA (f32) or
-  i32 MAC (A8) accumulates against a broadcast activation. Runtime detection
-  (`is_x86_feature_detected!("avx2")` and `fma`) falls back to the scalar
-  kernels. `BITTY_FORCE_SCALAR=1` keeps the scalar path.
+  output columns. `vpshufb` unpacks packed bytes (ternary 2-bit fields or Q4
+  nibbles) into `{-1,0,+1}` / `[-7,7]` lanes, then FMA (f32) or i32 MAC (A8)
+  accumulates against a broadcast activation. Prefill (`m > 1`) unpacks each
+  8-column weight panel once and reuses it across up to 8 activation rows,
+  keeping the panel accumulators in registers for the `k` range. Runtime
+  detection (`is_x86_feature_detected!("avx2")` and `fma`) falls back to the
+  scalar kernels. `BITTY_FORCE_SCALAR=1` keeps the scalar path.
 - **Ternary / binary scalar**: for each group of 4 ternary weights (one packed
   byte) a 256-entry LUT maps the raw byte to the partial dot product with the
   matching input quad. The int8-activation path uses the same LUT with i32
@@ -119,12 +121,13 @@ Kernels operate on the packed bytes directly:
   weight row sequentially.
 - **Binary**: XNOR+popcount over 1-bit packed signs.
 
-Decode (`m` smaller than the Rayon pool) parallelizes **across output
-columns**. Prefill (`m` at least the thread count) parallelizes across input
-rows. Reproduce the decode microbenchmark with:
+Decode (`m = 1`) keeps the PR #8 column kernels and parallelizes **across
+output columns**. Prefill (`m > 1`) uses the AVX2 GEMM kernels and splits
+32-column tiles across the Rayon pool. Reproduce the microbenchmarks with:
 
 ```bash
 cargo run --release -p bitllm-quantization --example decode_matmul_bench
+cargo run --release -p bitllm-quantization --example prefill_matmul_bench
 ```
 
 ## Runtime crate (`bitllm-runtime`)

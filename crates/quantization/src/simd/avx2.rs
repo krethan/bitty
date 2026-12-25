@@ -96,7 +96,7 @@ pub(crate) fn q4_i8_cols(
 }
 
 #[inline]
-fn ternary_scale_mode(weight: &QuantizedTensor, n: usize) -> ScaleMode {
+pub(super) fn ternary_scale_mode(weight: &QuantizedTensor, n: usize) -> ScaleMode {
     if weight.config.group_size > 0 {
         ScaleMode::Grouped
     } else if weight.scales.len() == n {
@@ -107,7 +107,7 @@ fn ternary_scale_mode(weight: &QuantizedTensor, n: usize) -> ScaleMode {
 }
 
 #[derive(Clone, Copy)]
-enum ScaleMode {
+pub(super) enum ScaleMode {
     Single,
     PerNeuron,
     Grouped,
@@ -577,14 +577,14 @@ unsafe fn q4_i8_range(
 
 /// 2-bit ternary → i8 LUT, duplicated across both AVX2 lanes for `vpshufb`.
 #[target_feature(enable = "avx2")]
-unsafe fn tern_lut() -> __m256i {
+pub(super) unsafe fn tern_lut() -> __m256i {
     let lane = _mm_setr_epi8(-1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     _mm256_broadcastsi128_si256(lane)
 }
 
 /// Q4 nibble → i8 LUT (`0..7`, then `0,-1,..,-7`).
 #[target_feature(enable = "avx2")]
-unsafe fn q4_lut() -> __m256i {
+pub(super) unsafe fn q4_lut() -> __m256i {
     let lane = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 0, -1, -2, -3, -4, -5, -6, -7);
     _mm256_broadcastsi128_si256(lane)
 }
@@ -594,7 +594,7 @@ unsafe fn q4_lut() -> __m256i {
 /// `_mm256_srli_epi16` can leak bits from the neighboring byte, but the
 /// subsequent `and 0x03` keeps only the two bits that belong to this byte.
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_ternary_32(bytes: __m256i, pos: u32, lut: __m256i) -> __m256i {
+pub(super) unsafe fn unpack_ternary_32(bytes: __m256i, pos: u32, lut: __m256i) -> __m256i {
     let shifted = match pos {
         0 => bytes,
         1 => _mm256_srli_epi16(bytes, 2),
@@ -606,13 +606,13 @@ unsafe fn unpack_ternary_32(bytes: __m256i, pos: u32, lut: __m256i) -> __m256i {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_q4_lo_32(bytes: __m256i, lut: __m256i) -> __m256i {
+pub(super) unsafe fn unpack_q4_lo_32(bytes: __m256i, lut: __m256i) -> __m256i {
     let idx = _mm256_and_si256(bytes, _mm256_set1_epi8(0x0F));
     _mm256_shuffle_epi8(lut, idx)
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_q4_hi_32(bytes: __m256i, lut: __m256i) -> __m256i {
+pub(super) unsafe fn unpack_q4_hi_32(bytes: __m256i, lut: __m256i) -> __m256i {
     let shifted = _mm256_srli_epi16(bytes, 4);
     let idx = _mm256_and_si256(shifted, _mm256_set1_epi8(0x0F));
     _mm256_shuffle_epi8(lut, idx)
@@ -766,3 +766,7 @@ unsafe fn i8x8_mac_i32(acc: *mut i32, w: __m256i, x: i32) {
         _mm256_add_epi32(a, _mm256_mullo_epi32(wi, _mm256_set1_epi32(x))),
     );
 }
+
+mod gemm;
+
+pub(crate) use gemm::{q4_f32_gemm, q4_i8_gemm, ternary_f32_gemm, ternary_i8_gemm};

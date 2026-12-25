@@ -1,9 +1,10 @@
-//! SIMD quantized decode kernels.
+//! SIMD quantized decode and prefill kernels.
 //!
 //! On x86_64, AVX2+FMA implementations unpack chunk-major ternary/Q4 weights
 //! across consecutive output columns and accumulate with vector FMAs (f32) or
-//! integer MACs (A8). Other targets, and CPUs without AVX2+FMA, keep the
-//! scalar LUT kernels in [`crate::qmatmul`].
+//! integer MACs (A8). Multi-token prefill (`m > 1`) unpacks each weight panel
+//! once and reuses it across a block of activation rows. Other targets, and
+//! CPUs without AVX2+FMA, keep the scalar LUT kernels in [`crate::qmatmul`].
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -85,7 +86,10 @@ pub(crate) fn q4_from_nibble(v: u8) -> i32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use avx2::{q4_f32_cols, q4_i8_cols, ternary_f32_cols, ternary_i8_cols};
+pub(crate) use avx2::{
+    q4_f32_cols, q4_f32_gemm, q4_i8_cols, q4_i8_gemm, ternary_f32_cols, ternary_f32_gemm,
+    ternary_i8_cols, ternary_i8_gemm,
+};
 
 /// Column-range ternary f32 kernel. Returns `false` when AVX2 is unavailable
 /// so the caller can run the scalar path.
@@ -144,6 +148,60 @@ pub(crate) fn q4_i8_cols(
     _out_chunk: &mut [f32],
     _j_start: usize,
     _j_end: usize,
+    _k: usize,
+    _n: usize,
+) -> bool {
+    false
+}
+
+/// Multi-row ternary f32 GEMM.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn ternary_f32_gemm(
+    _input: &[f32],
+    _weight: &crate::scheme::QuantizedTensor,
+    _out: &mut [f32],
+    _m: usize,
+    _k: usize,
+    _n: usize,
+) -> bool {
+    false
+}
+
+/// Multi-row ternary A8 GEMM.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn ternary_i8_gemm(
+    _xq: &[i32],
+    _act_scales: &[f32],
+    _weight: &crate::scheme::QuantizedTensor,
+    _out: &mut [f32],
+    _m: usize,
+    _k: usize,
+    _n: usize,
+) -> bool {
+    false
+}
+
+/// Multi-row Q4 f32 GEMM.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn q4_f32_gemm(
+    _input: &[f32],
+    _weight: &crate::scheme::QuantizedTensor,
+    _out: &mut [f32],
+    _m: usize,
+    _k: usize,
+    _n: usize,
+) -> bool {
+    false
+}
+
+/// Multi-row Q4 A8 GEMM.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn q4_i8_gemm(
+    _xq: &[i32],
+    _act_inv_scales: &[f32],
+    _weight: &crate::scheme::QuantizedTensor,
+    _out: &mut [f32],
+    _m: usize,
     _k: usize,
     _n: usize,
 ) -> bool {
@@ -263,6 +321,13 @@ mod tests {
             (2, 17, 19),
             (3, 48, 40),
             (4, 65, 7),
+            (5, 9, 11),
+            (7, 13, 15),
+            (8, 31, 33),
+            (13, 17, 19),
+            (17, 33, 7),
+            (33, 8, 9),
+            (64, 65, 63),
         ];
         for &(m, k, n) in &shapes {
             let w = Tensor::from_slice(&patterned(n * k, 11, 2.0), &[n, k]);
@@ -301,23 +366,20 @@ mod tests {
         if !cpu_has_avx2_fma() {
             return;
         }
-        let m = 1;
         let k = 67;
         let n = 35;
         let w = Tensor::from_slice(&patterned(n * k, 3, 3.0), &[n, k]);
-        let input = patterned(m * k, 5, 2.0);
-
         let bitnet =
             quantize_ternary_with_config(&w, &QuantConfig::ternary_bitnet_grouped(16).without_a8());
-        for a8 in [false, true] {
-            let (s, v) = run_pair(&input, &bitnet, m, k, n, a8, false);
-            assert_close(&s, &v, a8, &format!("bitnet a8={a8}"));
-        }
-
         let per = quantize_per_neuron_with_threshold(&w, 0.0, 0.0);
-        for a8 in [false, true] {
-            let (s, v) = run_pair(&input, &per, m, k, n, a8, false);
-            assert_close(&s, &v, a8, &format!("per-neuron a8={a8}"));
+        for m in [1usize, 2, 5, 8, 13, 17] {
+            let input = patterned(m * k, 5, 2.0);
+            for a8 in [false, true] {
+                let (s, v) = run_pair(&input, &bitnet, m, k, n, a8, false);
+                assert_close(&s, &v, a8, &format!("bitnet m={m} a8={a8}"));
+                let (s, v) = run_pair(&input, &per, m, k, n, a8, false);
+                assert_close(&s, &v, a8, &format!("per-neuron m={m} a8={a8}"));
+            }
         }
     }
 
@@ -326,7 +388,7 @@ mod tests {
         if !cpu_has_avx2_fma() {
             return;
         }
-        let m = 2;
+        let m = 7;
         let k = 24;
         let n = 18;
         let mut weights = vec![0.0f32; n * k];
@@ -368,20 +430,21 @@ mod tests {
         if !cpu_has_avx2_fma() {
             return;
         }
-        let m = 1;
         let k = 32;
         let n = 16;
         let w = Tensor::from_slice(&patterned(n * k, 1, 1.0), &[n, k]);
-        let input = vec![0.0f32; m * k];
         let tern = quantize_ternary_with_config(&w, &QuantConfig::ternary_grouped(8));
         let q4 = quantize_q4_grouped(&w, 8);
-        for a8 in [false, true] {
-            let (s, v) = run_pair(&input, &tern, m, k, n, a8, false);
-            assert_close(&s, &v, a8, "zero ternary");
-            assert!(v.iter().all(|x| *x == 0.0));
-            let (s, v) = run_pair(&input, &q4, m, k, n, a8, true);
-            assert_close(&s, &v, a8, "zero q4");
-            assert!(v.iter().all(|x| *x == 0.0));
+        for m in [1usize, 4, 13] {
+            let input = vec![0.0f32; m * k];
+            for a8 in [false, true] {
+                let (s, v) = run_pair(&input, &tern, m, k, n, a8, false);
+                assert_close(&s, &v, a8, &format!("zero ternary m={m}"));
+                assert!(v.iter().all(|x| *x == 0.0));
+                let (s, v) = run_pair(&input, &q4, m, k, n, a8, true);
+                assert_close(&s, &v, a8, &format!("zero q4 m={m}"));
+                assert!(v.iter().all(|x| *x == 0.0));
+            }
         }
     }
 }
