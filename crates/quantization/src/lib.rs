@@ -6,11 +6,15 @@ pub mod ternary;
 pub use q4::{q4_dequantize, q4_encode, quantize_q4_grouped};
 pub use qmatmul::{
     fused_binary_matmul, fused_q4_int8_matmul, fused_q4_matmul, fused_ternary_int8_matmul,
-    fused_ternary_matmul, fused_ternary_matmul_direct, fused_ternary_matmul_gather, quantize_binary,
+    fused_ternary_matmul, fused_ternary_matmul_direct, fused_ternary_matmul_gather,
+    quantize_binary,
 };
-pub use scheme::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor};
+pub use scheme::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor, ScaleMode};
 pub use ternary::{
-    binary_dequantize, binary_quantize, binary_quantize_per_neuron,
-    quantize_grouped_with_outliers, quantize_per_neuron_with_threshold, quantize_with_outliers,
-    quantize_with_outliers_and_threshold, ternary_dequantize, ternary_quantize,
+    binary_dequantize, binary_quantize, binary_quantize_per_neuron, quantize_grouped_with_outliers,
+    quantize_grouped_with_outliers_and_threshold,
+    quantize_grouped_with_outliers_threshold_and_scale, quantize_per_neuron_with_threshold,
+    quantize_per_neuron_with_threshold_and_scale, quantize_ternary_with_config,
+    quantize_with_outliers, quantize_with_outliers_and_threshold, ternary_dequantize,
+    ternary_quantize,
 };

@@ -89,6 +89,51 @@ pub enum SelectMetric {
     Hybrid { mse_ratio: f32 },
 }
 
+/// Optimizer used to update latent FP32 weights during STE-QAT.
+///
+/// Plain [`Optimizer::Sgd`] is the historical default (kept so existing
+/// recipes and tests keep their learning-rate semantics). [`Optimizer::Adam`]
+/// is the recommended choice for ternary QAT: STE gradients are noisy and
+/// poorly scaled across projections, and Adam's per-parameter second moment
+/// substantially improves convergence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Optimizer {
+    /// `w ← w − lr · g`
+    Sgd,
+    /// Classical momentum: `v ← μ v + g`, `w ← w − lr · v`.
+    Momentum { momentum: f32 },
+    /// Adam with bias correction.
+    Adam { beta1: f32, beta2: f32, eps: f32 },
+    /// AdamW: Adam plus decoupled weight decay.
+    AdamW {
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+    },
+}
+
+impl Optimizer {
+    /// Adam with the standard defaults (`β1=0.9`, `β2=0.999`, `ε=1e-8`).
+    pub fn adam() -> Self {
+        Self::Adam {
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+        }
+    }
+
+    /// AdamW with the standard Adam defaults and the given decay.
+    pub fn adamw(weight_decay: f32) -> Self {
+        Self::AdamW {
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay,
+        }
+    }
+}
+
 /// Hyperparameters for end-to-end STE-QAT. The quantization config also
 /// selects the deployment format used by [`QATModel::deploy`].
 #[derive(Debug, Clone)]
@@ -157,6 +202,9 @@ pub struct QATConfig {
     /// Which projections to train. If empty, all projections are trained.
     /// For ablation studies: specify subset like ["q", "v", "up", "gate"].
     pub train_projections: Vec<String>,
+    /// Latent-weight optimizer. Defaults to [`Optimizer::Sgd`] for backward
+    /// compatibility; ternary QAT should select [`Optimizer::adam`].
+    pub optimizer: Optimizer,
 }
 
 impl Default for QATConfig {
@@ -181,6 +229,7 @@ impl Default for QATConfig {
             patience: 10,
             min_delta: 1e-4,
             train_projections: Vec::new(), // Empty means train all projections
+            optimizer: Optimizer::Sgd,
         }
     }
 }
@@ -297,6 +346,11 @@ impl QATConfig {
 
     pub fn with_train_projections(mut self, projections: Vec<String>) -> Self {
         self.train_projections = projections;
+        self
+    }
+
+    pub fn with_optimizer(mut self, optimizer: Optimizer) -> Self {
+        self.optimizer = optimizer;
         self
     }
 
@@ -1341,6 +1395,87 @@ fn apply_grad(weight: &mut Tensor, grad: &[f32], lr: f32, clip: Option<f32>) {
     }
 }
 
+/// Per-parameter optimizer buffers for one projection.
+struct OptState {
+    m: Vec<f32>,
+    v: Vec<f32>,
+}
+
+impl OptState {
+    fn new(n: usize) -> Self {
+        Self {
+            m: vec![0.0; n],
+            v: vec![0.0; n],
+        }
+    }
+}
+
+/// Apply one optimizer step to a latent weight tensor.
+///
+/// `grad` is the **sum** of per-window STE gradients. `grad_factor` is
+/// `inv_n * grad_scale`, so `g_i * grad_factor` is the averaged (and possibly
+/// clipped) gradient. SGD keeps the historical `w -= (lr * grad_factor) * g`
+/// form. Adam / AdamW / momentum consume the averaged gradient so their
+/// moment estimates are independent of the window count.
+#[allow(clippy::too_many_arguments)]
+fn apply_optimizer(
+    weight: &mut Tensor,
+    grad: &[f32],
+    lr: f32,
+    clip: Option<f32>,
+    optimizer: Optimizer,
+    state: &mut OptState,
+    step: i32,
+    grad_factor: f32,
+) {
+    match optimizer {
+        Optimizer::Sgd => apply_grad(weight, grad, lr * grad_factor, clip),
+        Optimizer::Momentum { momentum } => {
+            let ws = weight.as_f32_slice_mut();
+            debug_assert_eq!(ws.len(), grad.len());
+            debug_assert_eq!(state.v.len(), grad.len());
+            for i in 0..ws.len() {
+                let g = grad[i] * grad_factor;
+                state.v[i] = momentum * state.v[i] + g;
+                ws[i] -= lr * state.v[i];
+                if let Some(c) = clip {
+                    ws[i] = ws[i].clamp(-c, c);
+                }
+            }
+        }
+        Optimizer::Adam { beta1, beta2, eps }
+        | Optimizer::AdamW {
+            beta1, beta2, eps, ..
+        } => {
+            let decay = match optimizer {
+                Optimizer::AdamW { weight_decay, .. } => weight_decay,
+                _ => 0.0,
+            };
+            let ws = weight.as_f32_slice_mut();
+            debug_assert_eq!(ws.len(), grad.len());
+            debug_assert_eq!(state.m.len(), grad.len());
+            debug_assert_eq!(state.v.len(), grad.len());
+            let t = step.max(1) as f32;
+            let bc1 = 1.0 - beta1.powf(t);
+            let bc2 = 1.0 - beta2.powf(t);
+            for i in 0..ws.len() {
+                if decay != 0.0 {
+                    ws[i] -= lr * decay * ws[i];
+                }
+                let g = grad[i] * grad_factor;
+                state.m[i] = beta1 * state.m[i] + (1.0 - beta1) * g;
+                state.v[i] = beta2 * state.v[i] + (1.0 - beta2) * g * g;
+                let m_hat = state.m[i] / bc1.max(1e-12);
+                let v_hat = state.v[i] / bc2.max(1e-12);
+                ws[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+                if let Some(c) = clip {
+                    ws[i] = ws[i].clamp(-c, c);
+                }
+            }
+        }
+    }
+}
+
 /// Forward the quantized student on the eval window and compute both the logit
 /// MSE vs the frozen FP32 teacher AND the top-1 argmax agreement (fraction of
 /// positions where the quantized model's argmax matches the teacher). The
@@ -1459,6 +1594,23 @@ impl QATModel {
         let mut best_eval_mse = f32::MAX;
         let mut best_eval_top1 = 0.0f64;
         let mut patience_counter = 0usize;
+        // One moment buffer per projection (q,k,v,o,up,gate,down) per layer.
+        let mut opt_state: Vec<[OptState; 7]> = self
+            .model
+            .layers
+            .iter()
+            .map(|l| {
+                [
+                    OptState::new(l.attention.q_proj.weight.num_elements()),
+                    OptState::new(l.attention.k_proj.weight.num_elements()),
+                    OptState::new(l.attention.v_proj.weight.num_elements()),
+                    OptState::new(l.attention.o_proj.weight.num_elements()),
+                    OptState::new(l.ffn_up.weight.num_elements()),
+                    OptState::new(l.ffn_gate.weight.num_elements()),
+                    OptState::new(l.ffn_down.weight.num_elements()),
+                ]
+            })
+            .collect();
         // Best-eval checkpoint: deep snapshot of the model taken whenever the
         // selection metric improves, so early stopping restores the best
         // weights instead of returning 200+ steps of post-peak degradation.
@@ -1559,63 +1711,93 @@ impl QATModel {
                 1.0
             };
 
-            let lr = effective_lr * inv_n * grad_scale;
+            let grad_factor = inv_n * grad_scale;
+            let opt_step = (step + 1) as i32;
             for (i, layer) in self.model.layers.iter_mut().enumerate() {
                 let lp = &layers[i];
+                let st = &mut opt_state[i];
                 if self.config.should_train_projection("q") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.attention.q_proj.weight,
                         &lp.q.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[0],
+                        opt_step,
+                        grad_factor,
                     );
                 }
                 if self.config.should_train_projection("k") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.attention.k_proj.weight,
                         &lp.k.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[1],
+                        opt_step,
+                        grad_factor,
                     );
                 }
                 if self.config.should_train_projection("v") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.attention.v_proj.weight,
                         &lp.v.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[2],
+                        opt_step,
+                        grad_factor,
                     );
                 }
                 if self.config.should_train_projection("o") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.attention.o_proj.weight,
                         &lp.o.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[3],
+                        opt_step,
+                        grad_factor,
                     );
                 }
                 if self.config.should_train_projection("up") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.ffn_up.weight,
                         &lp.up.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[4],
+                        opt_step,
+                        grad_factor,
                     );
                 }
                 if self.config.should_train_projection("gate") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.ffn_gate.weight,
                         &lp.gate.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[5],
+                        opt_step,
+                        grad_factor,
                     );
                 }
                 if self.config.should_train_projection("down") {
-                    apply_grad(
+                    apply_optimizer(
                         &mut layer.ffn_down.weight,
                         &lp.down.grad,
-                        lr,
+                        effective_lr,
                         self.config.weight_clip,
+                        self.config.optimizer,
+                        &mut st[6],
+                        opt_step,
+                        grad_factor,
                     );
                 }
             }
@@ -2841,6 +3023,208 @@ mod tests {
             "hybrid(1.0) must restore a checkpoint near the run's best MSE: restored={} best_seen={}",
             restored_mse,
             best_seen
+        );
+    }
+
+    fn ternary_code_counts(model: &Model) -> (usize, usize, usize) {
+        let mut neg = 0usize;
+        let mut zero = 0usize;
+        let mut pos = 0usize;
+        let layers = model
+            .bit_layers
+            .as_ref()
+            .expect("deployed model must have bit layers");
+        for layer in layers {
+            for lin in [
+                &layer.attention.q_proj,
+                &layer.attention.k_proj,
+                &layer.attention.v_proj,
+                &layer.attention.o_proj,
+                &layer.ffn_up,
+                &layer.ffn_gate,
+                &layer.ffn_down,
+            ] {
+                let recon = ternary_dequantize(&lin.weight_q);
+                for i in 0..recon.num_elements() {
+                    let v = recon.get_flat_f32(i);
+                    if v > 0.0 {
+                        pos += 1;
+                    } else if v < 0.0 {
+                        neg += 1;
+                    } else {
+                        zero += 1;
+                    }
+                }
+            }
+        }
+        (neg, zero, pos)
+    }
+
+    fn deployed_mse(model: &mut Model, window: &[u32], teacher: &Tensor) -> f32 {
+        model.clear_cache();
+        let logits = model.forward(window);
+        mean_sq_error(&logits, teacher)
+    }
+
+    #[test]
+    fn student_graph_matches_deployed_bitnet_grouped() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let window: Vec<u32> = (0..16)
+            .map(|i| ((i * 11) % config.vocab_size) as u32)
+            .collect();
+        let quant = QuantConfig::ternary_bitnet_grouped(8).without_a8();
+
+        let mut deployed = random_model(&config, 21);
+        deployed.quantize_ternary_with_config(&quant);
+        deployed.clear_cache();
+        let deployed_logits = deployed.forward(&window);
+
+        let model = random_model(&config, 21);
+        let layers = build_layers(&model, &quant, false);
+        let graph_logits = student_forward(&model, &layers, &window);
+
+        let mse = mean_sq_error(&graph_logits, &deployed_logits);
+        assert!(
+            mse < 1e-6,
+            "BitNet grouped student graph must match deploy: mse {mse:.3e}"
+        );
+
+        // Backward Jacobian uses the same dequantized weights: they must
+        // contain genuine zeros under the BitNet threshold.
+        let zeros = layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    &l.q.dequant,
+                    &l.k.dequant,
+                    &l.v.dequant,
+                    &l.o.dequant,
+                    &l.up.dequant,
+                    &l.gate.dequant,
+                    &l.down.dequant,
+                ]
+            })
+            .flat_map(|t| t.as_f32_slice().iter().copied())
+            .filter(|v| *v == 0.0)
+            .count();
+        assert!(
+            zeros > 0,
+            "BitNet grouped dequant must emit the ternary zero state"
+        );
+    }
+
+    #[test]
+    fn adam_step_matches_hand_computation() {
+        // One Adam step on a 2-vector with known moments.
+        let mut w = Tensor::from_slice(&[1.0f32, -2.0], &[2]);
+        let grad = [0.5f32, -0.25];
+        let mut state = OptState::new(2);
+        apply_optimizer(
+            &mut w,
+            &grad,
+            0.1,
+            None,
+            Optimizer::adam(),
+            &mut state,
+            1,
+            1.0,
+        );
+        // t=1, β1=0.9, β2=0.999
+        // m = 0.1 * g, v = 0.001 * g^2
+        // m_hat = g, v_hat = g^2  → update = lr * g / (|g| + eps) = ±lr
+        let ws = w.as_f32_slice();
+        assert!((ws[0] - (1.0 - 0.1)).abs() < 1e-5, "got {}", ws[0]);
+        assert!((ws[1] - (-2.0 + 0.1)).abs() < 1e-5, "got {}", ws[1]);
+    }
+
+    #[test]
+    fn adam_minimizes_quadratic() {
+        // Finite-difference sanity: Adam on L = ½(w-3)^2, g = w-3, must
+        // drive w toward 3.
+        let mut w = Tensor::from_slice(&[0.0f32], &[1]);
+        let mut state = OptState::new(1);
+        for step in 1..=80 {
+            let g = [w.get_flat_f32(0) - 3.0];
+            apply_optimizer(
+                &mut w,
+                &g,
+                0.2,
+                None,
+                Optimizer::adam(),
+                &mut state,
+                step,
+                1.0,
+            );
+        }
+        assert!(
+            (w.get_flat_f32(0) - 3.0).abs() < 0.05,
+            "Adam should reach the quadratic minimum, got {}",
+            w.get_flat_f32(0)
+        );
+    }
+
+    #[test]
+    fn ternary_qat_uses_zeros_and_beats_legacy_recipe() {
+        // Small synthetic model: BitNet mean-abs + zeros + Adam must (a)
+        // actually emit {-1,0,+1} and (b) recover a lower deployed MSE than
+        // the historical absmax / threshold-0 / SGD ternary recipe.
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let windows: Vec<Vec<u32>> = (0..3)
+            .map(|w| {
+                (0..16)
+                    .map(|i| ((w * 20 + i * 5) % config.vocab_size) as u32)
+                    .collect()
+            })
+            .collect();
+        let eval_window = windows[0].clone();
+
+        let mut teacher_model = random_model(&config, 11);
+        teacher_model.clear_cache();
+        let teacher = teacher_model.forward(&eval_window);
+
+        let legacy_quant = QuantConfig::ternary_grouped(8).without_a8();
+        let bitnet_quant = QuantConfig::ternary_bitnet_grouped(8).without_a8();
+
+        let mut naive = random_model(&config, 11);
+        naive.quantize_ternary_with_config(&bitnet_quant);
+        let naive_mse = deployed_mse(&mut naive, &eval_window, &teacher);
+
+        let mut legacy = QATModel::new(
+            random_model(&config, 11),
+            QATConfig::new()
+                .with_quant(legacy_quant)
+                .with_lr(0.02)
+                .with_steps(40)
+                .with_optimizer(Optimizer::Sgd),
+        );
+        legacy.train(&windows);
+        let mut legacy_deployed = legacy.deploy();
+        let legacy_mse = deployed_mse(&mut legacy_deployed, &eval_window, &teacher);
+
+        let mut bitnet = QATModel::new(
+            random_model(&config, 11),
+            QATConfig::new()
+                .with_quant(bitnet_quant)
+                .with_lr(0.01)
+                .with_steps(40)
+                .with_optimizer(Optimizer::adam()),
+        );
+        bitnet.train(&windows);
+        let mut bitnet_deployed = bitnet.deploy();
+        let bitnet_mse = deployed_mse(&mut bitnet_deployed, &eval_window, &teacher);
+
+        let (neg, zero, pos) = ternary_code_counts(&bitnet_deployed);
+        assert!(
+            neg > 0 && zero > 0 && pos > 0,
+            "BitNet QAT must use all three ternary states, got -1:{neg} 0:{zero} +1:{pos}"
+        );
+        assert!(
+            bitnet_mse < naive_mse,
+            "BitNet+Adam QAT must beat naive BitNet quantization: naive {naive_mse:.6} -> qat {bitnet_mse:.6}"
+        );
+        assert!(
+            bitnet_mse < legacy_mse,
+            "BitNet+Adam ternary QAT must beat the legacy absmax/SGD recipe: legacy {legacy_mse:.6} vs bitnet {bitnet_mse:.6}"
         );
     }
 }
