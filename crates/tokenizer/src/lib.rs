@@ -609,10 +609,8 @@ impl BpeTokenizer {
                         unk_token = Some(id);
                     }
                 }
-                SentencePieceType::Unknown => {
-                    if unk_token.is_none() {
-                        unk_token = Some(id);
-                    }
+                SentencePieceType::Unknown if unk_token.is_none() => {
+                    unk_token = Some(id);
                 }
                 _ => {}
             }

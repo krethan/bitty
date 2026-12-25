@@ -58,7 +58,8 @@ fn main() {
 
     println!("CognitiveCell with ContextMemory");
     println!("dims={dims} context_len={context_len} chunk_items={chunk_items} n_trials={n_trials}");
-    println!("records={} window={}",
+    println!(
+        "records={} window={}",
         cell.context_memory.as_ref().unwrap().n_records(),
         cell.context_memory.as_ref().unwrap().window_len()
     );

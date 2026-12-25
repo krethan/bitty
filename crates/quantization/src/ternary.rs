@@ -201,16 +201,16 @@ fn quantize_ternary_impl(
                 }
             }
         } else {
-            for i in 0..n {
+            for (i, &v) in src_slice.iter().enumerate().take(n) {
                 let col = i % k;
-                let g = col / group_size;
+                let g = col.checked_div(group_size).unwrap_or(0);
                 let j = i / k;
                 let scale = scales[j * num_groups + g];
                 let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
                 let q = col / 4;
                 let pos = col % 4;
                 let byte_idx = q * num_neurons + j;
-                let normalized = src_slice[i] * inv_scale;
+                let normalized = v * inv_scale;
                 if normalized.abs() < zero_threshold {
                     data[byte_idx] |= 1 << (2 * pos + 1);
                 } else if normalized > 0.0 {
@@ -233,14 +233,14 @@ fn quantize_ternary_impl(
                 }
             }
         } else {
-            for i in 0..n {
+            for (i, &v) in src_slice.iter().enumerate().take(n) {
                 let col = i % k;
-                let g = col / group_size;
+                let g = col.checked_div(group_size).unwrap_or(0);
                 let scale = scales[g];
                 let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
                 let q = i / 4;
                 let pos = i % 4;
-                let normalized = src_slice[i] * inv_scale;
+                let normalized = v * inv_scale;
                 if normalized.abs() < zero_threshold {
                     data[q] |= 1 << (2 * pos + 1);
                 } else if normalized > 0.0 {
@@ -429,12 +429,12 @@ pub fn binary_quantize(tensor: &Tensor) -> QuantizedTensor {
     let src_slice = src.as_f32_slice();
 
     let mut data = vec![0u8; num_neurons * k_bytes];
-    for i in 0..n {
+    for (i, &v) in src_slice.iter().enumerate().take(n) {
         let j = i / k;
         let t = i % k;
         let byte_idx = t / 8;
         let bit_pos = t % 8;
-        if src_slice[i] > 0.0 {
+        if v > 0.0 {
             data[j * k_bytes + byte_idx] |= 1 << bit_pos;
         }
     }
@@ -466,12 +466,12 @@ pub fn binary_quantize_per_neuron(tensor: &Tensor) -> QuantizedTensor {
     let src_slice = src.as_f32_slice();
 
     let mut data = vec![0u8; num_neurons * k_bytes];
-    for i in 0..n {
+    for (i, &v) in src_slice.iter().enumerate().take(n) {
         let j = i / k;
         let t = i % k;
         let byte_idx = t / 8;
         let bit_pos = t % 8;
-        if src_slice[i] > 0.0 {
+        if v > 0.0 {
             data[j * k_bytes + byte_idx] |= 1 << bit_pos;
         }
     }
@@ -626,7 +626,7 @@ pub fn binary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     let mut result = Tensor::new(&qtensor.shape, bitllm_tensor::DType::F32);
     let out_slice = result.as_f32_slice_mut();
 
-    for i in 0..n {
+    for (i, out) in out_slice.iter_mut().enumerate().take(n) {
         let j = i / k;
         let t = i % k;
         let byte_idx = t / 8;
@@ -638,7 +638,7 @@ pub fn binary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
         } else {
             qtensor.scales[0]
         };
-        out_slice[i] = if bit == 1 { scale } else { -scale };
+        *out = if bit == 1 { scale } else { -scale };
     }
 
     result
@@ -705,12 +705,10 @@ fn simd_absmax(data: &[f32]) -> f32 {
     }
 
     let mut max_vec = f32x8::splat(0.0);
-    let chunks = data.chunks_exact(8);
+    let (chunks, remainder) = data.as_chunks::<8>();
 
     for chunk in chunks {
-        let vec = f32x8::from([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+        let vec = f32x8::from(*chunk);
         max_vec = max_vec.max(vec.abs());
     }
 
@@ -724,7 +722,7 @@ fn simd_absmax(data: &[f32]) -> f32 {
     }
 
     // Handle remainder
-    for &v in data.chunks_exact(8).remainder() {
+    for &v in remainder {
         let abs_v = v.abs();
         if abs_v > max_val {
             max_val = abs_v;

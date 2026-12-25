@@ -32,8 +32,7 @@ fn load_model(mode: QuantMode) -> (Model, Tokenizer) {
     let config =
         bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
 
-    let loader =
-        SafeTensorsLoader::load(&safetensors_path).expect("failed to load safetensors");
+    let loader = SafeTensorsLoader::load(&safetensors_path).expect("failed to load safetensors");
 
     let mut model = Model::new(config.clone());
 
@@ -54,20 +53,14 @@ fn load_model(mode: QuantMode) -> (Model, Tokenizer) {
     match mode {
         QuantMode::TernaryA8 => {
             model.quantize_ternary_a8();
-            model.quantize_lm_head(
-                &bitllm_quantization::scheme::QuantConfig::ternary(),
-            );
+            model.quantize_lm_head(&bitllm_quantization::scheme::QuantConfig::ternary());
         }
         QuantMode::Binary => {
             model.quantize_binary();
-            model.quantize_lm_head(
-                &bitllm_quantization::scheme::QuantConfig::binary(),
-            );
+            model.quantize_lm_head(&bitllm_quantization::scheme::QuantConfig::binary());
         }
         QuantMode::Ternary => {
-            model.quantize_lm_head(
-                &bitllm_quantization::scheme::QuantConfig::ternary(),
-            );
+            model.quantize_lm_head(&bitllm_quantization::scheme::QuantConfig::ternary());
         }
         QuantMode::Fp32 => {}
     }
@@ -136,14 +129,16 @@ fn run_inference(mode: QuantMode) -> (f64, String, f64) {
     println!("    Total:   {:.1} ms", prefill_ms + decode_ms);
     println!("    Output:  {:?}", full_text);
 
-    let total_tps = (prompt_tokens.len() + generated.len()) as f64
-        / ((prefill_ms + decode_ms) / 1000.0);
+    let total_tps =
+        (prompt_tokens.len() + generated.len()) as f64 / ((prefill_ms + decode_ms) / 1000.0);
     (total_tps, full_text, prefill_ms + decode_ms)
 }
 
 use bitllm_quantization::scheme::QuantConfig;
 
-use bitllm_quantization::qmatmul::{fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul};
+use bitllm_quantization::qmatmul::{
+    fused_binary_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
+};
 use bitllm_quantization::ternary::{binary_quantize, ternary_quantize};
 
 fn bench_kernels_at_model_sizes() {
@@ -276,8 +271,7 @@ fn load_model_for_threshold(threshold: f32) -> (Model, Tokenizer) {
     let config =
         bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
 
-    let loader =
-        SafeTensorsLoader::load(&safetensors_path).expect("failed to load safetensors");
+    let loader = SafeTensorsLoader::load(&safetensors_path).expect("failed to load safetensors");
 
     let mut model = Model::new(config.clone());
     let _stats = load_safetensors_weights(&mut model, &loader, &config, None);
@@ -310,7 +304,12 @@ fn load_fp32_model() -> Model {
 }
 
 /// Logit agreement vs FP32 on a fixed prompt window: `(mean sq err, top-1 hit)`.
-fn scheme_agreement(sc: &mut Model, ref_logits: &Tensor, tokens: &[u32], vocab: usize) -> (f64, f64) {
+fn scheme_agreement(
+    sc: &mut Model,
+    ref_logits: &Tensor,
+    tokens: &[u32],
+    vocab: usize,
+) -> (f64, f64) {
     sc.clear_cache();
     let logits = sc.forward(tokens);
     let m = logits.as_f32_slice();
@@ -369,16 +368,13 @@ pub fn bench_quant_quality() {
 
     println!(
         "  Model: {}  Prompt: {:?} ({} tokens)  vocab={}\n",
-        MODEL_DIR, PROMPT, tokens.len(), vocab
+        MODEL_DIR,
+        PROMPT,
+        tokens.len(),
+        vocab
     );
-    println!(
-        "  {:<26} {:>12} {:>10}",
-        "Scheme", "logit MSE", "top-1 %"
-    );
-    println!(
-        "  {:<26} {:>12} {:>10}",
-        "------", "---------", "-------"
-    );
+    println!("  {:<26} {:>12} {:>10}", "Scheme", "logit MSE", "top-1 %");
+    println!("  {:<26} {:>12} {:>10}", "------", "---------", "-------");
 
     // (label, group_size, outlier_frac, head_scheme, q4)
     // head_scheme: 0 = FP32 head, 1 = ternary (per-neuron), 2 = binary (per-neuron)
@@ -401,9 +397,21 @@ pub fn bench_quant_quality() {
         ("q4 grouped g64 (body, FP32 head)", 64, 0.0, 0, true),
         ("q4 grouped g32 (body, FP32 head)", 32, 0.0, 0, true),
         // Reference: prior head-quantized schemes for context.
-        ("ternary grouped g64 + head(tern,per-neuron)", 64, 0.0, 1, false),
+        (
+            "ternary grouped g64 + head(tern,per-neuron)",
+            64,
+            0.0,
+            1,
+            false,
+        ),
         ("ternary global + head(tern,per-neuron)", 0, 0.0, 1, false),
-        ("ternary grouped g64 + head(binary,per-neuron)", 64, 0.0, 2, false),
+        (
+            "ternary grouped g64 + head(binary,per-neuron)",
+            64,
+            0.0,
+            2,
+            false,
+        ),
     ];
 
     for &(name, gs, ofrac, head, q4) in schemes {
@@ -485,10 +493,7 @@ pub fn bench_outlier_sweep() {
 pub fn bench_real_inference() {
     println!("\n=== End-to-End Inference (SmolLM2-135M) ===\n");
 
-    println!(
-        "  Model:   {}/model.safetensors",
-        MODEL_DIR
-    );
+    println!("  Model:   {}/model.safetensors", MODEL_DIR);
     println!("  Prompt:  {:?}", PROMPT);
     println!("  Tokens:  {} new (greedy)", MAX_NEW_TOKENS);
 
@@ -529,10 +534,7 @@ pub fn bench_real_inference() {
         let speedup = tps / fp32_tps;
         println!(
             "  {:<12} {:>10.2} {:>12.1} {:>9.2}x",
-            name,
-            tps,
-            total_ms,
-            speedup
+            name, tps, total_ms, speedup
         );
     }
 

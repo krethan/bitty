@@ -333,7 +333,7 @@ impl Tensor {
         let n = src.num_elements();
         let nquads = n.div_ceil(4);
         let mut result = Self::new(&self.shape, DType::Ternary);
-        for q in 0..nquads {
+        for (q, slot) in result.data.iter_mut().enumerate().take(nquads) {
             let mut byte = 0u8;
             for pos in 0..4 {
                 let idx = q * 4 + pos;
@@ -346,7 +346,7 @@ impl Tensor {
                     }
                 }
             }
-            result.data[q] = byte;
+            *slot = byte;
         }
         result
     }

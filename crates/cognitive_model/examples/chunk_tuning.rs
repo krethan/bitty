@@ -7,11 +7,7 @@ const SEED: u64 = 42;
 const KEY_TOKEN: u32 = 1;
 const VALUE_TOKEN: u32 = 2;
 
-fn run_trial(
-    context_len: usize,
-    chunk_items: usize,
-    n_trials: usize,
-) -> (f32, f64, usize, usize) {
+fn run_trial(context_len: usize, chunk_items: usize, n_trials: usize) -> (f32, f64, usize, usize) {
     let mut rng = rand::rngs::StdRng::seed_from_u64(SEED);
     let config = ContextMemoryConfig {
         dims: DIMS,
@@ -30,9 +26,7 @@ fn run_trial(
     for _ in 0..n_trials {
         let mut mem = ContextMemory::new(config.clone());
 
-        let mut tokens: Vec<u32> = (0..context_len)
-            .map(|_| rng.gen_range(3..1024))
-            .collect();
+        let mut tokens: Vec<u32> = (0..context_len).map(|_| rng.gen_range(3..1024)).collect();
         let key_pos = rng.gen_range(0..context_len.saturating_sub(1));
         tokens[key_pos] = KEY_TOKEN;
         tokens[key_pos + 1] = VALUE_TOKEN;
@@ -101,7 +95,12 @@ fn main() {
             let (acc, time, mem_bytes, records) = run_trial(*context_len, *chunk_items, n_trials);
             println!(
                 "{:>8} {:>10} {:>9.1}% {:>12} {:>14} {:>10.3}",
-                context_len, chunk_items, acc * 100.0, records, mem_bytes, time
+                context_len,
+                chunk_items,
+                acc * 100.0,
+                records,
+                mem_bytes,
+                time
             );
         }
         println!();

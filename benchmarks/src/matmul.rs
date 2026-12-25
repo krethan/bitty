@@ -197,25 +197,13 @@ pub fn bench_matmul_suite() {
         );
 
         let avg = bench_direct_matmul(size, iters).mean;
-        print_throughput_raw(
-            &format!("Direct dot-product ({})", size),
-            n / 8 + 4,
-            avg,
-        );
+        print_throughput_raw(&format!("Direct dot-product ({})", size), n / 8 + 4, avg);
 
         let avg = bench_gather_matmul(size, iters).mean;
-        print_throughput_raw(
-            &format!("Neuron-major gather ({})", size),
-            n / 8 + 4,
-            avg,
-        );
+        print_throughput_raw(&format!("Neuron-major gather ({})", size), n / 8 + 4, avg);
 
         let avg = bench_binary_matmul(size, iters).mean;
-        print_throughput_raw(
-            &format!("Binary XNOR+popcount ({})", size),
-            n / 16 + 4,
-            avg,
-        );
+        print_throughput_raw(&format!("Binary XNOR+popcount ({})", size), n / 16 + 4, avg);
 
         let avg = bench_bitlinear_forward(size, iters).mean;
         print_throughput_raw(
@@ -255,25 +243,13 @@ pub fn bench_matmul_suite() {
         // Only benchmark ternary variants at 2048 (gather transpose too expensive at 4096+)
         if size <= 2048 {
             let avg = bench_direct_matmul(size, iters).mean;
-            print_throughput_raw(
-                &format!("Direct dot-product ({})", size),
-                n / 8 + 4,
-                avg,
-            );
+            print_throughput_raw(&format!("Direct dot-product ({})", size), n / 8 + 4, avg);
 
             let avg = bench_gather_matmul(size, iters).mean;
-            print_throughput_raw(
-                &format!("Neuron-major gather ({})", size),
-                n / 8 + 4,
-                avg,
-            );
+            print_throughput_raw(&format!("Neuron-major gather ({})", size), n / 8 + 4, avg);
 
             let avg = bench_binary_matmul(size, iters).mean;
-            print_throughput_raw(
-                &format!("Binary XNOR+popcount ({})", size),
-                n / 16 + 4,
-                avg,
-            );
+            print_throughput_raw(&format!("Binary XNOR+popcount ({})", size), n / 16 + 4, avg);
         }
 
         let avg = bench_bitlinear_forward(size, iters).mean;

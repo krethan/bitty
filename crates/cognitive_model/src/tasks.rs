@@ -29,7 +29,10 @@ pub struct CopyTask {
 
 impl CopyTask {
     pub fn new(vocab_size: usize, seq_len: usize) -> Self {
-        Self { vocab_size, seq_len }
+        Self {
+            vocab_size,
+            seq_len,
+        }
     }
 }
 
@@ -70,7 +73,10 @@ pub struct ReverseTask {
 
 impl ReverseTask {
     pub fn new(vocab_size: usize, seq_len: usize) -> Self {
-        Self { vocab_size, seq_len }
+        Self {
+            vocab_size,
+            seq_len,
+        }
     }
 }
 

@@ -116,7 +116,7 @@ fn load_real_model() -> Model {
         fs::read_to_string(format!("{}/config.json", MODEL_DIR)).expect("read config");
     let config =
         bitllm_runtime::ModelConfig::from_huggingface_json(&config_json).expect("bad config");
-    let loader = SafeTensorsLoader::load(&format!("{}/model.safetensors", MODEL_DIR))
+    let loader = SafeTensorsLoader::load(format!("{}/model.safetensors", MODEL_DIR))
         .expect("load safetensors");
     let mut model = Model::new(config.clone());
     let _ = load_safetensors_weights(&mut model, &loader, &config, None);
@@ -477,7 +477,7 @@ pub fn bench_real_qat() {
         .unwrap_or(0);
 
     let tokenizer =
-        Tokenizer::load(&format!("{}/tokenizer.json", MODEL_DIR)).expect("load tokenizer");
+        Tokenizer::load(format!("{}/tokenizer.json", MODEL_DIR)).expect("load tokenizer");
 
     // Load the training corpus: a plain-text file via QAT_CORPUS (preferred for
     // real scale), else fall back to the embedded sample.

@@ -35,8 +35,16 @@ mod tests {
         for i in 0..32 {
             let expected = (!a[i] ^ b[i]).count_ones();
             if got[i] != expected {
-                eprintln!("byte {}: a={:02x} b={:02x} a^b={:02x} ~={:02x} ref_pop={} got_pop={}",
-                          i, a[i], b[i], a[i] ^ b[i], !(a[i] ^ b[i]), expected, got[i]);
+                eprintln!(
+                    "byte {}: a={:02x} b={:02x} a^b={:02x} ~={:02x} ref_pop={} got_pop={}",
+                    i,
+                    a[i],
+                    b[i],
+                    a[i] ^ b[i],
+                    !(a[i] ^ b[i]),
+                    expected,
+                    got[i]
+                );
             }
             assert_eq!(got[i], expected, "mismatch at byte {}", i);
         }
@@ -72,7 +80,11 @@ mod tests {
                 } else {
                     8
                 };
-                let mask = if valid_bits == 8 { 0xFF } else { (1u32 << valid_bits) - 1 } as u8;
+                let mask = if valid_bits == 8 {
+                    0xFF
+                } else {
+                    (1u32 << valid_bits) - 1
+                } as u8;
                 let expected = ((!a[i] ^ b[i]) & mask).count_ones();
                 assert_eq!(got[i], expected, "mismatch at byte {} for size {}", i, size);
             }

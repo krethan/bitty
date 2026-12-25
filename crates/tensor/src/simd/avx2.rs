@@ -590,33 +590,37 @@ unsafe fn xnor_popcount_2bit_avx2(a: *const u8, b: *const u8, out: *mut u8, n: u
     // high 2 bits are the second.  The LUTs produce a 4-bit mask: bit j = 1 iff
     // element j of the nibble is +1 (01) or -1 (10).
     const LUT_01_LO: [u8; 16] = [
-        0x00, 0x01, 0x00, 0x00, 0x02, 0x03, 0x02, 0x02,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x02, 0x03, 0x02, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00,
     ];
     const LUT_01_HI: [u8; 16] = [
-        0x00, 0x04, 0x00, 0x00, 0x08, 0x0C, 0x08, 0x08,
-        0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x00, 0x08, 0x0C, 0x08, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00,
     ];
     const LUT_10_LO: [u8; 16] = [
-        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
-        0x02, 0x02, 0x03, 0x02, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x02, 0x03, 0x02, 0x00, 0x00, 0x01,
+        0x00,
     ];
     const LUT_10_HI: [u8; 16] = [
-        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
-        0x08, 0x08, 0x0C, 0x08, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x08, 0x08, 0x0C, 0x08, 0x00, 0x00, 0x04,
+        0x00,
     ];
 
-    let lut_01_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_01_LO.as_ptr() as *const __m128i));
-    let lut_01_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_01_HI.as_ptr() as *const __m128i));
-    let lut_10_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_10_LO.as_ptr() as *const __m128i));
-    let lut_10_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_10_HI.as_ptr() as *const __m128i));
+    let lut_01_lo =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_01_LO.as_ptr() as *const __m128i));
+    let lut_01_hi =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_01_HI.as_ptr() as *const __m128i));
+    let lut_10_lo =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_10_LO.as_ptr() as *const __m128i));
+    let lut_10_hi =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT_10_HI.as_ptr() as *const __m128i));
 
     let low_nibble_mask = _mm256_set1_epi8(0x0F);
     // Multipliers for _mm256_maddubs_epi16: (1, 16) per byte pair.
     let mul_1_16 = _mm256_set1_epi16(0x1001);
     let pack_shuffle = _mm256_setr_epi8(
-        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1,
-        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1,
+        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 4, 6, 8, 10, 12, 14, -1,
+        -1, -1, -1, -1, -1, -1, -1,
     );
 
     let chunks = n / 128;
@@ -1004,8 +1008,7 @@ pub fn xnor_popcount_1bit(a: &[u8], b: &[u8], popcounts: &mut [u32], n_bits: usi
     let rem = n_bits % 8;
     if rem != 0 {
         let mask = (1u8 << rem) - 1;
-        popcounts[n_bytes - 1] =
-            ((!a[n_bytes - 1] ^ b[n_bytes - 1]) & mask).count_ones();
+        popcounts[n_bytes - 1] = ((!a[n_bytes - 1] ^ b[n_bytes - 1]) & mask).count_ones();
     }
 }
 

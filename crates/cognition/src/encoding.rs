@@ -59,8 +59,8 @@ impl RandomIndexCodebook {
 
     pub fn encode(&self, pn: &PNActivation256) -> HyperVector {
         let mut active: Vec<&HyperVector> = Vec::with_capacity(pn.popcount() as usize);
-        for w in 0..4 {
-            let mut bits = pn.trits[w];
+        for (w, &trits) in pn.trits.iter().enumerate() {
+            let mut bits = trits;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
                 let trit_idx = w * 32 + tz / 2;
