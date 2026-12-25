@@ -3,14 +3,14 @@ use rayon::prelude::*;
 
 /// Adds back the exact values of outlier channels (see [`OutlierMap`]).
 ///
-/// The packed ternary still contributes a value (±w_scale or 0) at these
-/// positions, so the correction subtracts that ternary value and adds the
+/// The packed weight still contributes a dequantized value at these
+/// positions, so the correction subtracts that packed value and adds the
 /// exact f32 value instead. `O(m · |outliers|)` — ~1% of the base matmul
 /// work at the default fraction.
 ///
 /// For the int8 path (`act_scale`/`inv_scale` set), the activation is the
 /// int8-quantized value `xq`, so the correction is `xq · act_scale · (val −
-/// ternary)`, keeping the integer path exact except for this final f32 add.
+/// packed)`, keeping the integer path exact except for this final f32 add.
 #[allow(clippy::too_many_arguments)]
 fn apply_outlier_correction(
     out: &mut [f32],
@@ -34,21 +34,8 @@ fn apply_outlier_correction(
         let j = idx_usize / k;
         let t = idx_usize % k;
         let g = if gs == 0 { 0 } else { t / gs };
-        let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
-        // 2-bit packing: byte q of neuron j is at data[q*n + j].
-        let q = t / 4;
-        let pos = t % 4;
-        let byte = data[q * n + j];
-        let sign_bit = (byte >> (2 * pos)) & 1;
-        let zero_bit = (byte >> (2 * pos + 1)) & 1;
-        let ternary_val = if zero_bit == 1 {
-            0.0
-        } else if sign_bit == 1 {
-            w_scale
-        } else {
-            -w_scale
-        };
-        let correction = exact_val - ternary_val;
+        let packed_val = packed_outlier_weight(weight, data, num_groups, gs, n, j, t, g);
+        let correction = exact_val - packed_val;
 
         for row in 0..m {
             let a = match (act_scale, inv_scale) {
@@ -60,6 +47,147 @@ fn apply_outlier_correction(
             };
             out[row * n + j] += a * correction;
         }
+    }
+}
+
+/// Dequantized packed weight at output row `j`, reduction index `t`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn packed_outlier_weight(
+    weight: &QuantizedTensor,
+    data: &[u8],
+    num_groups: usize,
+    _gs: usize,
+    n: usize,
+    j: usize,
+    t: usize,
+    g: usize,
+) -> f32 {
+    match weight.config.scheme {
+        QuantScheme::Q4 => {
+            let byte = data[(t / 2) * n + j];
+            let nibble = if t.is_multiple_of(2) {
+                byte & 0x0F
+            } else {
+                (byte >> 4) & 0x0F
+            };
+            crate::q4::q4_decode_nibble(nibble) as f32
+                * crate::q4::q4_scale(&weight.scales, num_groups, j, g)
+        }
+        _ => {
+            let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+            // 2-bit packing: byte q of neuron j is at data[q*n + j].
+            let q = t / 4;
+            let pos = t % 4;
+            let byte = data[q * n + j];
+            let sign_bit = (byte >> (2 * pos)) & 1;
+            let zero_bit = (byte >> (2 * pos + 1)) & 1;
+            if zero_bit == 1 {
+                0.0
+            } else if sign_bit == 1 {
+                w_scale
+            } else {
+                -w_scale
+            }
+        }
+    }
+}
+
+/// Per-token absmax int8 scales: `(act_scale, inv_scale)` with
+/// `act_scale = max(|x|) / 127`.
+#[inline]
+fn token_int8_scales(row: &[f32]) -> (f32, f32) {
+    let mut max_abs = 0.0f32;
+    for &v in row {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+    (act_scale, 1.0 / act_scale)
+}
+
+/// Apply int8 outlier correction independently for each input row.
+fn apply_int8_outlier_correction_rows(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &QuantizedTensor,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    if weight.outliers.is_none() {
+        return;
+    }
+    for i in 0..m {
+        let in_row = &input[i * k..i * k + k];
+        let out_row = &mut out[i * n..i * n + n];
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
+        apply_outlier_correction(
+            out_row,
+            in_row,
+            weight,
+            1,
+            k,
+            n,
+            Some(act_scale),
+            Some(inv_scale),
+        );
+    }
+}
+
+/// Decode (`m` smaller than the thread pool) splits each output row across
+/// cores. Prefill keeps the existing input-row parallelization.
+#[inline]
+fn parallel_over_output_cols(m: usize, n: usize) -> bool {
+    n > 1 && m < rayon::current_num_threads()
+}
+
+/// Column-chunk length so each worker gets a roughly equal slice of `n`.
+#[inline]
+fn output_col_chunk_len(n: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    n.div_ceil(threads).max(1)
+}
+
+/// Run `body(in_row, out_chunk, j_start, j_end)` for every matmul row.
+///
+/// `out_chunk` is the writable slice of the output row covering columns
+/// `[j_start, j_end)`. Weight addressing still uses the global column index
+/// and the full width `n`.
+fn parallel_matmul_rows<T, Body>(
+    input: &[T],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    body: Body,
+) where
+    T: Sync,
+    Body: Fn(&[T], &mut [f32], usize, usize) + Sync,
+{
+    if parallel_over_output_cols(m, n) {
+        let chunk = output_col_chunk_len(n);
+        for i in 0..m {
+            let in_row = &input[i * k..i * k + k];
+            let out_row = &mut out[i * n..i * n + n];
+            out_row
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, out_chunk)| {
+                    let j0 = ci * chunk;
+                    let j1 = j0 + out_chunk.len();
+                    body(in_row, out_chunk, j0, j1);
+                });
+        }
+    } else {
+        input
+            .par_chunks(k)
+            .zip(out.par_chunks_mut(n))
+            .for_each(|(in_row, out_row)| {
+                body(in_row, out_row, 0, n);
+            });
     }
 }
 
@@ -231,37 +359,28 @@ fn fused_ternary_matmul_single_scale_aligned(
     let k_quads = k / 4;
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut acc = vec![0.0f32; n];
-            for q in 0..k_quads {
-                let cs = q * 4;
-                let lut = build_lut_f32(&[
-                    in_row[cs],
-                    in_row[cs + 1],
-                    in_row[cs + 2],
-                    in_row[cs + 3],
-                ]);
-                let wrow = &data[q * n..];
-                for j in 0..n {
-                    acc[j] += lut[wrow[j] as usize];
-                }
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_chunk, j0, j1| {
+        let width = j1 - j0;
+        let mut acc = vec![0.0f32; width];
+        for q in 0..k_quads {
+            let cs = q * 4;
+            let lut = build_lut_f32(&[in_row[cs], in_row[cs + 1], in_row[cs + 2], in_row[cs + 3]]);
+            let wrow = &data[q * n + j0..q * n + j1];
+            for (jj, slot) in acc.iter_mut().enumerate() {
+                *slot += lut[wrow[jj] as usize];
             }
-            if w_scale != 1.0 {
-                for j in 0..n {
-                    out_row[j] = acc[j] * w_scale;
-                }
-            } else {
-                out_row.copy_from_slice(&acc);
+        }
+        if w_scale != 1.0 {
+            for jj in 0..width {
+                out_chunk[jj] = acc[jj] * w_scale;
             }
-        });
+        } else {
+            out_chunk.copy_from_slice(&acc);
+        }
+    });
 
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
-
-
 
 /// Reference bit-extraction path for [`fused_ternary_matmul_single_scale`].
 /// Correct for any k, but slower because it extracts individual weight bits.
@@ -277,122 +396,119 @@ fn fused_ternary_matmul_single_scale_fallback(
     let w_scale = weight.scales[0];
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            for t in (0..k).step_by(4) {
-                let nweights = (k - t).min(4);
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        for t in (0..k).step_by(4) {
+            let nweights = (k - t).min(4);
 
-                let mut in_byte = 0u8;
-                let mut mag = [0.0f32; 4];
+            let mut in_byte = 0u8;
+            let mut mag = [0.0f32; 4];
+            for off in 0..nweights {
+                let val = in_row[t + off];
+                if val > 0.0 {
+                    in_byte |= 1 << off;
+                }
+                mag[off] = val.abs();
+            }
+
+            let nlut = 1usize << nweights;
+            let mut lut = [0.0f32; 16];
+            for (off, m) in mag.iter().enumerate().take(nweights) {
+                let step = 1 << off;
+                for mask in (step..nlut).rev() {
+                    if (mask & step) != 0 {
+                        lut[mask] = lut[mask ^ step] + *m;
+                    }
+                }
+            }
+
+            let mut j = j_start;
+            while j < j_end {
+                let rem = j_end - j;
+                let ncols = rem.min(4);
+
+                let mut sign0 = 0u8;
+                let mut zero0 = 0u8;
+                let mut sign1 = 0u8;
+                let mut zero1 = 0u8;
+                let mut sign2 = 0u8;
+                let mut zero2 = 0u8;
+                let mut sign3 = 0u8;
+                let mut zero3 = 0u8;
                 for off in 0..nweights {
-                    let val = in_row[t + off];
-                    if val > 0.0 {
-                        in_byte |= 1 << off;
+                    let bit_pos = t + off;
+                    let q = bit_pos / 4;
+                    let pos = bit_pos % 4;
+                    let byte0 = q * n + j;
+                    let b0 = data[byte0];
+                    if ((b0 >> (2 * pos)) & 1) == 1 {
+                        sign0 |= 1 << off;
                     }
-                    mag[off] = val.abs();
-                }
-
-                let nlut = 1usize << nweights;
-                let mut lut = [0.0f32; 16];
-                for (off, m) in mag.iter().enumerate().take(nweights) {
-                    let step = 1 << off;
-                    for mask in (step..nlut).rev() {
-                        if (mask & step) != 0 {
-                            lut[mask] = lut[mask ^ step] + *m;
-                        }
+                    if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                        zero0 |= 1 << off;
                     }
-                }
-
-                let mut j = 0;
-                while j < n {
-                    let rem = n - j;
-                    let ncols = rem.min(4);
-
-                    let mut sign0 = 0u8;
-                    let mut zero0 = 0u8;
-                    let mut sign1 = 0u8;
-                    let mut zero1 = 0u8;
-                    let mut sign2 = 0u8;
-                    let mut zero2 = 0u8;
-                    let mut sign3 = 0u8;
-                    let mut zero3 = 0u8;
-                    for off in 0..nweights {
-                        let bit_pos = t + off;
-                        let q = bit_pos / 4;
-                        let pos = bit_pos % 4;
-                        let byte0 = q * n + j;
-                        let b0 = data[byte0];
-                        if ((b0 >> (2 * pos)) & 1) == 1 {
-                            sign0 |= 1 << off;
-                        }
-                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
-                            zero0 |= 1 << off;
-                        }
-                        if rem > 1 {
-                            let byte1 = q * n + (j + 1);
-                            let b1 = data[byte1];
-                            if ((b1 >> (2 * pos)) & 1) == 1 {
-                                sign1 |= 1 << off;
-                            }
-                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
-                                zero1 |= 1 << off;
-                            }
-                        }
-                        if rem > 2 {
-                            let byte2 = q * n + (j + 2);
-                            let b2 = data[byte2];
-                            if ((b2 >> (2 * pos)) & 1) == 1 {
-                                sign2 |= 1 << off;
-                            }
-                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
-                                zero2 |= 1 << off;
-                            }
-                        }
-                        if rem > 3 {
-                            let byte3 = q * n + (j + 3);
-                            let b3 = data[byte3];
-                            if ((b3 >> (2 * pos)) & 1) == 1 {
-                                sign3 |= 1 << off;
-                            }
-                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
-                                zero3 |= 1 << off;
-                            }
-                        }
-                    }
-
-                    let chunk_mask = !0u8 >> (8 - nweights);
-                    let nz0 = !zero0 & chunk_mask;
-                    let match0 = !(in_byte ^ sign0) & nz0;
-                    out_row[j] += 2.0 * lut[match0 as usize] - lut[nz0 as usize];
-
                     if rem > 1 {
-                        let nz1 = !zero1 & chunk_mask;
-                        let match1 = !(in_byte ^ sign1) & nz1;
-                        out_row[j + 1] += 2.0 * lut[match1 as usize] - lut[nz1 as usize];
+                        let byte1 = q * n + (j + 1);
+                        let b1 = data[byte1];
+                        if ((b1 >> (2 * pos)) & 1) == 1 {
+                            sign1 |= 1 << off;
+                        }
+                        if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                            zero1 |= 1 << off;
+                        }
                     }
                     if rem > 2 {
-                        let nz2 = !zero2 & chunk_mask;
-                        let match2 = !(in_byte ^ sign2) & nz2;
-                        out_row[j + 2] += 2.0 * lut[match2 as usize] - lut[nz2 as usize];
+                        let byte2 = q * n + (j + 2);
+                        let b2 = data[byte2];
+                        if ((b2 >> (2 * pos)) & 1) == 1 {
+                            sign2 |= 1 << off;
+                        }
+                        if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                            zero2 |= 1 << off;
+                        }
                     }
                     if rem > 3 {
-                        let nz3 = !zero3 & chunk_mask;
-                        let match3 = !(in_byte ^ sign3) & nz3;
-                        out_row[j + 3] += 2.0 * lut[match3 as usize] - lut[nz3 as usize];
+                        let byte3 = q * n + (j + 3);
+                        let b3 = data[byte3];
+                        if ((b3 >> (2 * pos)) & 1) == 1 {
+                            sign3 |= 1 << off;
+                        }
+                        if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                            zero3 |= 1 << off;
+                        }
                     }
-
-                    j += ncols;
                 }
-            }
 
-            if w_scale != 1.0 {
-                for v in out_row.iter_mut() {
-                    *v *= w_scale;
+                let chunk_mask = !0u8 >> (8 - nweights);
+                let nz0 = !zero0 & chunk_mask;
+                let match0 = !(in_byte ^ sign0) & nz0;
+                out_row[j - j_start] += 2.0 * lut[match0 as usize] - lut[nz0 as usize];
+
+                if rem > 1 {
+                    let nz1 = !zero1 & chunk_mask;
+                    let match1 = !(in_byte ^ sign1) & nz1;
+                    out_row[j - j_start + 1] += 2.0 * lut[match1 as usize] - lut[nz1 as usize];
                 }
+                if rem > 2 {
+                    let nz2 = !zero2 & chunk_mask;
+                    let match2 = !(in_byte ^ sign2) & nz2;
+                    out_row[j - j_start + 2] += 2.0 * lut[match2 as usize] - lut[nz2 as usize];
+                }
+                if rem > 3 {
+                    let nz3 = !zero3 & chunk_mask;
+                    let match3 = !(in_byte ^ sign3) & nz3;
+                    out_row[j - j_start + 3] += 2.0 * lut[match3 as usize] - lut[nz3 as usize];
+                }
+
+                j += ncols;
             }
-        });
+        }
+
+        if w_scale != 1.0 {
+            for v in out_row.iter_mut() {
+                *v *= w_scale;
+            }
+        }
+    });
 
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
@@ -413,45 +529,39 @@ fn fused_ternary_matmul_per_neuron(
     let k_quads = k / 4;
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut acc = vec![0.0f32; n];
-            if k.is_multiple_of(4) {
-                for q in 0..k_quads {
-                    let cs = q * 4;
-                    let lut = build_lut_f32(&[
-                        in_row[cs],
-                        in_row[cs + 1],
-                        in_row[cs + 2],
-                        in_row[cs + 3],
-                    ]);
-                    let wrow = &data[q * n..];
-                    for j in 0..n {
-                        acc[j] += lut[wrow[j] as usize];
-                    }
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let width = j_end - j_start;
+        let mut acc = vec![0.0f32; width];
+        if k.is_multiple_of(4) {
+            for q in 0..k_quads {
+                let cs = q * 4;
+                let lut =
+                    build_lut_f32(&[in_row[cs], in_row[cs + 1], in_row[cs + 2], in_row[cs + 3]]);
+                let wrow = &data[q * n + j_start..q * n + j_end];
+                for (jj, slot) in acc.iter_mut().enumerate() {
+                    *slot += lut[wrow[jj] as usize];
                 }
-            } else {
-                // Generic path: per-neuron scale, any k.
-                for j in 0..n {
-                    let mut sum = 0.0f32;
-                    for t in 0..k {
-                        let q = t / 4;
-                        let pos = t % 4;
-                        let byte = data[q * n + j];
-                        let v = tern_from_2bit((byte >> (2 * pos)) & 0b11) as f32;
-                        sum += in_row[t] * v;
-                    }
-                    out_row[j] = sum * weight.scales[j];
+            }
+        } else {
+            // Generic path: per-neuron scale, any k.
+            for j in j_start..j_end {
+                let mut sum = 0.0f32;
+                for t in 0..k {
+                    let q = t / 4;
+                    let pos = t % 4;
+                    let byte = data[q * n + j];
+                    let v = tern_from_2bit((byte >> (2 * pos)) & 0b11) as f32;
+                    sum += in_row[t] * v;
                 }
-                return;
+                out_row[j - j_start] = sum * weight.scales[j];
             }
-            let scales = &weight.scales;
-            for j in 0..n {
-                out_row[j] = acc[j] * scales[j];
-            }
-        });
+            return;
+        }
+        let scales = &weight.scales;
+        for j in j_start..j_end {
+            out_row[j - j_start] = acc[j - j_start] * scales[j];
+        }
+    });
 
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
@@ -536,41 +646,34 @@ fn fused_ternary_matmul_grouped_aligned(
     let num_groups = k.div_ceil(gs);
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            // Reuse one group buffer for the whole row: allocating per group is
-            // a large cost at small group sizes.
-            let mut gacc = vec![0.0f32; n];
-            let mut q = 0;
-            while q < k_quads {
-                let g = q / quads_per_group;
-                let q_end = ((g + 1) * quads_per_group).min(k_quads);
-                // Accumulate this group's unscaled dot, then apply each output
-                // row's own group scale once at the boundary.
-                gacc.fill(0.0);
-                while q < q_end {
-                    let cs = q * 4;
-                    let lut = build_lut_f32(&[
-                        in_row[cs],
-                        in_row[cs + 1],
-                        in_row[cs + 2],
-                        in_row[cs + 3],
-                    ]);
-                    let wrow = &data[q * n..];
-                    for j in 0..n {
-                        gacc[j] += lut[wrow[j] as usize];
-                    }
-                    q += 1;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        // Reuse one group buffer for the whole row: allocating per group is
+        // a large cost at small group sizes.
+        let width = j_end - j_start;
+        let mut gacc = vec![0.0f32; width];
+        let mut q = 0;
+        while q < k_quads {
+            let g = q / quads_per_group;
+            let q_end = ((g + 1) * quads_per_group).min(k_quads);
+            // Accumulate this group's unscaled dot, then apply each output
+            // row's own group scale once at the boundary.
+            gacc.fill(0.0);
+            while q < q_end {
+                let cs = q * 4;
+                let lut =
+                    build_lut_f32(&[in_row[cs], in_row[cs + 1], in_row[cs + 2], in_row[cs + 3]]);
+                let wrow = &data[q * n + j_start..q * n + j_end];
+                for (jj, slot) in gacc.iter_mut().enumerate() {
+                    *slot += lut[wrow[jj] as usize];
                 }
-                for j in 0..n {
-                    let w_scale =
-                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
-                    out_row[j] += gacc[j] * w_scale;
-                }
+                q += 1;
             }
-        });
+            for j in j_start..j_end {
+                let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                out_row[j - j_start] += gacc[j - j_start] * w_scale;
+            }
+        }
+    });
 
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
@@ -588,136 +691,124 @@ fn fused_ternary_matmul_grouped_fallback(
     let gs = weight.config.group_size;
     let num_groups = k.div_ceil(gs);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            for t in (0..k).step_by(4) {
-                let nweights = (k - t).min(4);
-                let g = t / gs;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        for t in (0..k).step_by(4) {
+            let nweights = (k - t).min(4);
+            let g = t / gs;
 
-                let mut in_byte = 0u8;
-                let mut mag = [0.0f32; 4];
-                for off in 0..nweights {
-                    let val = in_row[t + off];
-                    if val > 0.0 {
-                        in_byte |= 1 << off;
-                    }
-                    mag[off] = val.abs();
+            let mut in_byte = 0u8;
+            let mut mag = [0.0f32; 4];
+            for off in 0..nweights {
+                let val = in_row[t + off];
+                if val > 0.0 {
+                    in_byte |= 1 << off;
                 }
+                mag[off] = val.abs();
+            }
 
-                let nlut = 1usize << nweights;
-                let mut lut = [0.0f32; 16];
-                for (off, m) in mag.iter().enumerate().take(nweights) {
-                    let step = 1 << off;
-                    for mask in (step..nlut).rev() {
-                        if (mask & step) != 0 {
-                            lut[mask] = lut[mask ^ step] + *m;
-                        }
+            let nlut = 1usize << nweights;
+            let mut lut = [0.0f32; 16];
+            for (off, m) in mag.iter().enumerate().take(nweights) {
+                let step = 1 << off;
+                for mask in (step..nlut).rev() {
+                    if (mask & step) != 0 {
+                        lut[mask] = lut[mask ^ step] + *m;
                     }
-                }
-
-                let chunk_mask = !0u8 >> (8 - nweights);
-                let mut j = 0;
-                while j < n {
-                    let rem = n - j;
-                    let ncols = rem.min(4);
-
-                    let mut sign0 = 0u8;
-                    let mut zero0 = 0u8;
-                    let mut sign1 = 0u8;
-                    let mut zero1 = 0u8;
-                    let mut sign2 = 0u8;
-                    let mut zero2 = 0u8;
-                    let mut sign3 = 0u8;
-                    let mut zero3 = 0u8;
-                    for off in 0..nweights {
-                        let bit_pos = t + off;
-                        let q = bit_pos / 4;
-                        let pos = bit_pos % 4;
-                        let byte0 = q * n + j;
-                        let b0 = data[byte0];
-                        if ((b0 >> (2 * pos)) & 1) == 1 {
-                            sign0 |= 1 << off;
-                        }
-                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
-                            zero0 |= 1 << off;
-                        }
-                        if rem > 1 {
-                            let byte1 = q * n + (j + 1);
-                            let b1 = data[byte1];
-                            if ((b1 >> (2 * pos)) & 1) == 1 {
-                                sign1 |= 1 << off;
-                            }
-                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
-                                zero1 |= 1 << off;
-                            }
-                        }
-                        if rem > 2 {
-                            let byte2 = q * n + (j + 2);
-                            let b2 = data[byte2];
-                            if ((b2 >> (2 * pos)) & 1) == 1 {
-                                sign2 |= 1 << off;
-                            }
-                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
-                                zero2 |= 1 << off;
-                            }
-                        }
-                        if rem > 3 {
-                            let byte3 = q * n + (j + 3);
-                            let b3 = data[byte3];
-                            if ((b3 >> (2 * pos)) & 1) == 1 {
-                                sign3 |= 1 << off;
-                            }
-                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
-                                zero3 |= 1 << off;
-                            }
-                        }
-                    }
-
-                    let nz0 = !zero0 & chunk_mask;
-                    let match0 = !(in_byte ^ sign0) & nz0;
-                    let s0 = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
-                    out_row[j] += s0 * (2.0 * lut[match0 as usize] - lut[nz0 as usize]);
-
-                    if rem > 1 {
-                        let nz1 = !zero1 & chunk_mask;
-                        let match1 = !(in_byte ^ sign1) & nz1;
-                        let s1 = crate::ternary::ternary_group_scale(
-                            &weight.scales,
-                            num_groups,
-                            j + 1,
-                            g,
-                        );
-                        out_row[j + 1] += s1 * (2.0 * lut[match1 as usize] - lut[nz1 as usize]);
-                    }
-                    if rem > 2 {
-                        let nz2 = !zero2 & chunk_mask;
-                        let match2 = !(in_byte ^ sign2) & nz2;
-                        let s2 = crate::ternary::ternary_group_scale(
-                            &weight.scales,
-                            num_groups,
-                            j + 2,
-                            g,
-                        );
-                        out_row[j + 2] += s2 * (2.0 * lut[match2 as usize] - lut[nz2 as usize]);
-                    }
-                    if rem > 3 {
-                        let nz3 = !zero3 & chunk_mask;
-                        let match3 = !(in_byte ^ sign3) & nz3;
-                        let s3 = crate::ternary::ternary_group_scale(
-                            &weight.scales,
-                            num_groups,
-                            j + 3,
-                            g,
-                        );
-                        out_row[j + 3] += s3 * (2.0 * lut[match3 as usize] - lut[nz3 as usize]);
-                    }
-
-                    j += ncols;
                 }
             }
-        });
+
+            let chunk_mask = !0u8 >> (8 - nweights);
+            let mut j = j_start;
+            while j < j_end {
+                let rem = j_end - j;
+                let ncols = rem.min(4);
+
+                let mut sign0 = 0u8;
+                let mut zero0 = 0u8;
+                let mut sign1 = 0u8;
+                let mut zero1 = 0u8;
+                let mut sign2 = 0u8;
+                let mut zero2 = 0u8;
+                let mut sign3 = 0u8;
+                let mut zero3 = 0u8;
+                for off in 0..nweights {
+                    let bit_pos = t + off;
+                    let q = bit_pos / 4;
+                    let pos = bit_pos % 4;
+                    let byte0 = q * n + j;
+                    let b0 = data[byte0];
+                    if ((b0 >> (2 * pos)) & 1) == 1 {
+                        sign0 |= 1 << off;
+                    }
+                    if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                        zero0 |= 1 << off;
+                    }
+                    if rem > 1 {
+                        let byte1 = q * n + (j + 1);
+                        let b1 = data[byte1];
+                        if ((b1 >> (2 * pos)) & 1) == 1 {
+                            sign1 |= 1 << off;
+                        }
+                        if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                            zero1 |= 1 << off;
+                        }
+                    }
+                    if rem > 2 {
+                        let byte2 = q * n + (j + 2);
+                        let b2 = data[byte2];
+                        if ((b2 >> (2 * pos)) & 1) == 1 {
+                            sign2 |= 1 << off;
+                        }
+                        if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                            zero2 |= 1 << off;
+                        }
+                    }
+                    if rem > 3 {
+                        let byte3 = q * n + (j + 3);
+                        let b3 = data[byte3];
+                        if ((b3 >> (2 * pos)) & 1) == 1 {
+                            sign3 |= 1 << off;
+                        }
+                        if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                            zero3 |= 1 << off;
+                        }
+                    }
+                }
+
+                let nz0 = !zero0 & chunk_mask;
+                let match0 = !(in_byte ^ sign0) & nz0;
+                let s0 = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                out_row[j - j_start] += s0 * (2.0 * lut[match0 as usize] - lut[nz0 as usize]);
+
+                if rem > 1 {
+                    let nz1 = !zero1 & chunk_mask;
+                    let match1 = !(in_byte ^ sign1) & nz1;
+                    let s1 =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j + 1, g);
+                    out_row[j - j_start + 1] +=
+                        s1 * (2.0 * lut[match1 as usize] - lut[nz1 as usize]);
+                }
+                if rem > 2 {
+                    let nz2 = !zero2 & chunk_mask;
+                    let match2 = !(in_byte ^ sign2) & nz2;
+                    let s2 =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j + 2, g);
+                    out_row[j - j_start + 2] +=
+                        s2 * (2.0 * lut[match2 as usize] - lut[nz2 as usize]);
+                }
+                if rem > 3 {
+                    let nz3 = !zero3 & chunk_mask;
+                    let match3 = !(in_byte ^ sign3) & nz3;
+                    let s3 =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j + 3, g);
+                    out_row[j - j_start + 3] +=
+                        s3 * (2.0 * lut[match3 as usize] - lut[nz3 as usize]);
+                }
+
+                j += ncols;
+            }
+        }
+    });
 
     apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
@@ -771,7 +862,7 @@ fn fused_ternary_int8_matmul_single_scale_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
@@ -780,207 +871,166 @@ fn fused_ternary_int8_matmul_single_scale_aligned(
     let k_quads = k / 4;
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut max_abs = 0.0f32;
-            for a in in_row.iter().take(k).map(|v| v.abs()) {
-                if a > max_abs {
-                    max_abs = a;
-                }
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
+        let width = j_end - j_start;
+        let mut acc = vec![0i32; width];
+        for q in 0..k_quads {
+            let cs = q * 4;
+            let mut xq = [0i32; 4];
+            for off in 0..4 {
+                let v = in_row[cs + off] * inv_scale;
+                xq[off] = (v.round() as i32).clamp(-127, 127);
             }
-            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-            let inv_scale = 1.0 / act_scale;
-
-            let mut acc = vec![0i32; n];
-            for q in 0..k_quads {
-                let cs = q * 4;
-                let mut xq = [0i32; 4];
-                for off in 0..4 {
-                    let v = in_row[cs + off] * inv_scale;
-                    xq[off] = (v.round() as i32).clamp(-127, 127);
-                }
-                let lut = build_lut_i32(&xq);
-                let wrow = &data[q * n..];
-                for j in 0..n {
-                    acc[j] += lut[wrow[j] as usize];
-                }
+            let lut = build_lut_i32(&xq);
+            let wrow = &data[q * n + j_start..q * n + j_end];
+            for (jj, slot) in acc.iter_mut().enumerate() {
+                *slot += lut[wrow[jj] as usize];
             }
+        }
 
-            let scale = act_scale * w_scale;
-            for j in 0..n {
-                out_row[j] = acc[j] as f32 * scale;
-            }
+        let scale = act_scale * w_scale;
+        for jj in 0..width {
+            out_row[jj] = acc[jj] as f32 * scale;
+        }
+    });
 
-            apply_outlier_correction(
-                out_row,
-                in_row,
-                weight,
-                1,
-                k,
-                n,
-                Some(act_scale),
-                Some(inv_scale),
-            );
-        });
+    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
 }
-
-
 
 /// Reference bit-extraction path for [`fused_ternary_int8_matmul_single_scale`].
 fn fused_ternary_int8_matmul_single_scale_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
     let data = &weight.data;
     let w_scale = weight.scales[0];
 
-    // Parallelize over input rows
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            // Per-token absmax int8 activation scale.
-            let mut max_abs = 0.0f32;
-            for a in in_row.iter().take(k).map(|v| v.abs()) {
-                if a > max_abs {
-                    max_abs = a;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
+        let width = j_end - j_start;
+        let mut acc = vec![0i32; width];
+        let mut lut = [0i32; 16];
+
+        for t in (0..k).step_by(4) {
+            let nweights = (k - t).min(4);
+
+            let mut in_byte = 0u8;
+            let mut mag = [0i32; 4];
+            for off in 0..nweights {
+                let v = in_row[t + off] * inv_scale;
+                let q = (v.round() as i32).clamp(-127, 127);
+                if q > 0 {
+                    in_byte |= 1 << off;
+                }
+                let m_abs = if q >= 0 { q } else { -q };
+                mag[off] = m_abs;
+            }
+
+            let nlut = 1usize << nweights;
+            lut[0] = 0;
+            for (off, m) in mag.iter().enumerate().take(nweights) {
+                let step = 1 << off;
+                for mask in (step..nlut).rev() {
+                    if (mask & step) != 0 {
+                        lut[mask] = lut[mask ^ step] + *m;
+                    }
                 }
             }
-            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-            let inv_scale = 1.0 / act_scale;
 
-            let mut acc = vec![0i32; n];
-            let mut lut = [0i32; 16];
+            let chunk_mask = !0u8 >> (8 - nweights);
+            let mut j = j_start;
+            while j < j_end {
+                let rem = j_end - j;
+                let ncols = rem.min(4);
 
-            for t in (0..k).step_by(4) {
-                let nweights = (k - t).min(4);
-
-                let mut in_byte = 0u8;
-                let mut mag = [0i32; 4];
+                let mut sign0 = 0u8;
+                let mut zero0 = 0u8;
+                let mut sign1 = 0u8;
+                let mut zero1 = 0u8;
+                let mut sign2 = 0u8;
+                let mut zero2 = 0u8;
+                let mut sign3 = 0u8;
+                let mut zero3 = 0u8;
                 for off in 0..nweights {
-                    let v = in_row[t + off] * inv_scale;
-                    let q = (v.round() as i32).clamp(-127, 127);
-                    if q > 0 {
-                        in_byte |= 1 << off;
+                    let bit_pos = t + off;
+                    let q = bit_pos / 4;
+                    let pos = bit_pos % 4;
+                    let byte0 = q * n + j;
+                    let b0 = data[byte0];
+                    if ((b0 >> (2 * pos)) & 1) == 1 {
+                        sign0 |= 1 << off;
                     }
-                    let m_abs = if q >= 0 { q } else { -q };
-                    mag[off] = m_abs;
-                }
-
-                let nlut = 1usize << nweights;
-                lut[0] = 0;
-                for (off, m) in mag.iter().enumerate().take(nweights) {
-                    let step = 1 << off;
-                    for mask in (step..nlut).rev() {
-                        if (mask & step) != 0 {
-                            lut[mask] = lut[mask ^ step] + *m;
-                        }
+                    if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                        zero0 |= 1 << off;
                     }
-                }
-
-                let chunk_mask = !0u8 >> (8 - nweights);
-                let mut j = 0;
-                while j < n {
-                    let rem = n - j;
-                    let ncols = rem.min(4);
-
-                    let mut sign0 = 0u8;
-                    let mut zero0 = 0u8;
-                    let mut sign1 = 0u8;
-                    let mut zero1 = 0u8;
-                    let mut sign2 = 0u8;
-                    let mut zero2 = 0u8;
-                    let mut sign3 = 0u8;
-                    let mut zero3 = 0u8;
-                    for off in 0..nweights {
-                        let bit_pos = t + off;
-                        let q = bit_pos / 4;
-                        let pos = bit_pos % 4;
-                        let byte0 = q * n + j;
-                        let b0 = data[byte0];
-                        if ((b0 >> (2 * pos)) & 1) == 1 {
-                            sign0 |= 1 << off;
-                        }
-                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
-                            zero0 |= 1 << off;
-                        }
-                        if rem > 1 {
-                            let byte1 = q * n + (j + 1);
-                            let b1 = data[byte1];
-                            if ((b1 >> (2 * pos)) & 1) == 1 {
-                                sign1 |= 1 << off;
-                            }
-                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
-                                zero1 |= 1 << off;
-                            }
-                        }
-                        if rem > 2 {
-                            let byte2 = q * n + (j + 2);
-                            let b2 = data[byte2];
-                            if ((b2 >> (2 * pos)) & 1) == 1 {
-                                sign2 |= 1 << off;
-                            }
-                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
-                                zero2 |= 1 << off;
-                            }
-                        }
-                        if rem > 3 {
-                            let byte3 = q * n + (j + 3);
-                            let b3 = data[byte3];
-                            if ((b3 >> (2 * pos)) & 1) == 1 {
-                                sign3 |= 1 << off;
-                            }
-                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
-                                zero3 |= 1 << off;
-                            }
-                        }
-                    }
-
-                    let nz0 = !zero0 & chunk_mask;
-                    let match0 = !(in_byte ^ sign0) & nz0;
-                    acc[j] += 2 * lut[match0 as usize] - lut[nz0 as usize];
                     if rem > 1 {
-                        let nz1 = !zero1 & chunk_mask;
-                        let match1 = !(in_byte ^ sign1) & nz1;
-                        acc[j + 1] += 2 * lut[match1 as usize] - lut[nz1 as usize];
+                        let byte1 = q * n + (j + 1);
+                        let b1 = data[byte1];
+                        if ((b1 >> (2 * pos)) & 1) == 1 {
+                            sign1 |= 1 << off;
+                        }
+                        if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                            zero1 |= 1 << off;
+                        }
                     }
                     if rem > 2 {
-                        let nz2 = !zero2 & chunk_mask;
-                        let match2 = !(in_byte ^ sign2) & nz2;
-                        acc[j + 2] += 2 * lut[match2 as usize] - lut[nz2 as usize];
+                        let byte2 = q * n + (j + 2);
+                        let b2 = data[byte2];
+                        if ((b2 >> (2 * pos)) & 1) == 1 {
+                            sign2 |= 1 << off;
+                        }
+                        if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                            zero2 |= 1 << off;
+                        }
                     }
                     if rem > 3 {
-                        let nz3 = !zero3 & chunk_mask;
-                        let match3 = !(in_byte ^ sign3) & nz3;
-                        acc[j + 3] += 2 * lut[match3 as usize] - lut[nz3 as usize];
+                        let byte3 = q * n + (j + 3);
+                        let b3 = data[byte3];
+                        if ((b3 >> (2 * pos)) & 1) == 1 {
+                            sign3 |= 1 << off;
+                        }
+                        if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                            zero3 |= 1 << off;
+                        }
                     }
-
-                    j += ncols;
                 }
-            }
 
-            let scale = act_scale * w_scale;
-            for j in 0..n {
-                out_row[j] = acc[j] as f32 * scale;
-            }
+                let local = j - j_start;
+                let nz0 = !zero0 & chunk_mask;
+                let match0 = !(in_byte ^ sign0) & nz0;
+                acc[local] += 2 * lut[match0 as usize] - lut[nz0 as usize];
+                if rem > 1 {
+                    let nz1 = !zero1 & chunk_mask;
+                    let match1 = !(in_byte ^ sign1) & nz1;
+                    acc[local + 1] += 2 * lut[match1 as usize] - lut[nz1 as usize];
+                }
+                if rem > 2 {
+                    let nz2 = !zero2 & chunk_mask;
+                    let match2 = !(in_byte ^ sign2) & nz2;
+                    acc[local + 2] += 2 * lut[match2 as usize] - lut[nz2 as usize];
+                }
+                if rem > 3 {
+                    let nz3 = !zero3 & chunk_mask;
+                    let match3 = !(in_byte ^ sign3) & nz3;
+                    acc[local + 3] += 2 * lut[match3 as usize] - lut[nz3 as usize];
+                }
 
-            apply_outlier_correction(
-                out_row,
-                in_row,
-                weight,
-                1,
-                k,
-                n,
-                Some(act_scale),
-                Some(inv_scale),
-            );
-        });
+                j += ncols;
+            }
+        }
+
+        let scale = act_scale * w_scale;
+        for jj in 0..width {
+            out_row[jj] = acc[jj] as f32 * scale;
+        }
+    });
+
+    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
 }
 
 /// Byte-aligned per-neuron scale path (int8/A8) for the `lm_head` readout.
@@ -990,7 +1040,7 @@ fn fused_ternary_int8_matmul_per_neuron_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
@@ -999,40 +1049,30 @@ fn fused_ternary_int8_matmul_per_neuron_aligned(
     let k_quads = k / 4;
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut max_abs = 0.0f32;
-            for a in in_row.iter().take(k).map(|v| v.abs()) {
-                if a > max_abs {
-                    max_abs = a;
-                }
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
+        let width = j_end - j_start;
+        let mut acc = vec![0i32; width];
+        for q in 0..k_quads {
+            let cs = q * 4;
+            let mut xq = [0i32; 4];
+            for off in 0..4 {
+                let v = in_row[cs + off] * inv_scale;
+                xq[off] = (v.round() as i32).clamp(-127, 127);
             }
-            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-            let inv_scale = 1.0 / act_scale;
-
-            let mut acc = vec![0i32; n];
-            for q in 0..k_quads {
-                let cs = q * 4;
-                let mut xq = [0i32; 4];
-                for off in 0..4 {
-                    let v = in_row[cs + off] * inv_scale;
-                    xq[off] = (v.round() as i32).clamp(-127, 127);
-                }
-                let lut = build_lut_i32(&xq);
-                let wrow = &data[q * n..];
-                for j in 0..n {
-                    acc[j] += lut[wrow[j] as usize];
-                }
+            let lut = build_lut_i32(&xq);
+            let wrow = &data[q * n + j_start..q * n + j_end];
+            for (jj, slot) in acc.iter_mut().enumerate() {
+                *slot += lut[wrow[jj] as usize];
             }
+        }
 
-            for j in 0..n {
-                out_row[j] = acc[j] as f32 * act_scale * scales[j];
-            }
+        for j in j_start..j_end {
+            out_row[j - j_start] = acc[j - j_start] as f32 * act_scale * scales[j];
+        }
+    });
 
-            apply_outlier_correction(out_row, in_row, weight, 1, k, n, Some(act_scale), Some(inv_scale));
-        });
+    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
 }
 
 /// Any-`k` per-neuron scale path (int8/A8) for the `lm_head` readout.
@@ -1040,41 +1080,31 @@ fn fused_ternary_int8_matmul_per_neuron_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
     let data = &weight.data;
     let scales = &weight.scales;
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut max_abs = 0.0f32;
-            for a in in_row.iter().take(k).map(|v| v.abs()) {
-                if a > max_abs {
-                    max_abs = a;
-                }
-            }
-            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-            let inv_scale = 1.0 / act_scale;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
 
-            for j in 0..n {
-                let mut sum = 0i32;
-                for t in 0..k {
-                    let q = t / 4;
-                    let pos = t % 4;
-                    let byte = data[q * n + j];
-                    let v = tern_from_2bit((byte >> (2 * pos)) & 0b11);
-                    let xq = ((in_row[t] * inv_scale).round() as i32).clamp(-127, 127);
-                    sum += v * xq;
-                }
-                out_row[j] = sum as f32 * act_scale * scales[j];
+        for j in j_start..j_end {
+            let mut sum = 0i32;
+            for t in 0..k {
+                let q = t / 4;
+                let pos = t % 4;
+                let byte = data[q * n + j];
+                let v = tern_from_2bit((byte >> (2 * pos)) & 0b11);
+                let xq = ((in_row[t] * inv_scale).round() as i32).clamp(-127, 127);
+                sum += v * xq;
             }
+            out_row[j - j_start] = sum as f32 * act_scale * scales[j];
+        }
+    });
 
-            apply_outlier_correction(out_row, in_row, weight, 1, k, n, Some(act_scale), Some(inv_scale));
-        });
+    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
 }
 
 /// Fast byte-aligned path for [`fused_ternary_int8_matmul_grouped`].
@@ -1087,7 +1117,7 @@ fn fused_ternary_int8_matmul_grouped_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
@@ -1098,65 +1128,45 @@ fn fused_ternary_int8_matmul_grouped_aligned(
     let num_groups = k.div_ceil(gs);
     out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut max_abs = 0.0f32;
-            for a in in_row.iter().take(k).map(|v| v.abs()) {
-                if a > max_abs {
-                    max_abs = a;
-                }
-            }
-            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-            let inv_scale = 1.0 / act_scale;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
+        let width = j_end - j_start;
+        let mut acc_i = vec![0i32; width];
+        let mut acc_f = vec![0.0f32; width];
+        let mut q = 0;
+        while q < k_quads {
+            // Boundary of the next group.
+            let g = q / quads_per_group;
+            let q_end = ((g + 1) * quads_per_group).min(k_quads);
 
-            let mut acc_i = vec![0i32; n];
-            let mut acc_f = vec![0.0f32; n];
-            let mut q = 0;
-            while q < k_quads {
-                // Boundary of the next group.
-                let g = q / quads_per_group;
-                let q_end = ((g + 1) * quads_per_group).min(k_quads);
-
-                acc_i.fill(0);
-                while q < q_end {
-                    let cs = q * 4;
-                    let mut xq = [0i32; 4];
-                    for off in 0..4 {
-                        let v = in_row[cs + off] * inv_scale;
-                        xq[off] = (v.round() as i32).clamp(-127, 127);
-                    }
-                    let lut = build_lut_i32(&xq);
-                    let wrow = &data[q * n..];
-                    for j in 0..n {
-                        acc_i[j] += lut[wrow[j] as usize];
-                    }
-                    q += 1;
+            acc_i.fill(0);
+            while q < q_end {
+                let cs = q * 4;
+                let mut xq = [0i32; 4];
+                for off in 0..4 {
+                    let v = in_row[cs + off] * inv_scale;
+                    xq[off] = (v.round() as i32).clamp(-127, 127);
                 }
-
-                for j in 0..n {
-                    let w_scale =
-                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
-                    acc_f[j] += acc_i[j] as f32 * w_scale;
+                let lut = build_lut_i32(&xq);
+                let wrow = &data[q * n + j_start..q * n + j_end];
+                for (jj, slot) in acc_i.iter_mut().enumerate() {
+                    *slot += lut[wrow[jj] as usize];
                 }
+                q += 1;
             }
 
-            for j in 0..n {
-                out_row[j] = acc_f[j] * act_scale;
+            for j in j_start..j_end {
+                let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                acc_f[j - j_start] += acc_i[j - j_start] as f32 * w_scale;
             }
+        }
 
-            apply_outlier_correction(
-                out_row,
-                in_row,
-                weight,
-                1,
-                k,
-                n,
-                Some(act_scale),
-                Some(inv_scale),
-            );
-        });
+        for jj in 0..width {
+            out_row[jj] = acc_f[jj] * act_scale;
+        }
+    });
+
+    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
 }
 
 /// Reference bit-extraction path for [`fused_ternary_int8_matmul_grouped`].
@@ -1169,7 +1179,7 @@ fn fused_ternary_int8_matmul_grouped_fallback(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
@@ -1183,166 +1193,142 @@ fn fused_ternary_int8_matmul_grouped_fallback(
 
     out.fill(0.0);
 
-    // Parallelize over input rows
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut max_abs = 0.0f32;
-            for a in in_row.iter().take(k).map(|v| v.abs()) {
-                if a > max_abs {
-                    max_abs = a;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let (act_scale, inv_scale) = token_int8_scales(in_row);
+        let width = j_end - j_start;
+        let mut acc = vec![0i32; width];
+        let mut lut = [0i32; 16];
+        let mut cur_g = 0;
+
+        for t in (0..k).step_by(4) {
+            let g = t / gs;
+            if g != cur_g {
+                for j in j_start..j_end {
+                    let w_scale =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, cur_g);
+                    out_row[j - j_start] += acc[j - j_start] as f32 * w_scale;
+                }
+                acc.fill(0);
+                cur_g = g;
+            }
+
+            let nweights = (k - t).min(4);
+
+            let mut in_byte = 0u8;
+            let mut mag = [0i32; 4];
+            for off in 0..nweights {
+                let v = in_row[t + off] * inv_scale;
+                let q = (v.round() as i32).clamp(-127, 127);
+                if q > 0 {
+                    in_byte |= 1 << off;
+                }
+                let m_abs = if q >= 0 { q } else { -q };
+                mag[off] = m_abs;
+            }
+
+            let nlut = 1usize << nweights;
+            lut[0] = 0;
+            for (off, m) in mag.iter().enumerate().take(nweights) {
+                let step = 1 << off;
+                for mask in (step..nlut).rev() {
+                    if (mask & step) != 0 {
+                        lut[mask] = lut[mask ^ step] + *m;
+                    }
                 }
             }
-            let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-            let inv_scale = 1.0 / act_scale;
 
-            let mut acc = vec![0i32; n];
-            let mut lut = [0i32; 16];
-            let mut cur_g = 0;
+            let chunk_mask = !0u8 >> (8 - nweights);
+            let mut j = j_start;
+            while j < j_end {
+                let rem = j_end - j;
+                let ncols = rem.min(4);
 
-            for t in (0..k).step_by(4) {
-                let g = t / gs;
-                if g != cur_g {
-                    for j in 0..n {
-                        let w_scale = crate::ternary::ternary_group_scale(
-                            &weight.scales,
-                            num_groups,
-                            j,
-                            cur_g,
-                        );
-                        out_row[j] += acc[j] as f32 * w_scale;
-                    }
-                    acc.fill(0);
-                    cur_g = g;
-                }
-
-                let nweights = (k - t).min(4);
-
-                let mut in_byte = 0u8;
-                let mut mag = [0i32; 4];
+                let mut sign0 = 0u8;
+                let mut zero0 = 0u8;
+                let mut sign1 = 0u8;
+                let mut zero1 = 0u8;
+                let mut sign2 = 0u8;
+                let mut zero2 = 0u8;
+                let mut sign3 = 0u8;
+                let mut zero3 = 0u8;
                 for off in 0..nweights {
-                    let v = in_row[t + off] * inv_scale;
-                    let q = (v.round() as i32).clamp(-127, 127);
-                    if q > 0 {
-                        in_byte |= 1 << off;
+                    let bit_pos = t + off;
+                    let q = bit_pos / 4;
+                    let pos = bit_pos % 4;
+                    let byte0 = q * n + j;
+                    let b0 = data[byte0];
+                    if ((b0 >> (2 * pos)) & 1) == 1 {
+                        sign0 |= 1 << off;
                     }
-                    let m_abs = if q >= 0 { q } else { -q };
-                    mag[off] = m_abs;
-                }
-
-                let nlut = 1usize << nweights;
-                lut[0] = 0;
-                for (off, m) in mag.iter().enumerate().take(nweights) {
-                    let step = 1 << off;
-                    for mask in (step..nlut).rev() {
-                        if (mask & step) != 0 {
-                            lut[mask] = lut[mask ^ step] + *m;
-                        }
+                    if ((b0 >> (2 * pos + 1)) & 1) == 1 {
+                        zero0 |= 1 << off;
                     }
-                }
-
-                let chunk_mask = !0u8 >> (8 - nweights);
-                let mut j = 0;
-                while j < n {
-                    let rem = n - j;
-                    let ncols = rem.min(4);
-
-                    let mut sign0 = 0u8;
-                    let mut zero0 = 0u8;
-                    let mut sign1 = 0u8;
-                    let mut zero1 = 0u8;
-                    let mut sign2 = 0u8;
-                    let mut zero2 = 0u8;
-                    let mut sign3 = 0u8;
-                    let mut zero3 = 0u8;
-                    for off in 0..nweights {
-                        let bit_pos = t + off;
-                        let q = bit_pos / 4;
-                        let pos = bit_pos % 4;
-                        let byte0 = q * n + j;
-                        let b0 = data[byte0];
-                        if ((b0 >> (2 * pos)) & 1) == 1 {
-                            sign0 |= 1 << off;
-                        }
-                        if ((b0 >> (2 * pos + 1)) & 1) == 1 {
-                            zero0 |= 1 << off;
-                        }
-                        if rem > 1 {
-                            let byte1 = q * n + (j + 1);
-                            let b1 = data[byte1];
-                            if ((b1 >> (2 * pos)) & 1) == 1 {
-                                sign1 |= 1 << off;
-                            }
-                            if ((b1 >> (2 * pos + 1)) & 1) == 1 {
-                                zero1 |= 1 << off;
-                            }
-                        }
-                        if rem > 2 {
-                            let byte2 = q * n + (j + 2);
-                            let b2 = data[byte2];
-                            if ((b2 >> (2 * pos)) & 1) == 1 {
-                                sign2 |= 1 << off;
-                            }
-                            if ((b2 >> (2 * pos + 1)) & 1) == 1 {
-                                zero2 |= 1 << off;
-                            }
-                        }
-                        if rem > 3 {
-                            let byte3 = q * n + (j + 3);
-                            let b3 = data[byte3];
-                            if ((b3 >> (2 * pos)) & 1) == 1 {
-                                sign3 |= 1 << off;
-                            }
-                            if ((b3 >> (2 * pos + 1)) & 1) == 1 {
-                                zero3 |= 1 << off;
-                            }
-                        }
-                    }
-
-                    let nz0 = !zero0 & chunk_mask;
-                    let match0 = !(in_byte ^ sign0) & nz0;
-                    acc[j] += 2 * lut[match0 as usize] - lut[nz0 as usize];
                     if rem > 1 {
-                        let nz1 = !zero1 & chunk_mask;
-                        let match1 = !(in_byte ^ sign1) & nz1;
-                        acc[j + 1] += 2 * lut[match1 as usize] - lut[nz1 as usize];
+                        let byte1 = q * n + (j + 1);
+                        let b1 = data[byte1];
+                        if ((b1 >> (2 * pos)) & 1) == 1 {
+                            sign1 |= 1 << off;
+                        }
+                        if ((b1 >> (2 * pos + 1)) & 1) == 1 {
+                            zero1 |= 1 << off;
+                        }
                     }
                     if rem > 2 {
-                        let nz2 = !zero2 & chunk_mask;
-                        let match2 = !(in_byte ^ sign2) & nz2;
-                        acc[j + 2] += 2 * lut[match2 as usize] - lut[nz2 as usize];
+                        let byte2 = q * n + (j + 2);
+                        let b2 = data[byte2];
+                        if ((b2 >> (2 * pos)) & 1) == 1 {
+                            sign2 |= 1 << off;
+                        }
+                        if ((b2 >> (2 * pos + 1)) & 1) == 1 {
+                            zero2 |= 1 << off;
+                        }
                     }
                     if rem > 3 {
-                        let nz3 = !zero3 & chunk_mask;
-                        let match3 = !(in_byte ^ sign3) & nz3;
-                        acc[j + 3] += 2 * lut[match3 as usize] - lut[nz3 as usize];
+                        let byte3 = q * n + (j + 3);
+                        let b3 = data[byte3];
+                        if ((b3 >> (2 * pos)) & 1) == 1 {
+                            sign3 |= 1 << off;
+                        }
+                        if ((b3 >> (2 * pos + 1)) & 1) == 1 {
+                            zero3 |= 1 << off;
+                        }
                     }
-
-                    j += ncols;
                 }
-            }
 
-            for j in 0..n {
-                let w_scale =
-                    crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, cur_g);
-                out_row[j] += acc[j] as f32 * w_scale;
-            }
-            for o in out_row.iter_mut().take(n) {
-                *o *= act_scale;
-            }
+                let local = j - j_start;
+                let nz0 = !zero0 & chunk_mask;
+                let match0 = !(in_byte ^ sign0) & nz0;
+                acc[local] += 2 * lut[match0 as usize] - lut[nz0 as usize];
+                if rem > 1 {
+                    let nz1 = !zero1 & chunk_mask;
+                    let match1 = !(in_byte ^ sign1) & nz1;
+                    acc[local + 1] += 2 * lut[match1 as usize] - lut[nz1 as usize];
+                }
+                if rem > 2 {
+                    let nz2 = !zero2 & chunk_mask;
+                    let match2 = !(in_byte ^ sign2) & nz2;
+                    acc[local + 2] += 2 * lut[match2 as usize] - lut[nz2 as usize];
+                }
+                if rem > 3 {
+                    let nz3 = !zero3 & chunk_mask;
+                    let match3 = !(in_byte ^ sign3) & nz3;
+                    acc[local + 3] += 2 * lut[match3 as usize] - lut[nz3 as usize];
+                }
 
-            apply_outlier_correction(
-                out_row,
-                in_row,
-                weight,
-                1,
-                k,
-                n,
-                Some(act_scale),
-                Some(inv_scale),
-            );
-        });
+                j += ncols;
+            }
+        }
+
+        for j in j_start..j_end {
+            let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, cur_g);
+            out_row[j - j_start] += acc[j - j_start] as f32 * w_scale;
+        }
+        for o in out_row.iter_mut() {
+            *o *= act_scale;
+        }
+    });
+
+    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1358,12 +1344,20 @@ fn fused_ternary_int8_matmul_grouped_fallback(
 /// [`crate::ternary::binary_quantize`].
 pub fn quantize_binary(weight: &QuantizedTensor) -> QuantizedTensor {
     let n = weight.num_elements();
-    let k = if weight.shape.len() >= 2 { weight.shape[1] } else { 1 };
+    let k = if weight.shape.len() >= 2 {
+        weight.shape[1]
+    } else {
+        1
+    };
     let use_chunk_major = weight.shape.len() >= 2;
     let num_neurons = if use_chunk_major { n / k } else { 0 };
 
     let k_bytes = k.div_ceil(8);
-    let data_len = if use_chunk_major { num_neurons * k_bytes } else { k_bytes };
+    let data_len = if use_chunk_major {
+        num_neurons * k_bytes
+    } else {
+        k_bytes
+    };
     let mut data = vec![0u8; data_len];
 
     if use_chunk_major {
@@ -1706,14 +1700,18 @@ pub fn fused_ternary_matmul_gather(
                 let mut mag0 = [0.0f32; 4];
                 for off in 0..4 {
                     let val = in_row[cs0 + off];
-                    if val > 0.0 { in_byte0 |= 1 << off; }
+                    if val > 0.0 {
+                        in_byte0 |= 1 << off;
+                    }
                     mag0[off] = val.abs();
                 }
                 let mut lut0 = [0.0f32; 16];
                 for off in 0..4 {
                     let step = 1 << off;
                     for mask in (step..16).rev() {
-                        if (mask & step) != 0 { lut0[mask] = lut0[mask ^ step] + mag0[off]; }
+                        if (mask & step) != 0 {
+                            lut0[mask] = lut0[mask ^ step] + mag0[off];
+                        }
                     }
                 }
 
@@ -1723,14 +1721,18 @@ pub fn fused_ternary_matmul_gather(
                 let mut mag1 = [0.0f32; 4];
                 for off in 0..4 {
                     let val = in_row[cs1 + off];
-                    if val > 0.0 { in_byte1 |= 1 << off; }
+                    if val > 0.0 {
+                        in_byte1 |= 1 << off;
+                    }
                     mag1[off] = val.abs();
                 }
                 let mut lut1 = [0.0f32; 16];
                 for off in 0..4 {
                     let step = 1 << off;
                     for mask in (step..16).rev() {
-                        if (mask & step) != 0 { lut1[mask] = lut1[mask ^ step] + mag1[off]; }
+                        if (mask & step) != 0 {
+                            lut1[mask] = lut1[mask ^ step] + mag1[off];
+                        }
                     }
                 }
 
@@ -1798,14 +1800,18 @@ pub fn fused_ternary_matmul_gather(
                 let mut mag = [0.0f32; 4];
                 for off in 0..4 {
                     let val = in_row[cs + off];
-                    if val > 0.0 { in_byte |= 1 << off; }
+                    if val > 0.0 {
+                        in_byte |= 1 << off;
+                    }
                     mag[off] = val.abs();
                 }
                 let mut lut = [0.0f32; 16];
                 for off in 0..4 {
                     let step = 1 << off;
                     for mask in (step..16).rev() {
-                        if (mask & step) != 0 { lut[mask] = lut[mask ^ step] + mag[off]; }
+                        if (mask & step) != 0 {
+                            lut[mask] = lut[mask ^ step] + mag[off];
+                        }
                     }
                 }
                 let mut j = 0;
@@ -1913,53 +1919,69 @@ fn build_lut_q4_i32(xq: &[i32; 2]) -> [i32; 256] {
     t
 }
 
+/// Decode a packed Q4 nibble at output column `j`, reduction index `col`.
+#[inline(always)]
+fn q4_level_at(data: &[u8], n: usize, j: usize, col: usize) -> i32 {
+    let byte = data[(col / 2) * n + j];
+    let nibble = if col.is_multiple_of(2) {
+        byte & 0x0F
+    } else {
+        (byte >> 4) & 0x0F
+    };
+    q4_from_nibble(nibble)
+}
+
 /// Grouped 4-bit matmul with chunk-major packed layout.
 ///
-/// Processes 2 weights per byte using a 256-entry LUT per input pair.
-/// Recomputes the LUT at each group boundary when the scale changes.
+/// Processes 2 weights per byte using a 256-entry LUT per input pair. The LUT
+/// lives on the stack and the inner loop scans output columns, so each packed
+/// weight row is read sequentially. Decode (`m = 1`) parallelizes across those
+/// output columns.
 fn fused_q4_matmul_grouped_aligned(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
-    _m: usize,
+    m: usize,
     k: usize,
     n: usize,
 ) {
     let gs = weight.config.group_size;
     let data = &weight.data;
     let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
+    out.fill(0.0);
 
-    input
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .for_each(|(in_row, out_row)| {
-            let mut acc = vec![0.0f32; n];
-            for g in 0..num_groups {
-                let col_start = g * gs;
-                let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
-                let group_pairs = (col_end - col_start) / 2;
+    parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
+        let width = j_end - j_start;
+        let mut gacc = vec![0.0f32; width];
+        for g in 0..num_groups {
+            let col_start = g * gs;
+            let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
+            gacc.fill(0.0);
 
-                let mut luts = Vec::with_capacity(group_pairs);
-                for p in 0..group_pairs {
-                    let col = col_start + p * 2;
-                    let lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
-                    luts.push(lut);
+            let mut col = col_start;
+            while col + 1 < col_end {
+                let lut = build_lut_q4_f32(&[in_row[col], in_row[col + 1]]);
+                let wrow = &data[(col / 2) * n + j_start..(col / 2) * n + j_end];
+                for (jj, slot) in gacc.iter_mut().enumerate() {
+                    *slot += lut[wrow[jj] as usize];
                 }
-
-                for j in 0..n {
-                    let mut gacc = 0.0f32;
-                    for (p, lut) in luts.iter().enumerate() {
-                        let byte = data[((col_start + p * 2) / 2) * n + j];
-                        gacc += lut[byte as usize];
-                    }
-                    let scale = crate::q4::q4_scale(&weight.scales, num_groups, j, g);
-                    acc[j] += gacc * scale;
+                col += 2;
+            }
+            if col < col_end {
+                let x = in_row[col];
+                for j in j_start..j_end {
+                    gacc[j - j_start] += q4_level_at(data, n, j, col) as f32 * x;
                 }
             }
-            out_row.copy_from_slice(&acc);
-        });
 
-    apply_outlier_correction(out, input, weight, _m, k, n, None, None);
+            for j in j_start..j_end {
+                let scale = crate::q4::q4_scale(&weight.scales, num_groups, j, g);
+                out_row[j - j_start] += gacc[j - j_start] * scale;
+            }
+        }
+    });
+
+    apply_outlier_correction(out, input, weight, m, k, n, None, None);
 }
 
 /// Q4 grouped matmul with int8-quantized activations (A8 path).
@@ -1995,45 +2017,117 @@ pub fn fused_q4_int8_matmul(
     let data = &weight.data;
     let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
 
-    for v in out.iter_mut() {
-        *v = 0.0;
+    out.fill(0.0);
+
+    // `act_scales[i]` is `127 / absmax` (the inverse activation scale).
+    if parallel_over_output_cols(m, n) {
+        let chunk = output_col_chunk_len(n);
+        for i in 0..m {
+            let xq = &input_q[i * k..i * k + k];
+            let act_scale = act_scales[i];
+            let out_row = &mut out[i * n..i * n + n];
+            out_row
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, out_chunk)| {
+                    let j0 = ci * chunk;
+                    let j1 = j0 + out_chunk.len();
+                    q4_int8_accumulate_cols(
+                        xq, data, weight, out_chunk, j0, j1, k, n, gs, num_groups, act_scale,
+                    );
+                });
+        }
+    } else {
+        input_q
+            .par_chunks(k)
+            .zip(out.par_chunks_mut(n))
+            .enumerate()
+            .for_each(|(i, (xq, out_row))| {
+                q4_int8_accumulate_cols(
+                    xq,
+                    data,
+                    weight,
+                    out_row,
+                    0,
+                    n,
+                    k,
+                    n,
+                    gs,
+                    num_groups,
+                    act_scales[i],
+                );
+            });
     }
 
-    // Parallelize over output rows.
-    let _m = m;
-    input_q
-        .par_chunks(k)
-        .zip(out.par_chunks_mut(n))
-        .enumerate()
-        .for_each(|(i, (xq, out_row))| {
-            let act_scale = act_scales[i];
+    if weight.outliers.is_some() {
+        for i in 0..m {
+            let in_row = &input[i * k..i * k + k];
+            let out_row = &mut out[i * n..i * n + n];
+            // Convert the kernel's `127/absmax` scale into the `(act, inv)`
+            // pair expected by outlier correction.
+            let inv_scale = act_scales[i];
+            let act_scale = if inv_scale == 0.0 {
+                1.0
+            } else {
+                1.0 / inv_scale
+            };
+            apply_outlier_correction(
+                out_row,
+                in_row,
+                weight,
+                1,
+                k,
+                n,
+                Some(act_scale),
+                Some(inv_scale),
+            );
+        }
+    }
+}
 
-            for g in 0..num_groups {
-                let col_start = g * gs;
-                let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
-                let group_pairs = (col_end - col_start) / 2;
+/// Accumulate one Q4 int8 row (or a column slice of it) into `out_chunk`.
+#[allow(clippy::too_many_arguments)]
+fn q4_int8_accumulate_cols(
+    xq: &[i32],
+    data: &[u8],
+    weight: &QuantizedTensor,
+    out_chunk: &mut [f32],
+    j_start: usize,
+    j_end: usize,
+    k: usize,
+    n: usize,
+    gs: usize,
+    num_groups: usize,
+    act_scale: f32,
+) {
+    let width = j_end - j_start;
+    let mut gacc = vec![0i32; width];
+    for g in 0..num_groups {
+        let col_start = g * gs;
+        let col_end = if gs > 0 { (col_start + gs).min(k) } else { k };
+        gacc.fill(0);
 
-                // LUT for each pair of int8 activations in this group.
-                let mut luts = Vec::with_capacity(group_pairs);
-                for p in 0..group_pairs {
-                    let col = col_start + p * 2;
-                    let lut = build_lut_q4_i32(&[xq[col], xq[col + 1]]);
-                    luts.push(lut);
-                }
-
-                for j in 0..n {
-                    let mut acc = 0i32;
-                    for (p, lut) in luts.iter().enumerate() {
-                        let byte = data[((col_start + p * 2) / 2) * n + j];
-                        acc += lut[byte as usize];
-                    }
-                    let scale = crate::q4::q4_scale(&weight.scales, num_groups, j, g);
-                    out_row[j] += acc as f32 * (scale / act_scale);
-                }
+        let mut col = col_start;
+        while col + 1 < col_end {
+            let lut = build_lut_q4_i32(&[xq[col], xq[col + 1]]);
+            let wrow = &data[(col / 2) * n + j_start..(col / 2) * n + j_end];
+            for (jj, slot) in gacc.iter_mut().enumerate() {
+                *slot += lut[wrow[jj] as usize];
             }
-        });
+            col += 2;
+        }
+        if col < col_end {
+            let x = xq[col];
+            for j in j_start..j_end {
+                gacc[j - j_start] += q4_level_at(data, n, j, col) * x;
+            }
+        }
 
-    apply_outlier_correction(out, input, weight, _m, k, n, None, None);
+        for j in j_start..j_end {
+            let scale = crate::q4::q4_scale(&weight.scales, num_groups, j, g);
+            out_chunk[j - j_start] += gacc[j - j_start] as f32 * (scale / act_scale);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2403,10 +2497,10 @@ mod tests {
     fn test_fused_ternary_per_neuron_matches_reference() {
         use crate::ternary::quantize_per_neuron_with_threshold;
         let sizes = vec![
-            (4, 3),   // k%4==0 aligned, narrow
-            (64, 8),  // aligned, narrow
-            (16, 5),  // data layout quads = k/4 rows; n=5 narrow
-            (10, 6),  // non-aligned k
+            (4, 3),  // k%4==0 aligned, narrow
+            (64, 8), // aligned, narrow
+            (16, 5), // data layout quads = k/4 rows; n=5 narrow
+            (10, 6), // non-aligned k
             (576, 32),
         ];
         for &(k, n) in &sizes {
@@ -2890,8 +2984,7 @@ mod tests {
             let m = 3;
             let mut rng = Rng::new(300 + k as u64);
             let input_data: Vec<f32> = (0..m * k).map(|_| rng.next_gaussian()).collect();
-            let mut weight_data: Vec<f32> =
-                (0..n * k).map(|_| rng.next_gaussian()).collect();
+            let mut weight_data: Vec<f32> = (0..n * k).map(|_| rng.next_gaussian()).collect();
             // Fat tails so the 1% outlier map is non-empty and deterministic.
             let outlier_count = (((n * k) as f64) * 0.01).ceil() as usize;
             for i in 0..outlier_count {
@@ -3178,10 +3271,7 @@ mod tests {
             dot_ref_ref += out_ref[i] as f64 * out_ref[i] as f64;
         }
         let cos_sim = dot_ref_bin / (dot_ref_ref.sqrt() * dot_bin_bin.sqrt());
-        assert!(
-            cos_sim > 0.9,
-            "binary cosine similarity too low: {cos_sim}"
-        );
+        assert!(cos_sim > 0.9, "binary cosine similarity too low: {cos_sim}");
     }
 
     /// Reference W1A1 binary matmul: activations binarized to ±1 signs,
@@ -3270,7 +3360,9 @@ mod tests {
             .collect();
         let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
         let w_binary = crate::ternary::binary_quantize(&w_tensor);
-        let deq = crate::ternary::binary_dequantize(&w_binary).as_f32_slice().to_vec();
+        let deq = crate::ternary::binary_dequantize(&w_binary)
+            .as_f32_slice()
+            .to_vec();
         let scale = w_binary.scales[0];
         for i in 0..n * k {
             let expected = if weight_data[i] > 0.0 { scale } else { -scale };
@@ -3313,9 +3405,12 @@ mod tests {
             (32, 16, 4),
             (64, 32, 3),
             (128, 64, 2),
+            (1, 31, 17),
+            (1, 30, 9),
+            (2, 33, 7),
         ];
         for &(m, k, n) in &sizes {
-            let gs = (k / 2).max(2);
+            let gs = if k >= 8 { 8 } else { 2 };
             let weight_data: Vec<f32> = (0..n * k)
                 .map(|i| (i as f32 - (n * k / 2) as f32) / (n * k) as f32 * 7.0)
                 .collect();
@@ -3373,5 +3468,167 @@ mod tests {
                 out_ref[idx]
             );
         }
+    }
+
+    fn with_rayon_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("thread pool")
+            .install(f)
+    }
+
+    fn assert_bit_exact(a: &[f32], b: &[f32], label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{label}: bit mismatch at {i}: {x} vs {y}"
+            );
+        }
+    }
+
+    fn patterned_weights(n: usize, k: usize) -> Vec<f32> {
+        (0..n * k)
+            .map(|i| ((i * 13 % 97) as f32 - 48.0) / 17.0)
+            .collect()
+    }
+
+    fn patterned_input(m: usize, k: usize) -> Vec<f32> {
+        (0..m * k)
+            .map(|i| ((i * 7 % 31) as f32 - 15.0) / 11.0)
+            .collect()
+    }
+
+    #[test]
+    fn test_decode_single_vs_multi_thread_bit_exact() {
+        // Odd/unaligned shapes so column chunks and group tails are exercised.
+        let shapes = [
+            (1usize, 7usize, 5usize, 4usize),
+            (1, 8, 7, 4),
+            (1, 31, 17, 8),
+            (1, 30, 9, 8),
+            (2, 33, 11, 8),
+            (3, 16, 15, 4),
+            (8, 32, 7, 8),
+        ];
+
+        for &(m, k, n, gs_q4) in &shapes {
+            let weight_data = patterned_weights(n, k);
+            let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+            let input = patterned_input(m, k);
+
+            let gs_tern = if k >= 4 { 4 } else { 0 };
+            let w_tern = if gs_tern > 0 && k.is_multiple_of(4) {
+                quantize_grouped_with_outliers(&w_tensor, 0.0, gs_tern)
+            } else {
+                crate::ternary::ternary_quantize(&w_tensor)
+            };
+            let w_q4 = crate::q4::quantize_q4_grouped(&w_tensor, gs_q4);
+
+            let run = |threads: usize| {
+                with_rayon_threads(threads, || {
+                    let mut tern = vec![0.0f32; m * n];
+                    let mut tern_i8 = vec![0.0f32; m * n];
+                    let mut q4 = vec![0.0f32; m * n];
+                    let mut q4_i8 = vec![0.0f32; m * n];
+                    fused_ternary_matmul(&input, &w_tern, &mut tern, m, k, n);
+                    fused_ternary_int8_matmul(&input, &w_tern, &mut tern_i8, m, k, n);
+                    fused_q4_matmul(&input, &w_q4, &mut q4, m, k, n);
+                    fused_q4_int8_matmul(&input, &w_q4, &mut q4_i8, m, k, n);
+                    (tern, tern_i8, q4, q4_i8)
+                })
+            };
+
+            let (t1, i1, q1, qi1) = run(1);
+            let (t4, i4, q4o, qi4) = run(4);
+            let label = format!("m={m} k={k} n={n}");
+            assert_bit_exact(&t1, &t4, &format!("ternary f32 {label}"));
+            assert_bit_exact(&i1, &i4, &format!("ternary int8 {label}"));
+            assert_bit_exact(&q1, &q4o, &format!("q4 f32 {label}"));
+            assert_bit_exact(&qi1, &qi4, &format!("q4 int8 {label}"));
+        }
+    }
+
+    #[test]
+    fn test_ternary_decode_unaligned_matches_reference() {
+        let shapes = [(1usize, 7usize, 5usize), (1, 15, 9), (2, 6, 11), (3, 13, 7)];
+        for &(m, k, n) in &shapes {
+            let weight_data = patterned_weights(n, k);
+            let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+            let w_q = crate::ternary::ternary_quantize(&w_tensor);
+            let input = patterned_input(m, k);
+            let mut got = vec![0.0f32; m * n];
+            let mut reference = vec![0.0f32; m * n];
+            fused_ternary_matmul(&input, &w_q, &mut got, m, k, n);
+            ternary_matmul_ref(&input, &w_q, &mut reference, m, k, n);
+            for idx in 0..m * n {
+                assert!(
+                    (got[idx] - reference[idx]).abs() < 1e-4,
+                    "unaligned ternary mismatch ({m},{k},{n}) idx {idx}: {} vs {}",
+                    got[idx],
+                    reference[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_q4_int8_outlier_uses_quantized_activations() {
+        let m = 1;
+        let k = 16;
+        let n = 7;
+        let gs = 8;
+        let weight_data = patterned_weights(n, k);
+        let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+        let mut wq = crate::q4::quantize_q4_grouped(&w_tensor, gs);
+
+        // Keep two exact outliers so the correction path runs.
+        wq.outliers = Some(crate::scheme::OutlierMap {
+            indices: vec![3, (5 * k + 9) as u32],
+            values: vec![weight_data[3], weight_data[5 * k + 9]],
+        });
+
+        let input = patterned_input(m, k);
+        let mut got = vec![0.0f32; m * n];
+        fused_q4_int8_matmul(&input, &wq, &mut got, m, k, n);
+
+        // Reference: int8-quantize activations, dequantized Q4 matmul, then
+        // apply the same outlier correction with those quantized activations.
+        let mut absmax = 0.0f32;
+        for &v in &input {
+            absmax = absmax.max(v.abs());
+        }
+        let inv = if absmax == 0.0 { 1.0 } else { 127.0 / absmax };
+        let scale = 1.0 / inv;
+        let input_q: Vec<f32> = input
+            .iter()
+            .map(|&v| (v * inv).round().clamp(-127.0, 127.0) * scale)
+            .collect();
+        let mut expected = vec![0.0f32; m * n];
+        q4_matmul_ref(&input_q, &wq, &mut expected, m, k, n);
+        apply_outlier_correction(&mut expected, &input, &wq, m, k, n, Some(scale), Some(inv));
+
+        for idx in 0..m * n {
+            let denom = expected[idx].abs().max(1.0);
+            assert!(
+                ((got[idx] - expected[idx]).abs() / denom) < 0.05,
+                "q4 int8 outlier mismatch idx {idx}: got {} expected {}",
+                got[idx],
+                expected[idx]
+            );
+        }
+
+        // Passing the original f32 activations (the old `None` scales) would
+        // disagree with the integer path on at least one outlier row.
+        let mut wrong = vec![0.0f32; m * n];
+        q4_matmul_ref(&input_q, &wq, &mut wrong, m, k, n);
+        apply_outlier_correction(&mut wrong, &input, &wq, m, k, n, None, None);
+        let disagreed = got.iter().zip(&wrong).any(|(a, b)| (a - b).abs() > 1e-4);
+        assert!(
+            disagreed,
+            "int8 outlier correction should use quantized activations"
+        );
     }
 }
