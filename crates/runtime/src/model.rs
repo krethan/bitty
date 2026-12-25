@@ -331,9 +331,7 @@ impl Model {
     /// very different magnitudes keep their own scale, which materially
     /// reduces quantization error for negligible kernel cost.
     pub fn quantize_ternary(&mut self) {
-        self.quantize_ternary_with_config(&QuantConfig::ternary_grouped(
-            Self::DEFAULT_GROUP_SIZE,
-        ));
+        self.quantize_ternary_with_config(&QuantConfig::ternary_grouped(Self::DEFAULT_GROUP_SIZE));
     }
 
     /// Default per-group scale block size used by [`quantize_ternary`]. Must be
@@ -364,8 +362,7 @@ impl Model {
     /// global/grouped scale, since the `[vocab, hidden]` readout has large
     /// per-logit magnitude variation that a shared scale cannot represent.
     pub fn quantize_lm_head(&mut self, config: &QuantConfig) {
-        self.lm_head_q =
-            Some(BitLinear::from_linear_per_neuron(&self.lm_head, config));
+        self.lm_head_q = Some(BitLinear::from_linear_per_neuron(&self.lm_head, config));
     }
 
     /// Like [`quantize_ternary`], keeping the top `outlier_frac` fraction of
@@ -647,7 +644,14 @@ impl Model {
 
             if let Some(ref bit_layers) = self.bit_layers {
                 for (i, layer) in bit_layers.iter().enumerate() {
-                    hidden = layer.forward_batch_gpu(&hidden, Some(cache), i, positions, gpu);
+                    hidden = layer.forward_batch_gpu(
+                        &hidden,
+                        Some(cache),
+                        i,
+                        positions,
+                        gpu,
+                        self.rope_cache.as_ref(),
+                    );
                 }
             } else {
                 for (i, layer) in self.layers.iter().enumerate() {
@@ -670,7 +674,14 @@ impl Model {
 
         if let Some(ref bit_layers) = self.bit_layers {
             for (i, layer) in bit_layers.iter().enumerate() {
-                hidden = layer.forward_batch_gpu(&hidden, None, i, positions, gpu);
+                hidden = layer.forward_batch_gpu(
+                    &hidden,
+                    None,
+                    i,
+                    positions,
+                    gpu,
+                    self.rope_cache.as_ref(),
+                );
             }
         } else {
             for (i, layer) in self.layers.iter().enumerate() {
@@ -982,14 +993,35 @@ fn ffn_forward(
     gpu: Option<&GpuContext>,
 ) -> Tensor {
     match config.default_activation() {
-        Activation::SiluGated => {
+        Activation::SiluGated | Activation::GeluGated => {
             let up_out = up.forward_gpu(normed2, gpu);
             let gate_out = gate.forward_gpu(normed2, gpu);
-            down.forward_gpu(&silu_mul(&gate_out, &up_out), gpu)
+            down.forward_gpu(&activate_ffn(config, &up_out, Some(&gate_out)), gpu)
+        }
+        Activation::Gelu => {
+            let up_out = up.forward_gpu(normed2, gpu);
+            down.forward_gpu(&activate_ffn(config, &up_out, None), gpu)
+        }
+    }
+}
+
+/// Apply the configured FFN activation to already-projected tensors.
+///
+/// `gate_out` is required for gated activations (`SiluGated`, `GeluGated`)
+/// and ignored for plain `Gelu`. Shared by the FP32 and quantized layer
+/// forwards so both graphs dispatch the same nonlinearity.
+pub(crate) fn activate_ffn(
+    config: &ModelConfig,
+    up_out: &Tensor,
+    gate_out: Option<&Tensor>,
+) -> Tensor {
+    match config.default_activation() {
+        Activation::SiluGated => {
+            let gate_out = gate_out.expect("SiluGated FFN requires a gate projection");
+            silu_mul(gate_out, up_out)
         }
         Activation::GeluGated => {
-            let up_out = up.forward_gpu(normed2, gpu);
-            let gate_out = gate.forward_gpu(normed2, gpu);
+            let gate_out = gate_out.expect("GeluGated FFN requires a gate projection");
             let mut gate_gelu = Tensor::zeros(gate_out.shape(), DType::F32);
             bitllm_tensor::simd::f32_gelu_tanh(
                 gate_out.as_f32_slice(),
@@ -1001,13 +1033,12 @@ fn ffn_forward(
                 up_out.as_f32_slice(),
                 activated.as_f32_slice_mut(),
             );
-            down.forward_gpu(&activated, gpu)
+            activated
         }
         Activation::Gelu => {
-            let up_out = up.forward_gpu(normed2, gpu);
             let mut activated = Tensor::zeros(up_out.shape(), DType::F32);
             bitllm_tensor::simd::f32_gelu(up_out.as_f32_slice(), activated.as_f32_slice_mut());
-            down.forward_gpu(&activated, gpu)
+            activated
         }
     }
 }
@@ -1021,32 +1052,15 @@ fn ffn_record_activations(
     gate: &Linear,
 ) -> (Tensor, Tensor, Option<Tensor>) {
     match config.default_activation() {
-        Activation::SiluGated => {
+        Activation::SiluGated | Activation::GeluGated => {
             let up_out = up.forward(normed2);
             let gate_out = gate.forward(normed2);
-            let activated = silu_mul(&gate_out, &up_out);
-            (activated, up_out, Some(gate_out))
-        }
-        Activation::GeluGated => {
-            let up_out = up.forward(normed2);
-            let gate_out = gate.forward(normed2);
-            let mut gate_gelu = Tensor::zeros(gate_out.shape(), DType::F32);
-            bitllm_tensor::simd::f32_gelu_tanh(
-                gate_out.as_f32_slice(),
-                gate_gelu.as_f32_slice_mut(),
-            );
-            let mut activated = Tensor::zeros(gate_out.shape(), DType::F32);
-            bitllm_tensor::simd::f32_mul(
-                gate_gelu.as_f32_slice(),
-                up_out.as_f32_slice(),
-                activated.as_f32_slice_mut(),
-            );
+            let activated = activate_ffn(config, &up_out, Some(&gate_out));
             (activated, up_out, Some(gate_out))
         }
         Activation::Gelu => {
             let up_out = up.forward(normed2);
-            let mut activated = Tensor::zeros(up_out.shape(), DType::F32);
-            bitllm_tensor::simd::f32_gelu(up_out.as_f32_slice(), activated.as_f32_slice_mut());
+            let activated = activate_ffn(config, &up_out, None);
             (activated, up_out, None)
         }
     }

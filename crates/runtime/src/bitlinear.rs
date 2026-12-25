@@ -1,4 +1,4 @@
-use crate::layers::Linear;
+use crate::layers::{add_bias_1d, Linear};
 use bitllm_quantization::QuantConfig;
 use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
@@ -134,7 +134,7 @@ impl BitLinear {
                 if self.a8 {
                     fused_q4_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
                     if let Some(ref bias) = self.bias {
-                        result.add_assign(bias).unwrap();
+                        add_bias_1d(&mut result, bias);
                     }
                     return result;
                 } else {
@@ -145,7 +145,7 @@ impl BitLinear {
                 if self.a8 {
                     fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
                     if let Some(ref bias) = self.bias {
-                        result.add_assign(bias).unwrap();
+                        add_bias_1d(&mut result, bias);
                     }
                     return result;
                 } else {
@@ -155,7 +155,7 @@ impl BitLinear {
         }
 
         if let Some(ref bias) = self.bias {
-            result.add_assign(bias).unwrap();
+            add_bias_1d(&mut result, bias);
         }
 
         result
