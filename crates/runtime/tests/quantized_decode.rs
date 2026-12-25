@@ -189,8 +189,8 @@ fn with_qwen_biases(model: &mut Model) {
     let kv = model.config.num_kv_heads() * model.config.head_dim();
     let ff = model.config.ff_dim();
     for (li, layer) in model.layers.iter_mut().enumerate() {
-        // Dummy layers allocate square K/V when kv_heads == heads; GQA needs
-        // the real `[kv_out, hidden]` layout used by loaded checkpoints.
+        // Dummy layers now allocate GQA K/V as `[kv_out, hidden]`; keep the
+        // explicit rewrite so this fixture stays independent of Model::new.
         let k_data: Vec<f32> = (0..kv * hidden)
             .map(|i| ((((i + li) * 17) % 97) as f32 / 97.0 - 0.5) * 0.2)
             .collect();

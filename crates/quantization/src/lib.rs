@@ -1,6 +1,7 @@
 pub mod q4;
 pub mod qmatmul;
 pub mod scheme;
+pub(crate) mod simd;
 pub mod ternary;
 
 pub use q4::{q4_dequantize, q4_encode, quantize_q4_grouped};

@@ -947,11 +947,11 @@ fn create_dummy_layer(config: &ModelConfig) -> TransformerLayer {
         attention: Attention::new_with_qk_norm(
             Linear::new(Tensor::zeros(&[hidden, hidden], DType::F32), None),
             Linear::new(
-                Tensor::zeros(&[hidden, config.num_kv_heads() * head_dim], DType::F32),
+                Tensor::zeros(&[config.num_kv_heads() * head_dim, hidden], DType::F32),
                 None,
             ),
             Linear::new(
-                Tensor::zeros(&[hidden, config.num_kv_heads() * head_dim], DType::F32),
+                Tensor::zeros(&[config.num_kv_heads() * head_dim, hidden], DType::F32),
                 None,
             ),
             Linear::new(Tensor::zeros(&[hidden, hidden], DType::F32), None),

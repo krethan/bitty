@@ -19,6 +19,12 @@
 
 ### Performance
 
+- **AVX2/FMA quantized decode**: ternary and Q4 matmul unpack packed weights
+  with `vpshufb` and accumulate across output columns with FMA (f32) or i32
+  MACs (A8). Scalar LUT kernels remain the fallback. On this VM, SmolLM2-135M
+  shape decode rose from 14.6 to 43.0 tok/s (Q4) and 25.1 to 35.5 tok/s
+  (ternary), both ahead of FP32 (17.0 tok/s).
+
 ### Changed
 - **Ternary quantize/dequantize**: switched from `get_flat_f32`/`set_flat_f32` (per-element dtype dispatch + byte-by-byte copy) to direct `as_f32_slice()`/`as_f32_slice_mut()` access. **~2x quantize, ~1.4x dequantize** (1024×1024: 11.1ms → 6.0ms quantize, 5.9ms → 4.2ms dequantize).
 - **`Tensor::dot`** (FP32 matmul): replaced naive scalar implementation with a SIMD-accelerated path. Single-row inputs use `simd::f32_dot`; multi-row inputs get an in-place transpose via direct slice access (8–16x faster than the byte-by-byte `Tensor::transpose`), then dispatch to `simd::f32_matmul`. **2.5x–10x faster** depending on size (512: 31.6ms → 12.8ms; 1024: 623ms → 104ms; 2048: 10.2s → 1.0s).
