@@ -737,9 +737,13 @@ mod tests {
         let hidden = ModelConfig::tiny_test().hidden_size;
         let mut fp32 = TransformerLayer::new_dummy(&ModelConfig::tiny_test());
         randomize_layer(&mut fp32);
-        fp32.attention.q_proj.bias = Some(Tensor::random(&[hidden], DType::F32));
-        fp32.ffn_up.bias = Some(Tensor::random(&[fp32.config.ff_dim()], DType::F32));
-        fp32.ffn_down.bias = Some(Tensor::random(&[hidden], DType::F32));
+        let bias = |n: usize| {
+            let data: Vec<f32> = (0..n).map(|i| 0.05 * ((i % 7) as f32 - 3.0)).collect();
+            Tensor::from_slice(&data, &[n])
+        };
+        fp32.attention.q_proj.bias = Some(bias(hidden));
+        fp32.ffn_up.bias = Some(bias(fp32.config.ff_dim()));
+        fp32.ffn_down.bias = Some(bias(hidden));
 
         let quant = QuantConfig::ternary().without_a8();
         let bit = BitTransformerLayer::from_fp32_layer_q(&fp32, &quant);
@@ -755,6 +759,16 @@ mod tests {
         assert!(
             diff < 5e-3,
             "quantized layer dropped or mis-broadcast projection bias (max abs diff {diff})"
+        );
+
+        let mut no_bias = fp32_from_dequant(&bit, &fp32);
+        no_bias.attention.q_proj.bias = None;
+        no_bias.ffn_up.bias = None;
+        no_bias.ffn_down.bias = None;
+        let dropped = max_abs_diff(&got, &no_bias.forward(&input, None, 0, 0));
+        assert!(
+            dropped > diff * 10.0 && dropped > 1e-2,
+            "projection bias must change the quantized output (match {diff}, dropped {dropped})"
         );
     }
 
