@@ -4,7 +4,7 @@
 use bitllm_quantization::QuantConfig;
 use bitllm_runtime::embed_quant::{compressed_lm_head, with_scalar_embed, CompressedMatrix};
 use bitllm_runtime::layers::Linear;
-use bitllm_runtime::{EmbedDType, Model, ModelConfig, PACKED_VERSION, PACKED_VERSION_V2};
+use bitllm_runtime::{EmbedDType, Model, ModelConfig, PACKED_VERSION, PACKED_VERSION_V3};
 use bitllm_tensor::Tensor;
 use std::fs;
 use std::io;
@@ -107,7 +107,7 @@ fn checkpoint_version(bytes: &[u8]) -> u32 {
 fn fp32_v1_round_trip_still_loads() {
     let mut model = quantized_model(true);
     let path = temp_path("fp32_v1");
-    model.save_quantized(&path).unwrap();
+    model.save_quantized_version(&path, PACKED_VERSION).unwrap();
     let bytes = fs::read(&path).unwrap();
     assert_eq!(checkpoint_version(&bytes), PACKED_VERSION);
     let mut loaded = Model::load_quantized_from_bytes(&bytes).unwrap();
@@ -145,11 +145,7 @@ fn round_trip_dtype(dtype: EmbedDType, tied: bool, label: &str) {
     let path = temp_path(label);
     model.save_quantized(&path).unwrap();
     let bytes = fs::read(&path).unwrap();
-    if dtype == EmbedDType::Fp32 {
-        assert_eq!(checkpoint_version(&bytes), PACKED_VERSION);
-    } else {
-        assert_eq!(checkpoint_version(&bytes), PACKED_VERSION_V2);
-    }
+    assert_eq!(checkpoint_version(&bytes), PACKED_VERSION_V3);
     let mut loaded = Model::load_quantized_from_bytes(&bytes).unwrap();
     fs::remove_file(&path).ok();
 

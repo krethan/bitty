@@ -1,5 +1,6 @@
 //! Packed quantized checkpoint size and load time vs FP32 quantize-on-load.
-//! Also reports F16/Q8 embedding compression and `lm_head` decode latency.
+//! Also reports F16/Q8 embedding compression, mmap vs eager load, RSS, and
+//! `lm_head` decode latency.
 //!
 //! ```bash
 //! cargo run --release -p bitllm-runtime --example packed_checkpoint_bench
@@ -11,6 +12,7 @@ use bitllm_quantization::QuantConfig;
 use bitllm_runtime::{EmbedDType, Model, ModelConfig};
 use bitllm_tensor::Tensor;
 use std::env;
+use std::fs;
 use std::time::Instant;
 
 fn shape_config(name: &str) -> ModelConfig {
@@ -82,6 +84,111 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+fn rss_kb() -> u64 {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn drop_file_cache(path: &std::path::Path) {
+    if let Ok(file) = fs::File::open(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            libc_fadvise_dontneed(file.as_raw_fd());
+        }
+        let _ = file;
+    }
+}
+
+#[cfg(unix)]
+fn libc_fadvise_dontneed(fd: i32) {
+    // POSIX_FADV_DONTNEED = 4 on Linux. Best-effort; ignore failures.
+    unsafe {
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        let _ = posix_fadvise(fd, 0, 0, 4);
+    }
+}
+
+fn mapped_packed_bytes(model: &Model) -> (u64, u64) {
+    let mut mapped = 0u64;
+    let mut copied = 0u64;
+    if let Some(layers) = model.bit_layers.as_ref() {
+        for layer in layers {
+            for lin in [
+                &layer.attention.q_proj,
+                &layer.attention.k_proj,
+                &layer.attention.v_proj,
+                &layer.attention.o_proj,
+                &layer.ffn_up,
+                &layer.ffn_gate,
+                &layer.ffn_down,
+            ] {
+                let n = lin.weight_q.data.len() as u64;
+                if lin.weight_q.data.is_mapped() {
+                    mapped += n;
+                } else {
+                    copied += n;
+                }
+            }
+        }
+    }
+    if let Some(head) = model.lm_head_q.as_ref() {
+        let n = head.weight_q.data.len() as u64;
+        if head.weight_q.data.is_mapped() {
+            mapped += n;
+        } else {
+            copied += n;
+        }
+    }
+    if let Some(table) = model.embedding.compressed.as_ref() {
+        let n = table.nbytes() as u64;
+        if table.payload_is_mapped() {
+            mapped += n;
+        } else {
+            copied += n;
+        }
+    }
+    (mapped, copied)
+}
+
+fn decode_metrics(model: &mut Model, hidden_size: usize) -> (f64, f64, f64) {
+    let prompt = [1u32, 2, 3, 4];
+    model.clear_cache();
+    let t_first = Instant::now();
+    let _ = model.forward(&prompt);
+    let first_ms = t_first.elapsed().as_secs_f64() * 1e3;
+    let decode_steps = 8usize;
+    let t_dec = Instant::now();
+    for i in 0..decode_steps {
+        let _ = model.forward(&[((i % 7) + 1) as u32]);
+    }
+    let decode_us = t_dec.elapsed().as_secs_f64() * 1e6 / decode_steps as f64;
+    let tok_s = 1e6 / decode_us.max(1e-9);
+
+    model.clear_cache();
+    let hidden = model.forward_hidden(&prompt, 0, None);
+    let last = hidden.shape()[0] - 1;
+    let row = Tensor::from_slice(
+        &hidden.as_f32_slice()[last * hidden_size..(last + 1) * hidden_size],
+        &[1, hidden_size],
+    );
+    let _ = model.lm_head_logits(&row);
+    (first_ms, tok_s, decode_us)
+}
+
 fn bench_shape(name: &str) {
     let config = shape_config(name);
     println!(
@@ -133,24 +240,40 @@ fn bench_shape(name: &str) {
             let save_elapsed = t_save.elapsed();
             let file_bytes = std::fs::metadata(&path).unwrap().len();
 
-            let t_load = Instant::now();
-            let mut loaded = Model::load_quantized(&path).unwrap();
-            let load_elapsed = t_load.elapsed();
+            drop_file_cache(&path);
+            let rss_before_eager = rss_kb();
+            let t_eager = Instant::now();
+            let mut eager = Model::load_quantized_eager(&path).unwrap();
+            let eager_cold = t_eager.elapsed();
+            let rss_after_eager = rss_kb();
+            let t_eager_warm = Instant::now();
+            let eager_warm_model = Model::load_quantized_eager(&path).unwrap();
+            let eager_warm = t_eager_warm.elapsed();
+            drop(eager_warm_model);
+            let (eager_mapped, eager_copied) = mapped_packed_bytes(&eager);
+            let (eager_first_ms, eager_tok_s, eager_decode_us) =
+                decode_metrics(&mut eager, hidden_size);
+            drop(eager);
+
+            drop_file_cache(&path);
+            let rss_before_mmap = rss_kb();
+            let t_mmap = Instant::now();
+            let mut loaded = Model::load_quantized_mmap(&path).unwrap();
+            let mmap_cold = t_mmap.elapsed();
+            let rss_after_mmap = rss_kb();
+            let t_mmap_warm = Instant::now();
+            let mmap_warm_model = Model::load_quantized_mmap(&path).unwrap();
+            let mmap_warm = t_mmap_warm.elapsed();
+            drop(mmap_warm_model);
+
             assert!(loaded.is_quantized());
             assert_eq!(loaded.embed_dtype(), embed_dtype);
+            let (mapped_bytes, copied_bytes) = mapped_packed_bytes(&loaded);
+            let (mmap_first_ms, mmap_tok_s, mmap_decode_us) =
+                decode_metrics(&mut loaded, hidden_size);
 
+            loaded.clear_cache();
             let prompt = [1u32, 2, 3, 4];
-            loaded.clear_cache();
-            let _ = loaded.forward(&prompt);
-            let decode_steps = 8usize;
-            let t_dec = Instant::now();
-            for i in 0..decode_steps {
-                let _ = loaded.forward(&[((i % 7) + 1) as u32]);
-            }
-            let decode_us = t_dec.elapsed().as_secs_f64() * 1e6 / decode_steps as f64;
-            let tok_s = 1e6 / decode_us.max(1e-9);
-
-            loaded.clear_cache();
             let hidden = loaded.forward_hidden(&prompt, 0, None);
             let last = hidden.shape()[0] - 1;
             let row = Tensor::from_slice(
@@ -173,17 +296,33 @@ fn bench_shape(name: &str) {
                 fp32_bytes as f64 / file_bytes.max(1) as f64
             );
             println!(
-                "  quantize {:.2?}  save {:.2?}  packed load {:.2?} ({:.1} ms)  FP32 clone+quantize {:.2?}  load speedup {:.2}x",
-                quantize_elapsed,
-                save_elapsed,
-                load_elapsed,
-                load_elapsed.as_secs_f64() * 1e3,
-                onload_elapsed,
-                onload_elapsed.as_secs_f64() / load_elapsed.as_secs_f64().max(1e-9)
+                "  quantize {:.2?}  save {:.2?}  FP32 clone+quantize {:.2?}",
+                quantize_elapsed, save_elapsed, onload_elapsed
             );
             println!(
-                "  lm_head decode {:.1} µs/step  end-to-end decode {:.1} tok/s ({:.1} µs/step)",
-                head_us, tok_s, decode_us
+                "  eager load cold {:.1} ms  warm {:.1} ms  RSS {:+} KiB  mapped {} B  copied {} B",
+                eager_cold.as_secs_f64() * 1e3,
+                eager_warm.as_secs_f64() * 1e3,
+                rss_after_eager as i64 - rss_before_eager as i64,
+                eager_mapped,
+                eager_copied
+            );
+            println!(
+                "  mmap  load cold {:.1} ms  warm {:.1} ms  RSS {:+} KiB  mapped {} B  copied {} B  speedup {:.2}x",
+                mmap_cold.as_secs_f64() * 1e3,
+                mmap_warm.as_secs_f64() * 1e3,
+                rss_after_mmap as i64 - rss_before_mmap as i64,
+                mapped_bytes,
+                copied_bytes,
+                eager_cold.as_secs_f64() / mmap_cold.as_secs_f64().max(1e-9)
+            );
+            println!(
+                "  eager first-token {:.1} ms  decode {:.1} tok/s ({:.1} µs/step)",
+                eager_first_ms, eager_tok_s, eager_decode_us
+            );
+            println!(
+                "  mmap  first-token {:.1} ms  decode {:.1} tok/s ({:.1} µs/step)  lm_head {:.1} µs/step",
+                mmap_first_ms, mmap_tok_s, mmap_decode_us, head_us
             );
             std::fs::remove_file(&path).ok();
         }

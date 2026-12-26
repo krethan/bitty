@@ -87,6 +87,11 @@ pub struct ModelSourceArgs {
     /// `--embed-dtype` when omitted. Tied models always match embeddings.
     #[arg(long)]
     pub lm_head_dtype: Option<String>,
+
+    /// Eagerly read packed `.bittyq` checkpoints onto the heap instead of
+    /// memory-mapping them. Packed `serve`/`generate` loads mmap by default.
+    #[arg(long)]
+    pub no_mmap: bool,
 }
 
 impl ModelSourceArgs {
@@ -111,6 +116,7 @@ impl ModelSourceArgs {
             }),
             embed_dtype: Some(self.embed_dtype.clone()),
             lm_head_dtype: self.lm_head_dtype.clone(),
+            mmap: !self.no_mmap,
             device,
         }
     }

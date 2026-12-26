@@ -16,5 +16,6 @@ rayon.workspace = true
 num_cpus.workspace = true
 byteorder.workspace = true
 wide.workspace = true
+memmap2 = "0.9"
 
 bitllm-tensor = { path = "../tensor" }

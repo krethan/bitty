@@ -1,3 +1,4 @@
+use crate::storage::ByteStorage;
 use bitllm_tensor::DType;
 use serde::{Deserialize, Serialize};
 use std::mem::size_of;
@@ -255,7 +256,9 @@ pub struct OutlierMap {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantizedTensor {
-    pub data: Vec<u8>,
+    /// Packed ternary / Q4 / binary weights. Heap-owned after quantize, or a
+    /// zero-copy mmap slice after [`ByteStorage::mapped`] checkpoint load.
+    pub data: ByteStorage,
     pub shape: Vec<usize>,
     pub scales: Vec<f32>,
     pub config: QuantConfig,

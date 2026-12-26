@@ -36,6 +36,8 @@ pub struct ModelLoadOptions {
     pub embed_dtype: Option<String>,
     /// Untied `lm_head` dtype. `None` defaults to [`Self::embed_dtype`].
     pub lm_head_dtype: Option<String>,
+    /// Memory-map packed `.bittyq` files (default). Set false for an eager heap read.
+    pub mmap: bool,
     pub device: bitllm_tensor::Device,
 }
 
@@ -57,6 +59,7 @@ impl Default for ModelLoadOptions {
             kv_cache: None,
             embed_dtype: None,
             lm_head_dtype: None,
+            mmap: true,
             device: bitllm_tensor::Device::Cpu,
         }
     }
@@ -247,9 +250,17 @@ fn reject_packed_requant(opts: &ModelLoadOptions) -> anyhow::Result<()> {
 
 fn load_packed_model(path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
     reject_packed_requant(opts)?;
-    log::info!("Loading packed quantized checkpoint from {}", path);
-    let model = Model::load_quantized(Path::new(path))
-        .with_context(|| format!("Failed to load packed quantized checkpoint {path}"))?;
+    log::info!(
+        "Loading packed quantized checkpoint from {} ({})",
+        path,
+        if opts.mmap { "mmap" } else { "eager" }
+    );
+    let model = if opts.mmap {
+        Model::load_quantized_mmap(Path::new(path))
+    } else {
+        Model::load_quantized_eager(Path::new(path))
+    }
+    .with_context(|| format!("Failed to load packed quantized checkpoint {path}"))?;
     anyhow::ensure!(
         model.is_quantized(),
         "packed checkpoint did not reconstruct quantized layers"

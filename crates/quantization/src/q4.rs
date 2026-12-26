@@ -81,7 +81,7 @@ pub fn quantize_q4_grouped(tensor: &Tensor, group_size: usize) -> QuantizedTenso
 
     let config = QuantConfig::q4_grouped(group_size);
     QuantizedTensor {
-        data,
+        data: data.into(),
         shape: tensor.shape().to_vec(),
         scales,
         config,

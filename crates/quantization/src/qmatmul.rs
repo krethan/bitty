@@ -1508,7 +1508,7 @@ pub fn quantize_binary(weight: &QuantizedTensor) -> QuantizedTensor {
     }
 
     QuantizedTensor {
-        data,
+        data: data.into(),
         shape: weight.shape.clone(),
         scales: weight.scales.clone(),
         config: QuantConfig::binary(),

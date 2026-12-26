@@ -266,6 +266,7 @@ dependencies = [
  "byteorder",
  "hex",
  "log",
+ "memmap2",
  "num_cpus",
  "rand",
  "rayon",
