@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use std::sync::Arc;
 
-use crate::loader::{load_model, ModelLoadOptions};
+use crate::loader::{apply_embed_compression, load_model, ModelLoadOptions};
 use crate::metrics::Metrics;
 use crate::server::{create_router, AppState};
 use crate::worker::{InferenceWorker, DEFAULT_QUEUE_CAPACITY};
@@ -75,6 +75,18 @@ pub struct ModelSourceArgs {
     /// Shorthand for `--kv-cache q8`.
     #[arg(long)]
     pub kv_q8: bool,
+
+    /// Token embedding storage in a packed checkpoint: `fp32` (default),
+    /// `f16`, or `q8`. Applied after `--quantize` or when rewriting a packed
+    /// `--model`. Packed `serve`/`generate` loads use the dtype stored in the
+    /// file and ignore this flag.
+    #[arg(long, default_value = "fp32")]
+    pub embed_dtype: String,
+
+    /// Untied `lm_head` storage: `fp32`, `f16`, or `q8`. Defaults to
+    /// `--embed-dtype` when omitted. Tied models always match embeddings.
+    #[arg(long)]
+    pub lm_head_dtype: Option<String>,
 }
 
 impl ModelSourceArgs {
@@ -97,6 +109,8 @@ impl ModelSourceArgs {
             } else {
                 self.kv_cache.clone()
             }),
+            embed_dtype: Some(self.embed_dtype.clone()),
+            lm_head_dtype: self.lm_head_dtype.clone(),
             device,
         }
     }
@@ -229,11 +243,12 @@ pub async fn run() -> anyhow::Result<()> {
                 "quantize requires --quantize ternary|q4|binary (or an already packed --model)"
             );
             let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
-            let loaded = load_model(&opts)?;
+            let mut loaded = load_model(&opts)?;
             anyhow::ensure!(
                 loaded.model.is_quantized(),
                 "quantize did not produce packed layers"
             );
+            apply_embed_compression(&mut loaded.model, &opts)?;
             loaded
                 .model
                 .save_quantized(std::path::Path::new(&output))

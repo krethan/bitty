@@ -21,6 +21,9 @@ cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --all-
 # Q8 KV-cache memory, attention microbench, long-context decode
 cargo run --release -p bitllm-runtime --example attention_kv_bench
 
+# Packed .bittyq size, load time, and F16/Q8 embedding / lm_head latency
+cargo run --release -p bitllm-runtime --example packed_checkpoint_bench -- --all-shapes
+
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 
@@ -45,6 +48,23 @@ QAT_STATE.md records effective Q4 compression of about **7.1×** at group size
 64 (gs=64), **6.4×** at gs=32, and **5×** at gs=16, after per-row group scales.
 Ternary weights use the same 2-bit packing; BitNet b1.58 reconstruction uses a
 mean-absolute scale and a 0.5 zero threshold.
+
+### Packed `.bittyq` embeddings (`packed_checkpoint_bench`, this VM)
+
+Tied SmolLM2-135M shape (`vocab=49152`, `hidden=576`, 30 layers, GQA 9/3).
+FP32 weights are 621.13 MiB. Embeddings/`lm_head` default to FP32.
+
+| Scheme | Embed | File MiB | Ratio vs FP32 | Load ms | `lm_head` µs/step |
+|---|---|---:|---:|---:|---:|
+| ternary | fp32 | 139.79 | 4.44× | 169.2 | 14919 |
+| ternary | f16 | 85.79 | 7.24× | 85.3 | 3455 |
+| ternary | q8 | 62.17 | 9.99× | 45.4 | 1676 |
+| Q4 | fp32 | 165.10 | 3.76× | 378.7 | 12904 |
+| Q4 | f16 | 111.10 | 5.59× | 101.5 | 3017 |
+| Q4 | q8 | 87.48 | 7.10× | 61.7 | 1822 |
+
+h1024 (`vocab=4096`, 8 layers): ternary files are 72.07 / 56.07 / 49.07 MiB
+for fp32 / f16 / q8 embeddings; Q4 files are 104.07 / 88.07 / 81.07 MiB.
 
 ## FP32 model quality
 

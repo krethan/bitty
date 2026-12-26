@@ -157,14 +157,19 @@ each FP32 `TransformerLayer` with a `BitTransformerLayer` whose seven
 projections (`q,k,v,o,up,gate,down`) are `BitLinear` packed weights. The same
 path accepts ternary, Q4, and binary `QuantConfig`s. Embeddings, norms, and
 (by default) `lm_head` stay FP32. `quantize_lm_head` optionally packs the
-readout with per-neuron scales.
+readout with per-neuron scales. Packed `.bittyq` files may instead store
+embeddings and an untied `lm_head` as F16 or Q8 (`Q8_0`-style 32-dim block
+scales). Those tables stay compressed in memory: lookup dequantizes one row,
+and `lm_head` uses AVX2+FMA dots (`BITTY_FORCE_SCALAR=1` keeps the scalar
+path).
 
 The `bitllm serve` / `load_model` path loads FP32 weights from SafeTensors,
 GGUF, or a built-in config, optionally restores a `BITTYQAT1` latent
 checkpoint (`--latent`), then packs every layer. CLI knobs: `--quantize
 ternary|q4|binary`, `--quant-group-size`, `--quant-bitnet`,
 `--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`,
-`--kv-cache fp32|q8`, `--kv-q8`.
+`--kv-cache fp32|q8`, `--kv-q8`, `--embed-dtype fp32|f16|q8`,
+`--lm-head-dtype fp32|f16|q8`.
 
 Sampling: greedy, temperature, top-k, top-p.
 

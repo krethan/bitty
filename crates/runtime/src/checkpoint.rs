@@ -10,6 +10,8 @@
 use crate::bitlinear::BitLinear;
 use crate::bittransformer::{BitAttention, BitTransformerLayer};
 use crate::config::ModelConfig;
+use crate::embed_quant::{CompressedMatrix, EmbedDType};
+use crate::kv_cache::{q8_n_blocks, Q8_BLOCK};
 use crate::layers::{Embedding, Linear, NormKind, RmsNorm};
 use crate::model::Model;
 use bitllm_quantization::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor, ScaleMode};
@@ -19,11 +21,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Magic header of the packed quantized checkpoint format.
 pub const PACKED_MAGIC: &[u8] = b"BITTYQNT1\n";
-/// Current on-disk format version.
+/// Current on-disk format version for FP32 embeddings / `lm_head`.
 pub const PACKED_VERSION: u32 = 1;
+/// Format version used when embeddings or `lm_head` are stored as F16 or Q8.
+pub const PACKED_VERSION_V2: u32 = 2;
 /// Default file extension for packed quantized checkpoints.
 pub const PACKED_EXTENSION: &str = "bittyq";
 
@@ -34,6 +39,8 @@ const MAX_NDIM: u8 = 4;
 
 const KIND_F32: u8 = 1;
 const KIND_PACKED: u8 = 2;
+const KIND_F16: u8 = 3;
+const KIND_Q8: u8 = 4;
 
 /// Header metadata persisted as JSON after the magic/version prefix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +50,16 @@ pub struct PackedCheckpointHeader {
     pub tied_embeddings: bool,
     pub lm_head_quantized: bool,
     pub num_layers: usize,
+    /// Token embedding dtype: `fp32` (v1 default), `f16`, or `q8`.
+    #[serde(default = "default_fp32_dtype")]
+    pub embed_dtype: String,
+    /// Untied `lm_head` dtype. Tied checkpoints reuse `embed_dtype`.
+    #[serde(default = "default_fp32_dtype")]
+    pub lm_head_dtype: String,
+}
+
+fn default_fp32_dtype() -> String {
+    "fp32".to_string()
 }
 
 /// Detect a packed quantized checkpoint by magic bytes, independent of extension.
@@ -166,6 +183,22 @@ impl<W: Write> Writer<W> {
         self.write_all(bytes)
     }
 
+    fn u16_slice(&mut self, data: &[u16]) -> io::Result<()> {
+        let mut buf = [0u8; 4096 * 2];
+        for chunk in data.chunks(4096) {
+            for (i, v) in chunk.iter().enumerate() {
+                buf[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            self.write_all(&buf[..chunk.len() * 2])?;
+        }
+        Ok(())
+    }
+
+    fn i8_slice(&mut self, data: &[i8]) -> io::Result<()> {
+        let bytes: Vec<u8> = data.iter().map(|&v| v as u8).collect();
+        self.write_all(&bytes)
+    }
+
     fn f32_slice(&mut self, data: &[f32]) -> io::Result<()> {
         let mut buf = [0u8; 4096 * 4];
         for chunk in data.chunks(4096) {
@@ -256,6 +289,23 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| invalid("tensor name is not valid UTF-8"))
     }
 
+    fn u16_vec(&mut self, n: usize) -> io::Result<Vec<u16>> {
+        let nbytes = n
+            .checked_mul(2)
+            .ok_or_else(|| invalid("f16 vector length overflow"))?;
+        let bytes = self.take(nbytes)?;
+        let mut out = Vec::with_capacity(n);
+        for chunk in bytes.as_chunks::<2>().0 {
+            out.push(u16::from_le_bytes(*chunk));
+        }
+        Ok(out)
+    }
+
+    fn i8_vec(&mut self, n: usize) -> io::Result<Vec<i8>> {
+        let bytes = self.take(n)?;
+        Ok(bytes.iter().map(|&b| b as i8).collect())
+    }
+
     fn f32_vec(&mut self, n: usize) -> io::Result<Vec<f32>> {
         let nbytes = n
             .checked_mul(4)
@@ -282,8 +332,20 @@ impl<'a> Reader<'a> {
 }
 
 enum SavedTensor {
-    F32 { shape: Vec<usize>, data: Vec<f32> },
+    F32 {
+        shape: Vec<usize>,
+        data: Vec<f32>,
+    },
     Packed(SavedPacked),
+    F16 {
+        shape: Vec<usize>,
+        data: Vec<u16>,
+    },
+    Q8 {
+        shape: Vec<usize>,
+        data: Vec<i8>,
+        scales: Vec<f32>,
+    },
 }
 
 struct SavedPacked {
@@ -295,6 +357,123 @@ struct SavedPacked {
     outliers: Option<OutlierMap>,
     bias: Option<Vec<f32>>,
     a8: bool,
+}
+
+fn expected_f16_nbytes(shape: &[usize]) -> io::Result<usize> {
+    let mut n = 1usize;
+    for &d in shape {
+        n = n
+            .checked_mul(d)
+            .ok_or_else(|| invalid("tensor element count overflow"))?;
+    }
+    n.checked_mul(2)
+        .ok_or_else(|| invalid("f16 tensor byte length overflow"))
+}
+
+fn expected_q8_nbytes(rows: usize, cols: usize) -> io::Result<(usize, usize, usize)> {
+    let n_blocks = q8_n_blocks(cols);
+    let n_scales = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| invalid("q8 scale count overflow"))?;
+    let n_data = rows
+        .checked_mul(cols)
+        .ok_or_else(|| invalid("q8 payload length overflow"))?;
+    let nbytes = n_scales
+        .checked_mul(4)
+        .and_then(|s| s.checked_add(n_data))
+        .ok_or_else(|| invalid("q8 tensor byte length overflow"))?;
+    Ok((n_scales, n_data, nbytes))
+}
+
+fn write_shape<W: Write>(w: &mut Writer<W>, name: &str, shape: &[usize]) -> io::Result<()> {
+    if shape.len() > MAX_NDIM as usize {
+        return Err(invalid(format!(
+            "tensor {name} has rank {}, max {MAX_NDIM}",
+            shape.len()
+        )));
+    }
+    w.u8(shape.len() as u8)?;
+    for &d in shape {
+        w.u32(d as u32)?;
+    }
+    Ok(())
+}
+
+fn write_f16_matrix<W: Write>(
+    w: &mut Writer<W>,
+    name: &str,
+    table: &CompressedMatrix,
+) -> io::Result<()> {
+    if table.dtype != EmbedDType::F16 {
+        return Err(invalid(format!("tensor {name} is not f16")));
+    }
+    w.name(name)?;
+    w.u8(KIND_F16)?;
+    let shape = [table.rows, table.cols];
+    write_shape(w, name, &shape)?;
+    let nbytes = expected_f16_nbytes(&shape)?;
+    if table.f16_bits().len() * 2 != nbytes {
+        return Err(invalid(format!(
+            "tensor {name} f16 length {} does not match shape {:?}",
+            table.f16_bits().len(),
+            shape
+        )));
+    }
+    w.u64(nbytes as u64)?;
+    w.u16_slice(table.f16_bits())
+}
+
+fn write_q8_matrix<W: Write>(
+    w: &mut Writer<W>,
+    name: &str,
+    table: &CompressedMatrix,
+) -> io::Result<()> {
+    if table.dtype != EmbedDType::Q8 {
+        return Err(invalid(format!("tensor {name} is not q8")));
+    }
+    w.name(name)?;
+    w.u8(KIND_Q8)?;
+    let shape = [table.rows, table.cols];
+    write_shape(w, name, &shape)?;
+    w.u32(Q8_BLOCK as u32)?;
+    let (n_scales, n_data, nbytes) = expected_q8_nbytes(table.rows, table.cols)?;
+    if table.q8_scales().len() != n_scales || table.q8_data().len() != n_data {
+        return Err(invalid(format!(
+            "tensor {name} q8 payload does not match shape {:?}",
+            shape
+        )));
+    }
+    w.u64(nbytes as u64)?;
+    w.f32_slice(table.q8_scales())?;
+    w.i8_slice(table.q8_data())
+}
+
+fn write_embed_table<W: Write>(
+    w: &mut Writer<W>,
+    name: &str,
+    embedding: &Embedding,
+) -> io::Result<()> {
+    if let Some(ref table) = embedding.compressed {
+        match table.dtype {
+            EmbedDType::F16 => write_f16_matrix(w, name, table),
+            EmbedDType::Q8 => write_q8_matrix(w, name, table),
+            EmbedDType::Fp32 => Err(invalid("compressed embedding marked fp32")),
+        }
+    } else {
+        write_f32_tensor(w, name, &embedding.weight)
+    }
+}
+
+fn write_lm_head_weight<W: Write>(w: &mut Writer<W>, model: &Model) -> io::Result<()> {
+    if let Some(ref table) = model.lm_head_c {
+        match table.dtype {
+            EmbedDType::F16 => write_f16_matrix(w, "lm_head.weight", table),
+            EmbedDType::Q8 => write_q8_matrix(w, "lm_head.weight", table),
+            EmbedDType::Fp32 => Err(invalid("compressed lm_head marked fp32")),
+        }
+    } else {
+        write_f32_tensor(w, "lm_head.weight", &model.lm_head.weight)
+    }
 }
 
 fn write_f32_tensor<W: Write>(w: &mut Writer<W>, name: &str, t: &Tensor) -> io::Result<()> {
@@ -460,6 +639,69 @@ fn count_model_tensors(model: &Model) -> io::Result<u32> {
     Ok(n)
 }
 
+fn read_shape(r: &mut Reader<'_>) -> io::Result<Vec<usize>> {
+    let ndim = r.u8()?;
+    if ndim == 0 || ndim > MAX_NDIM {
+        return Err(invalid(format!("invalid tensor rank {ndim}")));
+    }
+    let mut shape = Vec::with_capacity(ndim as usize);
+    for _ in 0..ndim {
+        shape.push(r.u32()? as usize);
+    }
+    Ok(shape)
+}
+
+fn read_f16_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<u16>)> {
+    let shape = read_shape(r)?;
+    let nbytes = r.u64()? as usize;
+    let expect = expected_f16_nbytes(&shape)?;
+    if nbytes != expect {
+        return Err(invalid(format!(
+            "f16 tensor byte length {nbytes} != expected {expect} for shape {shape:?}"
+        )));
+    }
+    let data = r.u16_vec(nbytes / 2)?;
+    Ok((shape, data))
+}
+
+fn read_q8_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<i8>, Vec<f32>)> {
+    let shape = read_shape(r)?;
+    if shape.len() != 2 {
+        return Err(invalid(format!(
+            "q8 tensor must be 2-D, got rank {}",
+            shape.len()
+        )));
+    }
+    let rows = shape[0];
+    let cols = shape[1];
+    if rows == 0 || cols == 0 {
+        return Err(invalid(format!(
+            "q8 tensor has empty shape [{rows}, {cols}]"
+        )));
+    }
+    let block = r.u32()? as usize;
+    if block != Q8_BLOCK {
+        return Err(invalid(format!(
+            "unsupported q8 block size {block} (expected {Q8_BLOCK})"
+        )));
+    }
+    let nbytes = r.u64()? as usize;
+    let (n_scales, n_data, expect) = expected_q8_nbytes(rows, cols)?;
+    if nbytes != expect {
+        return Err(invalid(format!(
+            "q8 tensor byte length {nbytes} != expected {expect} for shape {shape:?}"
+        )));
+    }
+    let scales = r.f32_vec(n_scales)?;
+    for (i, &s) in scales.iter().enumerate() {
+        if !s.is_finite() || s < 0.0 {
+            return Err(invalid(format!("invalid q8 scale {s} at index {i}")));
+        }
+    }
+    let data = r.i8_vec(n_data)?;
+    Ok((shape, data, scales))
+}
+
 fn read_f32_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<f32>)> {
     let ndim = r.u8()?;
     if ndim == 0 || ndim > MAX_NDIM {
@@ -579,6 +821,71 @@ fn take_f32(map: &mut HashMap<String, SavedTensor>, name: &str) -> io::Result<Te
         Some(SavedTensor::Packed(_)) => {
             Err(invalid(format!("tensor {name} is packed, expected f32")))
         }
+        Some(SavedTensor::F16 { .. }) => {
+            Err(invalid(format!("tensor {name} is f16, expected f32")))
+        }
+        Some(SavedTensor::Q8 { .. }) => Err(invalid(format!("tensor {name} is q8, expected f32"))),
+        None => Err(invalid(format!("missing tensor {name}"))),
+    }
+}
+
+fn check_matrix_shape(shape: &[usize], rows: usize, cols: usize, name: &str) -> io::Result<()> {
+    if shape != [rows, cols] {
+        return Err(invalid(format!(
+            "tensor {name} shape {shape:?} != expected [{rows}, {cols}]"
+        )));
+    }
+    Ok(())
+}
+
+enum LoadedMatrix {
+    F32(Tensor),
+    Compressed(Arc<CompressedMatrix>),
+}
+
+fn take_matrix(
+    map: &mut HashMap<String, SavedTensor>,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> io::Result<LoadedMatrix> {
+    match map.remove(name) {
+        Some(SavedTensor::F32 { shape, data }) => {
+            check_matrix_shape(&shape, rows, cols, name)?;
+            Ok(LoadedMatrix::F32(tensor_from_f32(shape, data)?))
+        }
+        Some(SavedTensor::F16 { shape, data }) => {
+            check_matrix_shape(&shape, rows, cols, name)?;
+            if data.len() != rows * cols {
+                return Err(invalid(format!(
+                    "f16 tensor {name} length {} != {}",
+                    data.len(),
+                    rows * cols
+                )));
+            }
+            Ok(LoadedMatrix::Compressed(Arc::new(
+                CompressedMatrix::from_f16_bits(data, rows, cols),
+            )))
+        }
+        Some(SavedTensor::Q8 {
+            shape,
+            data,
+            scales,
+        }) => {
+            check_matrix_shape(&shape, rows, cols, name)?;
+            let n_blocks = q8_n_blocks(cols);
+            if data.len() != rows * cols || scales.len() != rows * n_blocks {
+                return Err(invalid(format!(
+                    "q8 tensor {name} payload mismatch for shape [{rows}, {cols}]"
+                )));
+            }
+            Ok(LoadedMatrix::Compressed(Arc::new(
+                CompressedMatrix::from_q8(data, scales, rows, cols),
+            )))
+        }
+        Some(SavedTensor::Packed(_)) => Err(invalid(format!(
+            "tensor {name} is packed, expected f32/f16/q8 matrix"
+        ))),
         None => Err(invalid(format!("missing tensor {name}"))),
     }
 }
@@ -661,6 +968,12 @@ fn take_packed(map: &mut HashMap<String, SavedTensor>, name: &str) -> io::Result
         Some(SavedTensor::F32 { .. }) => {
             Err(invalid(format!("tensor {name} is f32, expected packed")))
         }
+        Some(SavedTensor::F16 { .. }) => {
+            Err(invalid(format!("tensor {name} is f16, expected packed")))
+        }
+        Some(SavedTensor::Q8 { .. }) => {
+            Err(invalid(format!("tensor {name} is q8, expected packed")))
+        }
         None => Err(invalid(format!("missing packed tensor {name}"))),
     }
 }
@@ -711,6 +1024,12 @@ impl Model {
             tied_embeddings: self.config.tie_word_embeddings,
             lm_head_quantized: self.lm_head_q.is_some(),
             num_layers: layers.len(),
+            embed_dtype: self.embed_dtype().as_str().to_string(),
+            lm_head_dtype: if self.lm_head_q.is_some() {
+                "packed".to_string()
+            } else {
+                self.lm_head_dtype().as_str().to_string()
+            },
         };
         let header_json = serde_json::to_vec(&header)
             .map_err(|e| invalid(format!("failed to serialize checkpoint header: {e}")))?;
@@ -719,17 +1038,23 @@ impl Model {
         }
 
         let n_tensors = count_model_tensors(self)?;
+        let compressed = self.embedding.compressed.is_some() || self.lm_head_c.is_some();
+        let version = if compressed {
+            PACKED_VERSION_V2
+        } else {
+            PACKED_VERSION
+        };
         let mut w = Writer {
             inner: io::BufWriter::new(fs::File::create(path)?),
         };
         w.write_all(PACKED_MAGIC)?;
-        w.u32(PACKED_VERSION)?;
+        w.u32(version)?;
         w.u32(header_json.len() as u32)?;
         w.write_all(&header_json)?;
         w.u32(n_tensors)?;
 
         let mut written = 0u32;
-        write_f32_tensor(&mut w, "embed", &self.embedding.weight)?;
+        write_embed_table(&mut w, "embed", &self.embedding)?;
         written += 1;
         write_opt_f32(&mut w, "pos_embed", &self.pos_embedding, &mut written)?;
         write_norm(&mut w, "norm", &self.norm, &mut written)?;
@@ -737,7 +1062,7 @@ impl Model {
         if let Some(ref head) = self.lm_head_q {
             write_packed(&mut w, "lm_head", head, &mut written)?;
         } else if !self.config.tie_word_embeddings {
-            write_f32_tensor(&mut w, "lm_head.weight", &self.lm_head.weight)?;
+            write_lm_head_weight(&mut w, self)?;
             written += 1;
             write_opt_f32(&mut w, "lm_head.bias", &self.lm_head.bias, &mut written)?;
         } else {
@@ -839,9 +1164,9 @@ impl Model {
             return Err(invalid("not a bitty packed quantized checkpoint"));
         }
         let version = r.u32()?;
-        if version != PACKED_VERSION {
+        if version != PACKED_VERSION && version != PACKED_VERSION_V2 {
             return Err(invalid(format!(
-                "unsupported packed checkpoint version {version} (expected {PACKED_VERSION})"
+                "unsupported packed checkpoint version {version} (expected {PACKED_VERSION} or {PACKED_VERSION_V2})"
             )));
         }
         let header_len = r.u32()?;
@@ -877,6 +1202,28 @@ impl Model {
                     SavedTensor::F32 { shape, data }
                 }
                 KIND_PACKED => SavedTensor::Packed(read_packed(&mut r)?),
+                KIND_F16 => {
+                    if version == PACKED_VERSION {
+                        return Err(invalid(format!(
+                            "f16 tensor {name} requires packed checkpoint version {PACKED_VERSION_V2}"
+                        )));
+                    }
+                    let (shape, data) = read_f16_tensor(&mut r)?;
+                    SavedTensor::F16 { shape, data }
+                }
+                KIND_Q8 => {
+                    if version == PACKED_VERSION {
+                        return Err(invalid(format!(
+                            "q8 tensor {name} requires packed checkpoint version {PACKED_VERSION_V2}"
+                        )));
+                    }
+                    let (shape, data, scales) = read_q8_tensor(&mut r)?;
+                    SavedTensor::Q8 {
+                        shape,
+                        data,
+                        scales,
+                    }
+                }
                 other => return Err(invalid(format!("unknown tensor kind {other} for {name}"))),
             };
             map.insert(name, tensor);
@@ -902,8 +1249,7 @@ fn reconstruct_model(
     let kv_out = config.num_kv_heads() * config.head_dim();
     let ff = config.ff_dim();
 
-    let embed = take_f32(&mut map, "embed")?;
-    check_shape(&embed, &[vocab, hidden], "embed")?;
+    let embed = take_matrix(&mut map, "embed", vocab, hidden)?;
     let pos_embedding = take_opt_f32(&mut map, "pos_embed")?;
     if let Some(ref pe) = pos_embedding {
         let max_pos = config.position_embeddings.unwrap_or(config.max_seq_len);
@@ -915,7 +1261,14 @@ fn reconstruct_model(
     check_shape(&norm.weight, &[hidden], "norm.weight")?;
 
     let mut model = Model::quantized_shell(config.clone());
-    model.embedding = Embedding::new(embed, vocab, hidden);
+    match embed {
+        LoadedMatrix::F32(weight) => {
+            model.embedding = Embedding::new(weight, vocab, hidden);
+        }
+        LoadedMatrix::Compressed(table) => {
+            model.embedding = Embedding::from_compressed(table);
+        }
+    }
     model.pos_embedding = pos_embedding;
     model.norm = norm;
 
@@ -932,10 +1285,17 @@ fn reconstruct_model(
             model.lm_head.bias = Some(bias);
         }
     } else {
-        let weight = take_f32(&mut map, "lm_head.weight")?;
-        check_shape(&weight, &[vocab, hidden], "lm_head.weight")?;
-        let bias = take_opt_f32(&mut map, "lm_head.bias")?;
-        model.lm_head = Linear::new(weight, bias);
+        match take_matrix(&mut map, "lm_head.weight", vocab, hidden)? {
+            LoadedMatrix::F32(weight) => {
+                let bias = take_opt_f32(&mut map, "lm_head.bias")?;
+                model.lm_head = Linear::new(weight, bias);
+            }
+            LoadedMatrix::Compressed(table) => {
+                let bias = take_opt_f32(&mut map, "lm_head.bias")?;
+                model.lm_head_c = Some(table);
+                model.lm_head = Linear::new(crate::embed_quant::empty_fp32_weight(), bias);
+            }
+        }
     }
 
     let mut bit_layers = Vec::with_capacity(config.num_layers);

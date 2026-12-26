@@ -324,12 +324,24 @@ impl Model {
                 + opt_bytes(&l.bias)
         }
 
-        let mut n = tensor_bytes(&self.embedding.weight);
+        let mut n = self.embedding.nbytes();
         if let Some(ref pe) = self.pos_embedding {
             n += tensor_bytes(pe);
         }
         n += norm_bytes(&self.norm);
-        n += linear_bytes(&self.lm_head);
+        if let Some(ref table) = self.lm_head_c {
+            let tied = self
+                .embedding
+                .compressed
+                .as_ref()
+                .is_some_and(|e| std::sync::Arc::ptr_eq(e, table));
+            if !tied {
+                n += table.nbytes();
+            }
+            n += opt_bytes(&self.lm_head.bias);
+        } else {
+            n += linear_bytes(&self.lm_head);
+        }
         if let Some(ref head) = self.lm_head_q {
             n += bitlinear_bytes(head);
         }

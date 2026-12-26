@@ -4,6 +4,7 @@ pub mod bittransformer;
 pub mod checkpoint;
 pub mod config;
 pub mod continuous;
+pub mod embed_quant;
 pub mod gguf;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -45,9 +46,12 @@ pub use bitllm_quantization::{QuantConfig, QuantScheme, ScaleMode};
 pub use bittransformer::{BitAttention, BitTransformerLayer};
 pub use checkpoint::{
     is_gguf_file, is_packed_quantized_checkpoint, PackedCheckpointHeader, PACKED_EXTENSION,
-    PACKED_MAGIC, PACKED_VERSION,
+    PACKED_MAGIC, PACKED_VERSION, PACKED_VERSION_V2,
 };
 pub use config::{Activation, Architecture, ModelConfig, NormType};
+pub use embed_quant::{
+    compressed_lm_head, embed_avx2_enabled, with_scalar_embed, CompressedMatrix, EmbedDType,
+};
 pub use kv_cache::KvCache;
 pub use loader::{
     apply_weight_target, load_safetensors_weights, map_weight_for_architecture, CustomWeightMapper,

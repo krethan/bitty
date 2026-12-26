@@ -4,7 +4,7 @@ use anyhow::Context;
 use bitllm_runtime::model::Model;
 use bitllm_runtime::{
     apply_deploy_quantization, is_gguf_file, is_packed_quantized_checkpoint,
-    load_safetensors_weights, ModelConfig, QuantLoadSpec,
+    load_safetensors_weights, EmbedDType, ModelConfig, QuantLoadSpec,
 };
 use std::path::Path;
 
@@ -31,6 +31,11 @@ pub struct ModelLoadOptions {
     pub latent: Option<String>,
     /// KV-cache storage: `"fp32"` (default) or `"q8"`.
     pub kv_cache: Option<String>,
+    /// Token embedding dtype after quantization: `"fp32"` (default), `"f16"`,
+    /// or `"q8"`. Packed checkpoint loads use the dtype stored in the file.
+    pub embed_dtype: Option<String>,
+    /// Untied `lm_head` dtype. `None` defaults to [`Self::embed_dtype`].
+    pub lm_head_dtype: Option<String>,
     pub device: bitllm_tensor::Device,
 }
 
@@ -50,6 +55,8 @@ impl Default for ModelLoadOptions {
             quant_outlier_frac: None,
             latent: None,
             kv_cache: None,
+            embed_dtype: None,
+            lm_head_dtype: None,
             device: bitllm_tensor::Device::Cpu,
         }
     }
@@ -121,8 +128,59 @@ fn finish_load(mut model: Model, opts: &ModelLoadOptions) -> anyhow::Result<Mode
             model.bit_layers.as_ref().unwrap().len(),
             model.config.num_layers
         );
+        apply_embed_compression(&mut model, opts)?;
+    } else {
+        let (embed, head) = parse_embed_dtypes(opts)?;
+        if embed != EmbedDType::Fp32 || head != EmbedDType::Fp32 {
+            anyhow::bail!("--embed-dtype/--lm-head-dtype require --quantize ternary|q4|binary");
+        }
     }
     Ok(model)
+}
+
+fn parse_embed_dtypes(opts: &ModelLoadOptions) -> anyhow::Result<(EmbedDType, EmbedDType)> {
+    let embed = match opts.embed_dtype.as_deref() {
+        None | Some("") => EmbedDType::Fp32,
+        Some(s) => EmbedDType::parse(s).map_err(|e| anyhow::anyhow!(e))?,
+    };
+    let head = match opts.lm_head_dtype.as_deref() {
+        None | Some("") => embed,
+        Some(s) => EmbedDType::parse(s).map_err(|e| anyhow::anyhow!(e))?,
+    };
+    Ok((embed, head))
+}
+
+/// Compress FP32 embeddings / `lm_head` after quantization or when rewriting a
+/// packed checkpoint. No-ops when both dtypes are FP32.
+pub fn apply_embed_compression(model: &mut Model, opts: &ModelLoadOptions) -> anyhow::Result<()> {
+    let (embed, head) = parse_embed_dtypes(opts)?;
+    if embed == EmbedDType::Fp32 && head == EmbedDType::Fp32 {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        model.is_quantized(),
+        "--embed-dtype/--lm-head-dtype require a quantized model"
+    );
+    if model.embedding.compressed.is_some() && model.embed_dtype() != embed {
+        anyhow::bail!(
+            "checkpoint embeddings are already {}, cannot recompress to {}",
+            model.embed_dtype().as_str(),
+            embed.as_str()
+        );
+    }
+    model
+        .compress_embed_lm_head(embed, head)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    log::info!(
+        "Compressed token embeddings as {} and lm_head as {}",
+        model.embed_dtype().as_str(),
+        if model.lm_head_q.is_some() {
+            "packed"
+        } else {
+            model.lm_head_dtype().as_str()
+        }
+    );
+    Ok(())
 }
 
 enum WeightSource {

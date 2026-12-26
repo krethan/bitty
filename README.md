@@ -70,10 +70,12 @@ Export a packed quantized checkpoint once, then load it directly:
 
 ```bash
 # Quantize SafeTensors / GGUF and write a BITTYQNT1 packed file
+# Embeddings / lm_head default to FP32; pass --embed-dtype f16|q8 to compress them.
 cargo run --release --bin bitllm -- quantize \
   --safetensors model.safetensors \
   --config-json config.json \
   --quantize ternary --quant-group-size 64 \
+  --embed-dtype q8 \
   --output model.bittyq
 
 # Load the packed file without --quantize or FP32 re-quantization
