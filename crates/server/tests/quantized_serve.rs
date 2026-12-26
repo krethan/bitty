@@ -290,3 +290,33 @@ fn serve_packed_checkpoint_loads_without_requantize() {
     );
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn serve_kv_cache_q8_flag_smoke() {
+    let mut opts = tiny_opts(None);
+    opts.kv_cache = Some("q8".to_string());
+    let loaded = load_model(&opts).expect("q8 kv load");
+    let mut model = loaded.model;
+    assert_eq!(model.kv_cache_dtype, bitllm_runtime::KvCacheDType::Q8);
+    assert_eq!(
+        model.cache.as_ref().map(|c| c.dtype),
+        Some(bitllm_runtime::KvCacheDType::Q8)
+    );
+    let sampler = Sampler::greedy();
+    let generated = model.generate(&[1, 2, 3, 4], 4, &sampler);
+    assert_eq!(generated.len(), 4);
+    model.clear_cache();
+    let logits = model.forward(&[1, 2, 3]);
+    assert!(logits.as_f32_slice().iter().all(|v| v.is_finite()));
+
+    let mut bad = tiny_opts(None);
+    bad.kv_cache = Some("fp16".to_string());
+    let err = match load_model(&bad) {
+        Ok(_) => panic!("expected unknown kv-cache dtype error"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("fp32 or q8"),
+        "expected dtype parse error, got {err}"
+    );
+}

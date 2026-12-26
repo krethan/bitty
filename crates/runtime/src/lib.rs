@@ -7,6 +7,7 @@ pub mod continuous;
 pub mod gguf;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod kv_cache;
 pub mod layers;
 pub mod loader;
 pub mod model;
@@ -14,6 +15,7 @@ pub mod quant;
 pub mod record;
 pub mod sampler;
 pub mod scheduler;
+pub mod sdpa;
 pub mod speculative;
 
 #[cfg(feature = "gpu")]
@@ -37,6 +39,7 @@ impl GpuContext {
     }
 }
 
+pub use attention::{attention_avx2_enabled, KvCacheDType};
 pub use bitlinear::BitLinear;
 pub use bitllm_quantization::{QuantConfig, QuantScheme, ScaleMode};
 pub use bittransformer::{BitAttention, BitTransformerLayer};
@@ -45,6 +48,7 @@ pub use checkpoint::{
     PACKED_MAGIC, PACKED_VERSION,
 };
 pub use config::{Activation, Architecture, ModelConfig, NormType};
+pub use kv_cache::KvCache;
 pub use loader::{
     apply_weight_target, load_safetensors_weights, map_weight_for_architecture, CustomWeightMapper,
     GemmaWeightMapper, Gpt2WeightMapper, LlamaWeightMapper, LoadingStats, MistralWeightMapper,

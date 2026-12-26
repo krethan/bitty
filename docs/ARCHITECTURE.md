@@ -140,9 +140,17 @@ HuggingFace JSON or GGUF:
   RMSNorm (`1 + w`) and optional post-FFN RMSNorm
 - Positions: RoPE (half-split pairing) except GPT-2 / Phi learned positions
 - Attention: multi-head with GQA; Gemma QK-norm; Gemma2 logit scale and
-  attention / final logit softcaps; sliding-window attention when configured
+  attention / final logit softcaps; sliding-window attention when configured.
+  Decode (`m = 1`) and causal prefill SDPA dispatch to AVX2+FMA Q·K dots and
+  weighted V accumulation (FP32 and Q8 KV). Runtime detection falls back to
+  scalar kernels; `BITTY_FORCE_SCALAR=1` keeps the scalar path. Softmax stays
+  max-subtracted and reuses `fast_exp256` (including the overflow clamp).
 - FFN: SiLU-gated SwiGLU, GELU-gated, or plain GELU
-- KV-cache for autoregressive decode
+- KV-cache for autoregressive decode. Default storage is FP32
+  `[batch, kv_heads, max_seq, head_dim]`. Optional Q8 (`Q8_0`-style) keeps
+  the same token-major layout with `i8` payloads and one `f32` scale per
+  32-dim block. Enable with `--kv-cache q8` or `--kv-q8` on `generate`,
+  `serve`, and `bench`.
 
 `Model::quantize_with_config` (alias of `quantize_ternary_with_config`) replaces
 each FP32 `TransformerLayer` with a `BitTransformerLayer` whose seven
@@ -155,7 +163,8 @@ The `bitllm serve` / `load_model` path loads FP32 weights from SafeTensors,
 GGUF, or a built-in config, optionally restores a `BITTYQAT1` latent
 checkpoint (`--latent`), then packs every layer. CLI knobs: `--quantize
 ternary|q4|binary`, `--quant-group-size`, `--quant-bitnet`,
-`--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`.
+`--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`,
+`--kv-cache fp32|q8`, `--kv-q8`.
 
 Sampling: greedy, temperature, top-k, top-p.
 

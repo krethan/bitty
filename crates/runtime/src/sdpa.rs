@@ -1,0 +1,968 @@
+//! Scaled dot-product attention kernels (decode and causal prefill).
+//!
+//! Hot loops dispatch to AVX2+FMA when the CPU supports it. Scalar fallbacks
+//! stay available, and `BITTY_FORCE_SCALAR=1` keeps the scalar path on the
+//! same binary. Softmax is the existing numerically stable max-subtracted
+//! form and reuses `fast_exp256` (with the overflow clamp) through
+//! [`bitllm_tensor::simd`].
+
+use crate::kv_cache::{fp32_batched_bare_view, fp32_view_from_tensors, KvCache, Q8_BLOCK};
+use bitllm_tensor::simd;
+use bitllm_tensor::{DType, Tensor};
+use rayon::prelude::*;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "sdpa_avx2.rs"]
+mod avx2;
+
+use std::cell::Cell;
+
+thread_local! {
+    static FORCE_SCALAR: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Force scalar attention kernels on this thread. Used by parity tests and
+/// microbenchmarks that compare AVX2 vs scalar on the same binary.
+pub fn set_force_scalar(force: bool) {
+    FORCE_SCALAR.with(|c| c.set(force));
+}
+
+/// True when this CPU can run the AVX2+FMA attention kernels.
+#[inline]
+pub fn cpu_has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn force_scalar_env() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("BITTY_FORCE_SCALAR").is_some())
+}
+
+/// True when the AVX2 attention kernels should run for this call.
+///
+/// Set `BITTY_FORCE_SCALAR=1` to keep the scalar path.
+#[inline]
+pub fn attention_avx2_enabled() -> bool {
+    if FORCE_SCALAR.with(|c| c.get()) {
+        return false;
+    }
+    if force_scalar_env() {
+        return false;
+    }
+    cpu_has_avx2_fma()
+}
+
+/// Run `f` with scalar attention kernels on this thread, then restore the flag.
+pub fn with_scalar_attention<R>(f: impl FnOnce() -> R) -> R {
+    let prev = FORCE_SCALAR.with(|c| c.get());
+    set_force_scalar(true);
+    let out = f();
+    set_force_scalar(prev);
+    out
+}
+
+/// Borrowed K/V storage for one layer.
+#[derive(Clone, Copy)]
+pub enum KvView<'a> {
+    Fp32 {
+        k: &'a [f32],
+        v: &'a [f32],
+        kv_stride: usize,
+        batch_layout: bool,
+        num_kv_heads: usize,
+        head_dim: usize,
+    },
+    Q8 {
+        k: &'a [i8],
+        v: &'a [i8],
+        k_scale: &'a [f32],
+        v_scale: &'a [f32],
+        kv_stride: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        n_blocks: usize,
+    },
+}
+
+impl<'a> KvView<'a> {
+    fn kv_stride(self) -> usize {
+        match self {
+            Self::Fp32 { kv_stride, .. } | Self::Q8 { kv_stride, .. } => kv_stride,
+        }
+    }
+
+    fn batch_layout(self) -> bool {
+        match self {
+            Self::Fp32 { batch_layout, .. } => batch_layout,
+            Self::Q8 { .. } => true,
+        }
+    }
+}
+
+/// Apply logit soft-capping `cap * tanh(score / cap)` when `softcap > 0`.
+#[inline]
+pub(crate) fn scale_softcap(score: f32, softcap: f32) -> f32 {
+    if softcap > 0.0 {
+        softcap * (score / softcap).tanh()
+    } else {
+        score
+    }
+}
+
+#[inline]
+fn f32_dot(q: &[f32], k: &[f32]) -> f32 {
+    debug_assert_eq!(q.len(), k.len());
+    #[cfg(target_arch = "x86_64")]
+    if attention_avx2_enabled() {
+        return unsafe { avx2::f32_dot(q.as_ptr(), k.as_ptr(), q.len()) };
+    }
+    q.iter().zip(k.iter()).map(|(a, b)| a * b).sum()
+}
+
+#[inline]
+fn q8_dot(q: &[f32], k: &[i8], scales: &[f32], n_blocks: usize) -> f32 {
+    debug_assert_eq!(q.len(), k.len());
+    #[cfg(target_arch = "x86_64")]
+    if attention_avx2_enabled() {
+        return unsafe { avx2::q8_dot(q.as_ptr(), k.as_ptr(), scales.as_ptr(), q.len(), n_blocks) };
+    }
+    q8_dot_scalar(q, k, scales, n_blocks)
+}
+
+fn q8_dot_scalar(q: &[f32], k: &[i8], scales: &[f32], n_blocks: usize) -> f32 {
+    let head_dim = q.len();
+    let mut total = 0.0f32;
+    for (b, &scale) in scales.iter().enumerate().take(n_blocks) {
+        let start = b * Q8_BLOCK;
+        let end = (start + Q8_BLOCK).min(head_dim);
+        let mut block = 0.0f32;
+        for i in start..end {
+            block += q[i] * (k[i] as f32);
+        }
+        total += block * scale;
+    }
+    total
+}
+
+#[inline]
+fn f32_axpy(v: &[f32], scale: f32, acc: &mut [f32]) {
+    debug_assert_eq!(v.len(), acc.len());
+    #[cfg(target_arch = "x86_64")]
+    if attention_avx2_enabled() {
+        unsafe { avx2::f32_axpy(v.as_ptr(), scale, acc.as_mut_ptr(), v.len()) };
+        return;
+    }
+    for i in 0..v.len() {
+        acc[i] += v[i] * scale;
+    }
+}
+
+#[inline]
+fn q8_axpy(v: &[i8], scales: &[f32], prob: f32, acc: &mut [f32], n_blocks: usize) {
+    debug_assert_eq!(v.len(), acc.len());
+    #[cfg(target_arch = "x86_64")]
+    if attention_avx2_enabled() {
+        unsafe {
+            avx2::q8_axpy(
+                v.as_ptr(),
+                scales.as_ptr(),
+                prob,
+                acc.as_mut_ptr(),
+                v.len(),
+                n_blocks,
+            )
+        };
+        return;
+    }
+    q8_axpy_scalar(v, scales, prob, acc, n_blocks);
+}
+
+fn q8_axpy_scalar(v: &[i8], scales: &[f32], prob: f32, acc: &mut [f32], n_blocks: usize) {
+    let head_dim = v.len();
+    for (b, &block_scale) in scales.iter().enumerate().take(n_blocks) {
+        let start = b * Q8_BLOCK;
+        let end = (start + Q8_BLOCK).min(head_dim);
+        let scale = prob * block_scale;
+        for i in start..end {
+            acc[i] += (v[i] as f32) * scale;
+        }
+    }
+}
+
+fn softmax_inplace(scores: &mut [f32]) {
+    if scores.is_empty() {
+        return;
+    }
+    let max_val = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    simd::f32_add_scalar_inplace(scores, -max_val);
+    simd::f32_exp_inplace(scores);
+    let sum_exp = simd::f32_sum(scores);
+    let inv = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+    simd::f32_scale_inplace(scores, inv);
+}
+
+fn should_parallel_heads(num_heads: usize, seq_len: usize, kv_len: usize, head_dim: usize) -> bool {
+    // Rayon split only pays off once each head scans a long KV cache.
+    num_heads >= 4
+        && kv_len >= 512
+        && rayon::current_num_threads() > 1
+        && seq_len
+            .saturating_mul(kv_len)
+            .saturating_mul(head_dim)
+            .saturating_mul(num_heads)
+            >= 32_768
+}
+
+thread_local! {
+    static SCORES_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ACC_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<R>(
+    kv_len: usize,
+    head_dim: usize,
+    f: impl FnOnce(&mut [f32], &mut [f32]) -> R,
+) -> R {
+    SCORES_SCRATCH.with(|s| {
+        ACC_SCRATCH.with(|a| {
+            let mut scores = s.borrow_mut();
+            let mut acc = a.borrow_mut();
+            if scores.len() < kv_len {
+                scores.resize(kv_len, 0.0);
+            }
+            if acc.len() < head_dim {
+                acc.resize(head_dim, 0.0);
+            }
+            f(&mut scores[..kv_len], &mut acc[..head_dim])
+        })
+    })
+}
+
+struct HeadJob<'a> {
+    q: &'a [f32],
+    kv: KvView<'a>,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    kv_seq_len: usize,
+    kv_start: usize,
+    slot: usize,
+    position: usize,
+    attn_scale: f32,
+    softcap: f32,
+    q_seq_stride: usize,
+    q_head_stride: usize,
+}
+
+fn attend_head(job: &HeadJob<'_>, h: usize, scores: &mut [f32], acc: &mut [f32], out: &mut [f32]) {
+    let kv_groups = job.num_heads / job.num_kv_heads;
+    let kv_h = h / kv_groups;
+    let window_len = job.kv_seq_len - job.kv_start;
+    let batch_layout = job.kv.batch_layout();
+    let kv_stride = job.kv.kv_stride();
+    let head_dim = job.head_dim;
+
+    for pos_q in 0..job.seq_len {
+        let q_base = h * job.q_head_stride + pos_q * job.q_seq_stride;
+        let q_row = &job.q[q_base..q_base + head_dim];
+
+        let max_k = if batch_layout {
+            job.position + pos_q
+        } else {
+            pos_q
+        };
+        let attn_len = window_len.min((max_k + 1).saturating_sub(job.kv_start));
+
+        for (t, s) in scores.iter_mut().enumerate().take(attn_len) {
+            let pos_k = job.kv_start + t;
+            let dot = qk_dot(job.kv, job.slot, kv_h, pos_k, q_row, kv_stride, head_dim);
+            *s = scale_softcap(dot * job.attn_scale, job.softcap);
+        }
+
+        softmax_inplace(&mut scores[..attn_len]);
+
+        acc[..head_dim].fill(0.0);
+        for (t, &score) in scores[..attn_len].iter().enumerate() {
+            let pos_k = job.kv_start + t;
+            v_axpy(
+                job.kv, job.slot, kv_h, pos_k, score, acc, kv_stride, head_dim,
+            );
+        }
+        let out_base = pos_q * head_dim;
+        out[out_base..out_base + head_dim].copy_from_slice(&acc[..head_dim]);
+    }
+}
+
+fn qk_dot(
+    kv: KvView<'_>,
+    slot: usize,
+    kv_h: usize,
+    pos_k: usize,
+    q_row: &[f32],
+    kv_stride: usize,
+    head_dim: usize,
+) -> f32 {
+    match kv {
+        KvView::Fp32 {
+            k,
+            batch_layout,
+            num_kv_heads,
+            ..
+        } => {
+            let head_base = if batch_layout {
+                (slot * num_kv_heads + kv_h) * kv_stride * head_dim
+            } else {
+                kv_h * kv_stride * head_dim
+            };
+            let k_row = &k[head_base + pos_k * head_dim..][..head_dim];
+            f32_dot(q_row, k_row)
+        }
+        KvView::Q8 {
+            k,
+            k_scale,
+            num_kv_heads,
+            n_blocks,
+            ..
+        } => {
+            let head_base = (slot * num_kv_heads + kv_h) * kv_stride * head_dim;
+            let scale_base = (slot * num_kv_heads + kv_h) * kv_stride * n_blocks;
+            let k_row = &k[head_base + pos_k * head_dim..][..head_dim];
+            let scales = &k_scale[scale_base + pos_k * n_blocks..][..n_blocks];
+            q8_dot(q_row, k_row, scales, n_blocks)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v_axpy(
+    kv: KvView<'_>,
+    slot: usize,
+    kv_h: usize,
+    pos_k: usize,
+    score: f32,
+    acc: &mut [f32],
+    kv_stride: usize,
+    head_dim: usize,
+) {
+    match kv {
+        KvView::Fp32 {
+            v,
+            batch_layout,
+            num_kv_heads,
+            ..
+        } => {
+            let head_base = if batch_layout {
+                (slot * num_kv_heads + kv_h) * kv_stride * head_dim
+            } else {
+                kv_h * kv_stride * head_dim
+            };
+            let v_row = &v[head_base + pos_k * head_dim..][..head_dim];
+            f32_axpy(v_row, score, acc);
+        }
+        KvView::Q8 {
+            v,
+            v_scale,
+            num_kv_heads,
+            n_blocks,
+            ..
+        } => {
+            let head_base = (slot * num_kv_heads + kv_h) * kv_stride * head_dim;
+            let scale_base = (slot * num_kv_heads + kv_h) * kv_stride * n_blocks;
+            let v_row = &v[head_base + pos_k * head_dim..][..head_dim];
+            let scales = &v_scale[scale_base + pos_k * n_blocks..][..n_blocks];
+            q8_axpy(v_row, scales, score, acc, n_blocks);
+        }
+    }
+}
+
+fn run_heads(job: &HeadJob<'_>, scores: &mut [f32], acc: &mut [f32], out: &mut [f32]) {
+    if should_parallel_heads(job.num_heads, job.seq_len, job.kv_seq_len, job.head_dim) {
+        let kv_seq_len = job.kv_seq_len;
+        let head_dim = job.head_dim;
+        let seq_len = job.seq_len;
+        out.par_chunks_mut(seq_len * head_dim)
+            .enumerate()
+            .for_each(|(h, out_h)| {
+                with_scratch(kv_seq_len, head_dim, |scores_h, acc_h| {
+                    attend_head(job, h, scores_h, acc_h, out_h);
+                });
+            });
+        let _ = (scores, acc);
+        return;
+    }
+    for h in 0..job.num_heads {
+        let out_h = &mut out[h * job.seq_len * job.head_dim..(h + 1) * job.seq_len * job.head_dim];
+        attend_head(job, h, scores, acc, out_h);
+    }
+}
+
+/// Causal SDPA over an FP32 K/V view (cached 4-D or bare 3-D).
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    kv_seq_len: usize,
+    kv_start: usize,
+    slot: usize,
+    position: usize,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
+    sdpa_with_view(
+        q.as_f32_slice(),
+        fp32_view_from_tensors(k, v),
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        kv_seq_len,
+        kv_start,
+        slot,
+        position,
+        scores,
+        acc,
+        attn_scale,
+        softcap,
+        head_dim,
+        seq_len * head_dim,
+        &[num_heads, seq_len, head_dim],
+    )
+}
+
+/// Causal SDPA reading K/V from a [`KvCache`] (FP32 or Q8).
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_cached(
+    q: &Tensor,
+    cache: &KvCache,
+    layer_idx: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    kv_seq_len: usize,
+    kv_start: usize,
+    slot: usize,
+    position: usize,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
+    sdpa_with_view(
+        q.as_f32_slice(),
+        cache.kv_view(layer_idx),
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        kv_seq_len,
+        kv_start,
+        slot,
+        position,
+        scores,
+        acc,
+        attn_scale,
+        softcap,
+        head_dim,
+        seq_len * head_dim,
+        &[num_heads, seq_len, head_dim],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_with_view(
+    q: &[f32],
+    kv: KvView<'_>,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    kv_seq_len: usize,
+    kv_start: usize,
+    slot: usize,
+    position: usize,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+    q_seq_stride: usize,
+    q_head_stride: usize,
+    out_shape: &[usize],
+) -> Tensor {
+    let mut output = Tensor::zeros(out_shape, DType::F32);
+    let job = HeadJob {
+        q,
+        kv,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        kv_seq_len,
+        kv_start,
+        slot,
+        position,
+        attn_scale,
+        softcap,
+        q_seq_stride,
+        q_head_stride,
+    };
+    run_heads(&job, scores, acc, output.as_f32_slice_mut());
+    output
+}
+
+/// Reused by the QAT activation recorder.
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_owned(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    kv_seq_len: usize,
+    kv_start: usize,
+    position: usize,
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
+    let mut scores = vec![0.0f32; kv_seq_len];
+    let mut acc = vec![0.0f32; head_dim];
+    scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        kv_seq_len,
+        kv_start,
+        0,
+        position,
+        &mut scores,
+        &mut acc,
+        attn_scale,
+        softcap,
+    )
+}
+
+/// Batched decode SDPA over FP32 K/V (`q` is `[num_heads, batch, head_dim]`).
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_batched(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    batch: usize,
+    kv_lens: &[usize],
+    window: Option<usize>,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
+    let view = if k.shape().len() == 4 {
+        fp32_view_from_tensors(k, v)
+    } else {
+        fp32_batched_bare_view(k, v)
+    };
+    sdpa_batched_with_view(
+        q,
+        view,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        batch,
+        kv_lens,
+        window,
+        scores,
+        acc,
+        attn_scale,
+        softcap,
+    )
+}
+
+/// Batched decode SDPA reading a [`KvCache`].
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_batched_cached(
+    q: &Tensor,
+    cache: &KvCache,
+    layer_idx: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    batch: usize,
+    kv_lens: &[usize],
+    window: Option<usize>,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
+    sdpa_batched_with_view(
+        q,
+        cache.kv_view(layer_idx),
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        batch,
+        kv_lens,
+        window,
+        scores,
+        acc,
+        attn_scale,
+        softcap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_batched_with_view(
+    q: &Tensor,
+    kv: KvView<'_>,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    batch: usize,
+    kv_lens: &[usize],
+    window: Option<usize>,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
+    let cache_layout = kv.batch_layout();
+    let kv_stride = kv.kv_stride();
+    let mut output = Tensor::zeros(&[num_heads, batch, head_dim], DType::F32);
+    let q_slice = q.as_f32_slice();
+    let out_slice = output.as_f32_slice_mut();
+
+    // Decode (`m = 1` per slot): attend independently per (head, slot).
+    let work = num_heads.saturating_mul(batch);
+    let parallel = work >= 4
+        && rayon::current_num_threads() > 1
+        && kv_stride >= 512
+        && kv_stride.saturating_mul(head_dim).saturating_mul(work) >= 32_768;
+
+    let run_one = |h: usize, b: usize, scores: &mut [f32], acc: &mut [f32], out_row: &mut [f32]| {
+        let q_row = &q_slice[(h * batch + b) * head_dim..][..head_dim];
+        if cache_layout {
+            let kv_len = kv_lens[b].min(kv_stride).max(1);
+            let kv_start = window.map_or(0, |w| kv_len.saturating_sub(w));
+            decode_cached_row(
+                q_row,
+                kv,
+                h,
+                b,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                kv_len,
+                kv_start,
+                scores,
+                acc,
+                out_row,
+                attn_scale,
+                softcap,
+            );
+        } else {
+            attend_bare_batched(
+                q_row,
+                kv,
+                h,
+                b,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scores,
+                acc,
+                out_row,
+                attn_scale,
+                softcap,
+            );
+        }
+    };
+
+    if parallel {
+        // Sequential over slots keeps per-slot kv_len handling simple; heads
+        // still parallelize inside attend_head only for the non-batched path.
+        // Parallelize the flattened (head, slot) grid here.
+        let mut rows: Vec<f32> = vec![0.0; num_heads * batch * head_dim];
+        rows.par_chunks_mut(head_dim)
+            .enumerate()
+            .for_each(|(idx, out_row)| {
+                let h = idx / batch;
+                let b = idx % batch;
+                with_scratch(kv_stride.max(1), head_dim, |scores_h, acc_h| {
+                    run_one(h, b, scores_h, acc_h, out_row);
+                });
+            });
+        out_slice.copy_from_slice(&rows);
+        let _ = (scores, acc);
+    } else {
+        for h in 0..num_heads {
+            for b in 0..batch {
+                let out_row = &mut out_slice[(h * batch + b) * head_dim..][..head_dim];
+                run_one(h, b, scores, acc, out_row);
+            }
+        }
+    }
+
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_cached_row(
+    q_row: &[f32],
+    kv: KvView<'_>,
+    h: usize,
+    slot: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    kv_start: usize,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    out_row: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) {
+    let kv_groups = num_heads / num_kv_heads;
+    let kv_h = h / kv_groups;
+    let kv_stride = kv.kv_stride();
+    let window_len = kv_len - kv_start;
+
+    for (t, s) in scores.iter_mut().enumerate().take(window_len) {
+        let pos_k = kv_start + t;
+        let dot = qk_dot(kv, slot, kv_h, pos_k, q_row, kv_stride, head_dim);
+        *s = scale_softcap(dot * attn_scale, softcap);
+    }
+    softmax_inplace(&mut scores[..window_len]);
+    acc[..head_dim].fill(0.0);
+    for (t, &score) in scores[..window_len].iter().enumerate() {
+        let pos_k = kv_start + t;
+        v_axpy(kv, slot, kv_h, pos_k, score, acc, kv_stride, head_dim);
+    }
+    out_row.copy_from_slice(&acc[..head_dim]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_bare_batched(
+    q_row: &[f32],
+    kv: KvView<'_>,
+    h: usize,
+    b: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    out_row: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) {
+    let KvView::Fp32 { k, v, .. } = kv else {
+        unreachable!("bare batched K/V is FP32");
+    };
+    let kv_groups = num_heads / num_kv_heads;
+    let kv_h = h / kv_groups;
+    let batch = kv.kv_stride();
+    let head_base = (kv_h * batch + b) * head_dim;
+    let k_row = &k[head_base..head_base + head_dim];
+    let v_row = &v[head_base..head_base + head_dim];
+    let score = scale_softcap(f32_dot(q_row, k_row) * attn_scale, softcap);
+    scores[0] = score;
+    softmax_inplace(&mut scores[..1]);
+    acc[..head_dim].fill(0.0);
+    f32_axpy(v_row, scores[0], acc);
+    out_row.copy_from_slice(&acc[..head_dim]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv_cache::{KvCache, KvCacheDType};
+    use bitllm_tensor::Tensor;
+
+    fn patterned(n: usize, seed: u32, scale: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let x = ((i as u32).wrapping_mul(1664525).wrapping_add(seed) % 10000) as f32;
+                (x / 10000.0 - 0.5) * scale
+            })
+            .collect()
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn fill_cache_fp32(
+        cache: &mut KvCache,
+        num_kv_heads: usize,
+        seq: usize,
+        head_dim: usize,
+        seed: u32,
+    ) {
+        let k = Tensor::from_slice(
+            &patterned(num_kv_heads * seq * head_dim, seed, 1.2),
+            &[num_kv_heads, seq, head_dim],
+        );
+        let v = Tensor::from_slice(
+            &patterned(num_kv_heads * seq * head_dim, seed + 9, 1.1),
+            &[num_kv_heads, seq, head_dim],
+        );
+        cache.update(0, 0, &k, &v, 0);
+        cache.reserve(0, 0, seq);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cached(
+        q: &Tensor,
+        cache: &KvCache,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        kv_seq_len: usize,
+        position: usize,
+        attn_scale: f32,
+        softcap: f32,
+    ) -> Tensor {
+        let mut scores = vec![0.0f32; kv_seq_len];
+        let mut acc = vec![0.0f32; head_dim];
+        scaled_dot_product_attention_cached(
+            q,
+            cache,
+            0,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            seq_len,
+            kv_seq_len,
+            0,
+            0,
+            position,
+            &mut scores,
+            &mut acc,
+            attn_scale,
+            softcap,
+        )
+    }
+
+    #[test]
+    fn fp32_avx2_matches_scalar_decode_prefill_mha_gqa_odd() {
+        if !cpu_has_avx2_fma() {
+            return;
+        }
+        let cases = [
+            // decode m=1, MHA, even
+            (
+                4usize, 4usize, 16usize, 1usize, 17usize, 16usize, 0.0f32, 0.25f32,
+            ),
+            // prefill, GQA, odd head_dim and seq
+            (6, 2, 7, 5, 5, 0, 0.0, 1.0 / (7.0f32).sqrt()),
+            // decode, GQA, odd seq, Gemma2 softcap + custom scale
+            (9, 3, 8, 1, 13, 12, 50.0, 1.0 / 16.0f32.sqrt()),
+            // prefill MHA odd everything
+            (3, 3, 9, 7, 7, 0, 1.0, 0.3),
+        ];
+        for (i, &(nh, nkv, hd, seq, kv, pos, softcap, scale)) in cases.iter().enumerate() {
+            let mut cache = KvCache::new(1, 1, kv.max(seq), nkv, hd);
+            fill_cache_fp32(&mut cache, nkv, kv, hd, 11 + i as u32);
+            let q = Tensor::from_slice(
+                &patterned(nh * seq * hd, 21 + i as u32, 0.8),
+                &[nh, seq, hd],
+            );
+            let simd = run_cached(&q, &cache, nh, nkv, hd, seq, kv, pos, scale, softcap);
+            let scalar = with_scalar_attention(|| {
+                run_cached(&q, &cache, nh, nkv, hd, seq, kv, pos, scale, softcap)
+            });
+            let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
+            assert!(
+                diff <= 1e-4,
+                "fp32 avx2 vs scalar case {i}: max abs diff {diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn q8_avx2_matches_q8_scalar() {
+        if !cpu_has_avx2_fma() {
+            return;
+        }
+        let nh = 6;
+        let nkv = 2;
+        let hd = 7;
+        let seq = 5;
+        let kv = 5;
+        let mut cache = KvCache::with_dtype(1, 1, 8, nkv, hd, KvCacheDType::Q8);
+        fill_cache_fp32(&mut cache, nkv, kv, hd, 3);
+        let q = Tensor::from_slice(&patterned(nh * seq * hd, 4, 0.9), &[nh, seq, hd]);
+        let simd = run_cached(&q, &cache, nh, nkv, hd, seq, kv, 0, 0.3, 50.0);
+        let scalar =
+            with_scalar_attention(|| run_cached(&q, &cache, nh, nkv, hd, seq, kv, 0, 0.3, 50.0));
+        let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
+        assert!(diff <= 1e-4, "q8 avx2 vs scalar max abs diff {diff}");
+    }
+
+    #[test]
+    fn q8_attention_close_to_fp32_on_long_context() {
+        let nh = 4;
+        let nkv = 2;
+        let hd = 32;
+        let kv = 96;
+        let mut fp32 = KvCache::new(1, 1, kv, nkv, hd);
+        let mut q8 = KvCache::with_dtype(1, 1, kv, nkv, hd, KvCacheDType::Q8);
+        fill_cache_fp32(&mut fp32, nkv, kv, hd, 8);
+        fill_cache_fp32(&mut q8, nkv, kv, hd, 8);
+        let q = Tensor::from_slice(&patterned(nh * hd, 5, 0.7), &[nh, 1, hd]);
+        let a = run_cached(&q, &fp32, nh, nkv, hd, 1, kv, kv - 1, 0.2, 0.0);
+        let b = run_cached(&q, &q8, nh, nkv, hd, 1, kv, kv - 1, 0.2, 0.0);
+        let diff = max_abs_diff(a.as_f32_slice(), b.as_f32_slice());
+        let mean: f32 = a
+            .as_f32_slice()
+            .iter()
+            .zip(b.as_f32_slice())
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+            / a.num_elements() as f32;
+        assert!(
+            diff < 0.08,
+            "q8 vs fp32 attention max abs diff {diff} mean {mean}"
+        );
+        assert!(mean < 0.02, "q8 vs fp32 attention mean abs diff {mean}");
+    }
+
+    #[test]
+    fn softmax_softcap_still_bounds_logits() {
+        let q = Tensor::from_slice(&[1.0, 1.0], &[1, 1, 2]);
+        let k = Tensor::from_slice(&[1.0, 1.0, 2.0, 2.0], &[1, 1, 2, 2]);
+        let v = Tensor::from_slice(&[10.0, 20.0, 30.0, 40.0], &[1, 1, 2, 2]);
+        let no_cap = scaled_dot_product_attention_owned(&q, &k, &v, 1, 1, 2, 1, 2, 0, 1, 1.0, 0.0);
+        let capped = scaled_dot_product_attention_owned(&q, &k, &v, 1, 1, 2, 1, 2, 0, 1, 1.0, 1.0);
+        assert!(no_cap.as_f32_slice()[1] > 35.0);
+        assert!(capped.as_f32_slice()[1] < 32.0);
+    }
+}

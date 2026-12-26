@@ -1,4 +1,4 @@
-use crate::attention::{Attention, KvCache, RoPECache};
+use crate::attention::{Attention, KvCache, KvCacheDType, RoPECache};
 use crate::bitlinear::BitLinear;
 use crate::bittransformer::BitTransformerLayer;
 use crate::config::{Activation, ModelConfig};
@@ -202,6 +202,9 @@ pub struct Model {
     pub norm: RmsNorm,
     pub lm_head: Linear,
     pub cache: Option<KvCache>,
+    /// FP32 (default) or Q8 KV-cache storage. Applied whenever the cache is
+    /// rebuilt (`ensure_cache_batch`, `set_kv_cache_dtype`).
+    pub kv_cache_dtype: KvCacheDType,
     pub rope_cache: Option<RoPECache>,
     #[cfg(feature = "gpu")]
     pub gpu: Option<GpuContext>,
@@ -279,12 +282,13 @@ impl Model {
         norm: RmsNorm,
         lm_head: Linear,
     ) -> Self {
-        let cache = Some(KvCache::new(
+        let cache = Some(KvCache::with_dtype(
             config.num_layers,
             1,
             config.max_seq_len,
             config.num_kv_heads(),
             config.head_dim(),
+            KvCacheDType::Fp32,
         ));
 
         let rope_cache = if config.use_rope {
@@ -309,6 +313,7 @@ impl Model {
             norm,
             lm_head,
             cache,
+            kv_cache_dtype: KvCacheDType::Fp32,
             rope_cache,
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -364,6 +369,7 @@ impl Model {
             norm,
             lm_head,
             cache,
+            kv_cache_dtype: self.kv_cache_dtype,
             rope_cache,
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -841,12 +847,28 @@ impl Model {
             self.clear_cache();
             return;
         }
-        self.cache = Some(KvCache::new(
+        self.cache = Some(KvCache::with_dtype(
             self.config.num_layers,
             batch,
             self.config.max_seq_len,
             self.config.num_kv_heads(),
             self.config.head_dim(),
+            self.kv_cache_dtype,
+        ));
+    }
+
+    /// Switch KV-cache storage between FP32 (default) and Q8. Rebuilds the
+    /// cache at the current batch size and clears any populated tokens.
+    pub fn set_kv_cache_dtype(&mut self, dtype: KvCacheDType) {
+        self.kv_cache_dtype = dtype;
+        let batch = self.cache.as_ref().map(|c| c.batch).unwrap_or(1);
+        self.cache = Some(KvCache::with_dtype(
+            self.config.num_layers,
+            batch,
+            self.config.max_seq_len,
+            self.config.num_kv_heads(),
+            self.config.head_dim(),
+            dtype,
         ));
     }
 
