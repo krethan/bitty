@@ -3,13 +3,17 @@
 use anyhow::Context;
 use bitllm_runtime::model::Model;
 use bitllm_runtime::{
-    apply_deploy_quantization, load_safetensors_weights, ModelConfig, QuantLoadSpec,
+    apply_deploy_quantization, is_gguf_file, is_packed_quantized_checkpoint,
+    load_safetensors_weights, ModelConfig, QuantLoadSpec,
 };
 use std::path::Path;
 
 /// Sources and options for building a model.
 #[derive(Clone)]
 pub struct ModelLoadOptions {
+    /// Unified model path. Packed `BITTYQNT1` checkpoints, GGUF, and
+    /// SafeTensors are auto-detected from magic bytes / extension.
+    pub model: Option<String>,
     pub gguf: Option<String>,
     pub safetensors: Option<String>,
     pub config_json: Option<String>,
@@ -31,6 +35,7 @@ pub struct ModelLoadOptions {
 impl Default for ModelLoadOptions {
     fn default() -> Self {
         Self {
+            model: None,
             gguf: None,
             safetensors: None,
             config_json: None,
@@ -117,103 +122,214 @@ fn finish_load(mut model: Model, opts: &ModelLoadOptions) -> anyhow::Result<Mode
     Ok(model)
 }
 
-/// Load a model from a GGUF file, a SafeTensors file, or a built-in config.
-pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
-    if let Some(gguf_path) = &opts.gguf {
-        log::info!("Loading GGUF model from {}", gguf_path);
-        let loader = bitllm_runtime::gguf::GgufLoader::load(gguf_path)
-            .with_context(|| format!("Failed to load GGUF {}", gguf_path))?;
-        let model_config = loader
-            .config_from_metadata()
-            .ok_or_else(|| anyhow::anyhow!("Could not extract config from GGUF metadata"))?;
-        let name = loader
-            .metadata_str("general.name")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "bitllm-model".to_string());
-        log::info!(
-            "GGUF config: {} layers, {} hidden, {} heads",
-            model_config.num_layers,
-            model_config.hidden_size,
-            model_config.num_heads
-        );
-        let mut model = Model::new(model_config.clone());
-        load_gguf_weights(&mut model, &loader, opts.device, &model_config);
-        let model = finish_load(model, opts)?;
-        Ok(LoadedModel {
-            model,
-            name,
-            source: format!("gguf:{}", gguf_path),
-        })
-    } else if let Some(st_path) = &opts.safetensors {
-        log::info!("Loading SafeTensors model from {}", st_path);
-        let loader = bitllm_runtime::SafeTensorsLoader::load(st_path)
-            .with_context(|| format!("Failed to load SafeTensors {}", st_path))?;
+enum WeightSource {
+    Packed(String),
+    Gguf(String),
+    SafeTensors(String),
+    Builtin,
+}
 
-        let model_config = if let Some(cj_path) = &opts.config_json {
-            let json = std::fs::read_to_string(cj_path)
-                .with_context(|| format!("Failed to read {}", cj_path))?;
-            ModelConfig::from_huggingface_json(&json)
-                .map_err(|e| anyhow::anyhow!("Failed to parse config {}: {}", cj_path, e))?
-        } else {
-            let config_path = std::path::Path::new(st_path)
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join("config.json");
-            if config_path.exists() {
-                let json = std::fs::read_to_string(&config_path)
-                    .with_context(|| format!("Failed to read {}", config_path.display()))?;
-                ModelConfig::from_huggingface_json(&json).map_err(|e| {
-                    anyhow::anyhow!("Failed to parse config {}: {}", config_path.display(), e)
-                })?
-            } else {
-                log::warn!("No config.json found, using tiny_test defaults");
-                ModelConfig::tiny_test()
-            }
-        };
-
-        let name = loader
-            .metadata()
-            .get("model_name")
-            .cloned()
-            .unwrap_or_else(|| "bitllm-model".to_string());
-
-        log::info!(
-            "SafeTensors config: {} layers, {} hidden, {} heads",
-            model_config.num_layers,
-            model_config.hidden_size,
-            model_config.num_heads
-        );
-
-        let mut model = Model::new(model_config.clone());
-        // Load FP32 first so latent restore and scheme-specific QuantConfig
-        // both see the original projections. Quantization happens in finish_load.
-        let stats = load_safetensors_weights(&mut model, &loader, &model_config, None);
-        log::info!(
-            "Loaded {} tensors, skipped {}",
-            stats.loaded,
-            stats.skipped.len()
-        );
-        if !stats.skipped.is_empty() {
-            log::debug!("Skipped tensors: {:?}", stats.skipped);
-        }
-        let model = finish_load(model, opts)?;
-        Ok(LoadedModel {
-            model,
-            name,
-            source: format!("safetensors:{}", st_path),
-        })
-    } else {
-        let model_config = match opts.config.as_str() {
-            "small" => ModelConfig::llama_small(),
-            _ => ModelConfig::tiny_test(),
-        };
-        let model = finish_load(Model::new(model_config), opts)?;
-        Ok(LoadedModel {
-            model,
-            name: "bitllm-model".to_string(),
-            source: format!("config:{}", opts.config),
-        })
+fn classify_weight_file(path: &str) -> anyhow::Result<WeightSource> {
+    let p = Path::new(path);
+    if is_packed_quantized_checkpoint(p)
+        .with_context(|| format!("Failed to read model file {path}"))?
+    {
+        return Ok(WeightSource::Packed(path.to_string()));
     }
+    if is_gguf_file(p).with_context(|| format!("Failed to read model file {path}"))?
+        || path.ends_with(".gguf")
+    {
+        return Ok(WeightSource::Gguf(path.to_string()));
+    }
+    Ok(WeightSource::SafeTensors(path.to_string()))
+}
+
+fn resolve_weight_source(opts: &ModelLoadOptions) -> anyhow::Result<WeightSource> {
+    let n = usize::from(opts.model.is_some())
+        + usize::from(opts.gguf.is_some())
+        + usize::from(opts.safetensors.is_some());
+    anyhow::ensure!(n <= 1, "pass only one of --model, --gguf, or --safetensors");
+    if let Some(path) = &opts.model {
+        classify_weight_file(path)
+    } else if let Some(path) = &opts.gguf {
+        // Honor packed magic even if the caller used --gguf/--safetensors.
+        match classify_weight_file(path)? {
+            WeightSource::Packed(p) => Ok(WeightSource::Packed(p)),
+            _ => Ok(WeightSource::Gguf(path.clone())),
+        }
+    } else if let Some(path) = &opts.safetensors {
+        match classify_weight_file(path)? {
+            WeightSource::Packed(p) => Ok(WeightSource::Packed(p)),
+            WeightSource::Gguf(p) => Ok(WeightSource::Gguf(p)),
+            other => Ok(other),
+        }
+    } else {
+        Ok(WeightSource::Builtin)
+    }
+}
+
+fn reject_packed_requant(opts: &ModelLoadOptions) -> anyhow::Result<()> {
+    if opts.quantize.is_some()
+        || opts.latent.is_some()
+        || opts.quant_bitnet
+        || opts.quant_group_size.is_some()
+        || opts.quant_a8.is_some()
+        || opts.quant_zero_threshold.is_some()
+        || opts.quant_outlier_frac.is_some()
+    {
+        anyhow::bail!(
+            "packed quantized checkpoints already contain packed weights; omit --quantize/--quant-*/--latent"
+        );
+    }
+    Ok(())
+}
+
+fn load_packed_model(path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    reject_packed_requant(opts)?;
+    log::info!("Loading packed quantized checkpoint from {}", path);
+    let model = Model::load_quantized(Path::new(path))
+        .with_context(|| format!("Failed to load packed quantized checkpoint {path}"))?;
+    anyhow::ensure!(
+        model.is_quantized(),
+        "packed checkpoint did not reconstruct quantized layers"
+    );
+    anyhow::ensure!(
+        model.layers.is_empty(),
+        "FP32 layers present after packed checkpoint load"
+    );
+    log::info!(
+        "Packed checkpoint: scheme={:?} layers={} hidden={} a8={}",
+        model.bit_layers.as_ref().and_then(|l| l.first()).map(|l| l
+            .attention
+            .q_proj
+            .weight_q
+            .config
+            .scheme),
+        model.bit_layers.as_ref().map(|l| l.len()).unwrap_or(0),
+        model.config.hidden_size,
+        model
+            .bit_layers
+            .as_ref()
+            .and_then(|l| l.first())
+            .map(|l| l.attention.q_proj.a8)
+            .unwrap_or(false)
+    );
+    Ok(LoadedModel {
+        model,
+        name: "bitllm-model".to_string(),
+        source: format!("packed:{}", path),
+    })
+}
+
+/// Load a model from a packed quantized checkpoint, GGUF file, SafeTensors
+/// file, or a built-in config.
+pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    match resolve_weight_source(opts)? {
+        WeightSource::Packed(path) => load_packed_model(&path, opts),
+        WeightSource::Gguf(gguf_path) => load_gguf_model(&gguf_path, opts),
+        WeightSource::SafeTensors(st_path) => load_safetensors_model(&st_path, opts),
+        WeightSource::Builtin => load_builtin_model(opts),
+    }
+}
+
+fn load_gguf_model(gguf_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    log::info!("Loading GGUF model from {}", gguf_path);
+    let loader = bitllm_runtime::gguf::GgufLoader::load(gguf_path)
+        .with_context(|| format!("Failed to load GGUF {}", gguf_path))?;
+    let model_config = loader
+        .config_from_metadata()
+        .ok_or_else(|| anyhow::anyhow!("Could not extract config from GGUF metadata"))?;
+    let name = loader
+        .metadata_str("general.name")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "bitllm-model".to_string());
+    log::info!(
+        "GGUF config: {} layers, {} hidden, {} heads",
+        model_config.num_layers,
+        model_config.hidden_size,
+        model_config.num_heads
+    );
+    let mut model = Model::new(model_config.clone());
+    load_gguf_weights(&mut model, &loader, opts.device, &model_config);
+    let model = finish_load(model, opts)?;
+    Ok(LoadedModel {
+        model,
+        name,
+        source: format!("gguf:{}", gguf_path),
+    })
+}
+
+fn load_safetensors_model(st_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    log::info!("Loading SafeTensors model from {}", st_path);
+    let loader = bitllm_runtime::SafeTensorsLoader::load(st_path)
+        .with_context(|| format!("Failed to load SafeTensors {}", st_path))?;
+
+    let model_config = if let Some(cj_path) = &opts.config_json {
+        let json = std::fs::read_to_string(cj_path)
+            .with_context(|| format!("Failed to read {}", cj_path))?;
+        ModelConfig::from_huggingface_json(&json)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config {}: {}", cj_path, e))?
+    } else {
+        let config_path = std::path::Path::new(st_path)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("config.json");
+        if config_path.exists() {
+            let json = std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read {}", config_path.display()))?;
+            ModelConfig::from_huggingface_json(&json).map_err(|e| {
+                anyhow::anyhow!("Failed to parse config {}: {}", config_path.display(), e)
+            })?
+        } else {
+            log::warn!("No config.json found, using tiny_test defaults");
+            ModelConfig::tiny_test()
+        }
+    };
+
+    let name = loader
+        .metadata()
+        .get("model_name")
+        .cloned()
+        .unwrap_or_else(|| "bitllm-model".to_string());
+
+    log::info!(
+        "SafeTensors config: {} layers, {} hidden, {} heads",
+        model_config.num_layers,
+        model_config.hidden_size,
+        model_config.num_heads
+    );
+
+    let mut model = Model::new(model_config.clone());
+    // Load FP32 first so latent restore and scheme-specific QuantConfig
+    // both see the original projections. Quantization happens in finish_load.
+    let stats = load_safetensors_weights(&mut model, &loader, &model_config, None);
+    log::info!(
+        "Loaded {} tensors, skipped {}",
+        stats.loaded,
+        stats.skipped.len()
+    );
+    if !stats.skipped.is_empty() {
+        log::debug!("Skipped tensors: {:?}", stats.skipped);
+    }
+    let model = finish_load(model, opts)?;
+    Ok(LoadedModel {
+        model,
+        name,
+        source: format!("safetensors:{}", st_path),
+    })
+}
+
+fn load_builtin_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    let model_config = match opts.config.as_str() {
+        "small" => ModelConfig::llama_small(),
+        _ => ModelConfig::tiny_test(),
+    };
+    let model = finish_load(Model::new(model_config), opts)?;
+    Ok(LoadedModel {
+        model,
+        name: "bitllm-model".to_string(),
+        source: format!("config:{}", opts.config),
+    })
 }
 
 pub fn load_gguf_weights(

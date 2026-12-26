@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod bitlinear;
 pub mod bittransformer;
+pub mod checkpoint;
 pub mod config;
 pub mod continuous;
 pub mod gguf;
@@ -39,6 +40,10 @@ impl GpuContext {
 pub use bitlinear::BitLinear;
 pub use bitllm_quantization::{QuantConfig, QuantScheme, ScaleMode};
 pub use bittransformer::{BitAttention, BitTransformerLayer};
+pub use checkpoint::{
+    is_gguf_file, is_packed_quantized_checkpoint, PackedCheckpointHeader, PACKED_EXTENSION,
+    PACKED_MAGIC, PACKED_VERSION,
+};
 pub use config::{Activation, Architecture, ModelConfig, NormType};
 pub use loader::{
     apply_weight_target, load_safetensors_weights, map_weight_for_architecture, CustomWeightMapper,

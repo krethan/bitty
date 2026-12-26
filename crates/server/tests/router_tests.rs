@@ -183,7 +183,7 @@ async fn test_swap_model_invalid_body() {
     assert!(json["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("requires gguf, safetensors, or config"));
+        .contains("requires model, gguf, safetensors, or config"));
 }
 
 #[tokio::test]

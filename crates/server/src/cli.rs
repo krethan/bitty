@@ -1,11 +1,11 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::sync::Arc;
 
 use crate::loader::{load_model, ModelLoadOptions};
 use crate::metrics::Metrics;
 use crate::server::{create_router, AppState};
 use crate::worker::{InferenceWorker, DEFAULT_QUEUE_CAPACITY};
-use bitllm_runtime::{Model, ModelConfig};
+use bitllm_runtime::{Model, ModelConfig, Sampler};
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +18,77 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// Shared weight-source and quantization flags for serve / generate / quantize.
+#[derive(Args, Clone)]
+pub struct ModelSourceArgs {
+    /// Packed quantized checkpoint, GGUF, or SafeTensors path. Format is
+    /// auto-detected from magic bytes so `--model model.bittyq` loads packed
+    /// weights without `--quantize`.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    #[arg(long, default_value = "tiny")]
+    pub config: String,
+
+    #[arg(long)]
+    pub gguf: Option<String>,
+
+    #[arg(long)]
+    pub safetensors: Option<String>,
+
+    #[arg(long)]
+    pub config_json: Option<String>,
+
+    /// Optional on-load weight quantization: "ternary", "q4", or "binary"
+    #[arg(long)]
+    pub quantize: Option<String>,
+
+    /// Per-group scale block along the reduction dim (default 64).
+    #[arg(long)]
+    pub quant_group_size: Option<usize>,
+
+    /// Disable per-token int8 activations (keep the exact f32 path).
+    #[arg(long)]
+    pub no_quant_a8: bool,
+
+    /// BitNet b1.58 ternary: mean-abs scale and zero threshold 0.5.
+    #[arg(long)]
+    pub quant_bitnet: bool,
+
+    /// Override the ternary/Q4 zero-state threshold.
+    #[arg(long)]
+    pub quant_zero_threshold: Option<f32>,
+
+    /// Fraction of largest-magnitude weights kept exact FP32.
+    #[arg(long)]
+    pub quant_outlier_frac: Option<f64>,
+
+    /// QAT latent checkpoint (`BITTYQAT1` / `QAT_SAVE_LATENT`) restored
+    /// onto FP32 projections before quantization.
+    #[arg(long)]
+    pub latent: Option<String>,
+}
+
+impl ModelSourceArgs {
+    fn to_load_options(&self, device: bitllm_tensor::Device) -> ModelLoadOptions {
+        ModelLoadOptions {
+            model: self.model.clone(),
+            gguf: self.gguf.clone(),
+            safetensors: self.safetensors.clone(),
+            config_json: self.config_json.clone(),
+            config: self.config.clone(),
+            quantize: self.quantize.clone(),
+            quant_group_size: self.quant_group_size,
+            quant_a8: if self.no_quant_a8 { Some(false) } else { None },
+            quant_bitnet: self.quant_bitnet,
+            quant_zero_threshold: self.quant_zero_threshold,
+            quant_outlier_frac: self.quant_outlier_frac,
+            latent: self.latent.clone(),
+            device,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
@@ -28,52 +99,14 @@ pub enum Commands {
         #[arg(short, long, default_value = "8080")]
         port: u16,
 
-        #[arg(short, long)]
+        #[arg(short = 'm', long)]
         model_name: Option<String>,
 
         #[arg(short, long)]
         tokenizer: Option<String>,
 
-        #[arg(long, default_value = "tiny")]
-        config: String,
-
-        #[arg(long)]
-        gguf: Option<String>,
-
-        #[arg(long)]
-        safetensors: Option<String>,
-
-        #[arg(long)]
-        config_json: Option<String>,
-
-        /// Optional on-load weight quantization: "ternary", "q4", or "binary"
-        #[arg(long)]
-        quantize: Option<String>,
-
-        /// Per-group scale block along the reduction dim (default 64).
-        #[arg(long)]
-        quant_group_size: Option<usize>,
-
-        /// Disable per-token int8 activations (keep the exact f32 path).
-        #[arg(long)]
-        no_quant_a8: bool,
-
-        /// BitNet b1.58 ternary: mean-abs scale and zero threshold 0.5.
-        #[arg(long)]
-        quant_bitnet: bool,
-
-        /// Override the ternary/Q4 zero-state threshold.
-        #[arg(long)]
-        quant_zero_threshold: Option<f32>,
-
-        /// Fraction of largest-magnitude weights kept exact FP32.
-        #[arg(long)]
-        quant_outlier_frac: Option<f64>,
-
-        /// QAT latent checkpoint (`BITTYQAT1` / `QAT_SAVE_LATENT`) restored
-        /// onto FP32 projections before quantization.
-        #[arg(long)]
-        latent: Option<String>,
+        #[command(flatten)]
+        source: ModelSourceArgs,
 
         #[arg(long, default_value_t = 0)]
         gpu: i32,
@@ -81,6 +114,32 @@ pub enum Commands {
         /// Bounded inference queue depth; requests beyond this get a 503.
         #[arg(long, default_value_t = DEFAULT_QUEUE_CAPACITY)]
         queue_depth: usize,
+    },
+    /// Quantize an FP32/BF16 checkpoint and write a packed `BITTYQNT1` file.
+    Quantize {
+        #[command(flatten)]
+        source: ModelSourceArgs,
+
+        /// Output packed checkpoint path (default extension `.bittyq`).
+        #[arg(short, long)]
+        output: String,
+    },
+    /// Generate tokens from a packed checkpoint or a freshly quantized model.
+    Generate {
+        #[command(flatten)]
+        source: ModelSourceArgs,
+
+        #[arg(short, long)]
+        tokenizer: Option<String>,
+
+        #[arg(short, long, default_value = "Hello")]
+        prompt: String,
+
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
     },
     Bench {
         #[arg(short, long, default_value = "tiny")]
@@ -100,63 +159,17 @@ pub async fn run() -> anyhow::Result<()> {
             port,
             model_name,
             tokenizer,
-            config,
-            gguf,
-            safetensors,
-            config_json,
-            quantize,
-            quant_group_size,
-            no_quant_a8,
-            quant_bitnet,
-            quant_zero_threshold,
-            quant_outlier_frac,
-            latent,
+            source,
             gpu,
             queue_depth,
         } => {
-            let device = if gpu >= 0 {
-                if bitllm_rocm::is_available() {
-                    log::info!("Using ROCm GPU device {}", gpu);
-                    bitllm_tensor::Device::Gpu { device_id: gpu }
-                } else {
-                    log::warn!(
-                        "GPU {} requested but ROCm not available, falling back to CPU",
-                        gpu
-                    );
-                    bitllm_tensor::Device::Cpu
-                }
-            } else {
-                bitllm_tensor::Device::Cpu
-            };
-
-            let opts = ModelLoadOptions {
-                gguf,
-                safetensors,
-                config_json,
-                config,
-                quantize,
-                quant_group_size,
-                quant_a8: if no_quant_a8 { Some(false) } else { None },
-                quant_bitnet,
-                quant_zero_threshold,
-                quant_outlier_frac,
-                latent,
-                device,
-            };
+            let device = resolve_device(gpu);
+            let opts = source.to_load_options(device);
             let loaded = load_model(&opts)?;
             let model_name_resolved = model_name.unwrap_or(loaded.name);
-            let source = loaded.source;
+            let source_label = loaded.source;
 
-            let tok = match tokenizer {
-                Some(path) => {
-                    log::info!("Loading tokenizer from {}", path);
-                    bitllm_tokenizer::BpeTokenizer::load(&path)?
-                }
-                None => {
-                    log::info!("No tokenizer specified, using byte-level fallback");
-                    create_byte_tokenizer()
-                }
-            };
+            let tok = load_tokenizer(tokenizer.as_deref())?;
 
             let metrics = Arc::new(Metrics::new());
             let state = Arc::new(AppState {
@@ -168,7 +181,7 @@ pub async fn run() -> anyhow::Result<()> {
                 tokenizer: Arc::new(tok),
                 metrics,
                 model_name: Arc::new(tokio::sync::RwLock::new(model_name_resolved)),
-                model_source: Arc::new(tokio::sync::RwLock::new(source)),
+                model_source: Arc::new(tokio::sync::RwLock::new(source_label)),
             });
 
             let router = create_router(state);
@@ -180,6 +193,68 @@ pub async fn run() -> anyhow::Result<()> {
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
             log::info!("BitLLM server stopped");
+        }
+        Commands::Quantize { source, output } => {
+            anyhow::ensure!(
+                source.quantize.is_some()
+                    || source
+                        .model
+                        .as_deref()
+                        .map(|p| {
+                            bitllm_runtime::is_packed_quantized_checkpoint(std::path::Path::new(p))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false),
+                "quantize requires --quantize ternary|q4|binary (or an already packed --model)"
+            );
+            let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
+            let loaded = load_model(&opts)?;
+            anyhow::ensure!(
+                loaded.model.is_quantized(),
+                "quantize did not produce packed layers"
+            );
+            loaded
+                .model
+                .save_quantized(std::path::Path::new(&output))
+                .map_err(|e| anyhow::anyhow!("failed to write {output}: {e}"))?;
+            let nbytes = std::fs::metadata(&output)?.len();
+            println!(
+                "Wrote packed quantized checkpoint {} ({:.2} MiB, source {})",
+                output,
+                nbytes as f64 / (1024.0 * 1024.0),
+                loaded.source
+            );
+        }
+        Commands::Generate {
+            source,
+            tokenizer,
+            prompt,
+            max_tokens,
+            temperature,
+        } => {
+            let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
+            let loaded = load_model(&opts)?;
+            let mut model = loaded.model;
+            let tok = load_tokenizer(tokenizer.as_deref())?;
+            let prompt_tokens = tok.encode(&prompt);
+            anyhow::ensure!(
+                !prompt_tokens.is_empty(),
+                "prompt encoded to an empty token sequence"
+            );
+            let sampler = if temperature > 0.0 {
+                Sampler::temperature(temperature)
+            } else {
+                Sampler::greedy()
+            };
+            let generated = model.generate(&prompt_tokens, max_tokens, &sampler);
+            let text = tok.decode(&generated).unwrap_or_else(|_| {
+                generated
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            println!("{text}");
         }
         Commands::Bench { model, iterations } => {
             println!(
@@ -207,6 +282,36 @@ pub async fn run() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_device(gpu: i32) -> bitllm_tensor::Device {
+    if gpu >= 0 {
+        if bitllm_rocm::is_available() {
+            log::info!("Using ROCm GPU device {}", gpu);
+            bitllm_tensor::Device::Gpu { device_id: gpu }
+        } else {
+            log::warn!(
+                "GPU {} requested but ROCm not available, falling back to CPU",
+                gpu
+            );
+            bitllm_tensor::Device::Cpu
+        }
+    } else {
+        bitllm_tensor::Device::Cpu
+    }
+}
+
+fn load_tokenizer(path: Option<&str>) -> anyhow::Result<bitllm_tokenizer::BpeTokenizer> {
+    match path {
+        Some(path) => {
+            log::info!("Loading tokenizer from {}", path);
+            Ok(bitllm_tokenizer::BpeTokenizer::load(path)?)
+        }
+        None => {
+            log::info!("No tokenizer specified, using byte-level fallback");
+            Ok(create_byte_tokenizer())
+        }
+    }
 }
 
 /// Wait for SIGINT or SIGTERM, then let in-flight requests drain.

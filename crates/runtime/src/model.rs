@@ -230,6 +230,55 @@ impl Model {
             .map(|_| create_dummy_layer(&config))
             .collect();
 
+        Self::from_parts(
+            config,
+            embedding,
+            pos_embedding,
+            layers,
+            None,
+            norm,
+            lm_head,
+        )
+    }
+
+    /// Allocate embeddings, norms, cache, and an empty packed-layer slot
+    /// without constructing dummy FP32 transformer layers. Used when loading a
+    /// packed quantized checkpoint so startup does not pay for weights that
+    /// would immediately be discarded.
+    pub fn quantized_shell(config: ModelConfig) -> Self {
+        let embedding = Embedding::new(
+            Tensor::zeros(&[config.vocab_size, config.hidden_size], DType::F32),
+            config.vocab_size,
+            config.hidden_size,
+        );
+        let pos_embedding = config
+            .position_embeddings
+            .map(|max_pos| Tensor::zeros(&[max_pos, config.hidden_size], DType::F32));
+        let norm = make_norm(&config);
+        let lm_head = Linear::new(
+            Tensor::zeros(&[config.vocab_size, config.hidden_size], DType::F32),
+            None,
+        );
+        Self::from_parts(
+            config,
+            embedding,
+            pos_embedding,
+            Vec::new(),
+            Some(Vec::new()),
+            norm,
+            lm_head,
+        )
+    }
+
+    fn from_parts(
+        config: ModelConfig,
+        embedding: Embedding,
+        pos_embedding: Option<Tensor>,
+        layers: Vec<TransformerLayer>,
+        bit_layers: Option<Vec<BitTransformerLayer>>,
+        norm: RmsNorm,
+        lm_head: Linear,
+    ) -> Self {
         let cache = Some(KvCache::new(
             config.num_layers,
             1,
@@ -255,7 +304,7 @@ impl Model {
             embedding,
             pos_embedding,
             layers,
-            bit_layers: None,
+            bit_layers,
             lm_head_q: None,
             norm,
             lm_head,

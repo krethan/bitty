@@ -350,18 +350,21 @@ async fn handle_swap_model(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ModelSwapRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    let has_source =
-        request.gguf.is_some() || request.safetensors.is_some() || request.config.is_some();
+    let has_source = request.model.is_some()
+        || request.gguf.is_some()
+        || request.safetensors.is_some()
+        || request.config.is_some();
     if !has_source {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(error_response(
-                "model swap requires gguf, safetensors, or config",
+                "model swap requires model, gguf, safetensors, or config",
             )),
         ));
     }
 
     let opts = ModelLoadOptions {
+        model: request.model.clone(),
         gguf: request.gguf.clone(),
         safetensors: request.safetensors.clone(),
         config_json: request.config_json.clone(),

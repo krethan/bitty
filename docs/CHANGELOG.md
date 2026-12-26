@@ -15,6 +15,11 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **Packed quantized checkpoints (`BITTYQNT1`)**: save/load ternary and Q4
+  models with exact chunk-major packed bytes, scales, outliers, embeddings,
+  norms, and architecture config. `bitllm quantize --output model.bittyq`
+  exports once; `serve`/`generate --model model.bittyq` reload without
+  `--quantize` or FP32 re-quantization.
 - **GitHub Actions CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo test -p bitllm-train -- --ignored`. Python matrix (3.10/3.11/3.12) install + compile + CLI smoke test.
 
 ### Performance
