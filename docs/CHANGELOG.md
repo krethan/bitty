@@ -19,6 +19,10 @@
 
 ### Performance
 
+- **AVX2/FMA quantized prefill**: `m > 1` ternary and Q4 matmul unpack each
+  weight panel once and reuse it across a block of activation rows. Single-token
+  decode stays on the existing `m = 1` kernels. On this VM, 32×2048×2048
+  grouped f32 prefill is 2.44× scalar ternary and 4.40× scalar Q4.
 - **AVX2/FMA quantized decode**: ternary and Q4 matmul unpack packed weights
   with `vpshufb` and accumulate across output columns with FMA (f32) or i32
   MACs (A8). Scalar LUT kernels remain the fallback. On this VM, SmolLM2-135M
