@@ -260,3 +260,33 @@ fn serve_gguf_ternary_and_q4_quantize() {
     }
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn serve_packed_checkpoint_loads_without_requantize() {
+    let mut opts = tiny_opts(Some("ternary"));
+    opts.quant_group_size = Some(8);
+    let loaded = load_model(&opts).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "bitty_serve_packed_{:?}.bittyq",
+        std::thread::current().id()
+    ));
+    loaded.model.save_quantized(&path).unwrap();
+
+    let packed = ModelLoadOptions {
+        model: Some(path.display().to_string()),
+        ..Default::default()
+    };
+    assert_quantized_generate(&packed, "packed ternary");
+
+    let mut requant = packed.clone();
+    requant.quantize = Some("q4".to_string());
+    let err = match load_model(&requant) {
+        Ok(_) => panic!("packed load must reject --quantize"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("already contain packed weights"),
+        "expected packed requant error, got {err}"
+    );
+    std::fs::remove_file(&path).ok();
+}

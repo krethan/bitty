@@ -65,6 +65,25 @@ available.
 | Ternary + outlier | 2 + outliers | ~15× | Top-fraction weights kept exact FP32 |
 | Ternary grouped | 2 | 16× | Per-group absmax scales |
 
+Export a packed quantized checkpoint once, then load it directly:
+
+```bash
+# Quantize SafeTensors / GGUF and write a BITTYQNT1 packed file
+cargo run --release --bin bitllm -- quantize \
+  --safetensors model.safetensors \
+  --config-json config.json \
+  --quantize ternary --quant-group-size 64 \
+  --output model.bittyq
+
+# Load the packed file without --quantize or FP32 re-quantization
+cargo run --release --bin bitllm -- serve --model model.bittyq
+cargo run --release --bin bitllm -- generate --model model.bittyq --prompt "Hello" --max-tokens 32
+```
+
+`--model` auto-detects packed `BITTYQNT1` checkpoints, GGUF, and SafeTensors
+from magic bytes. Existing `--safetensors` / `--gguf` + `--quantize` flows are
+unchanged.
+
 Load with packed weights (fused kernels at inference). `--quantize` accepts
 `ternary`, `q4`, or `binary` on SafeTensors, GGUF, and built-in configs:
 

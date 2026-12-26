@@ -79,6 +79,9 @@ pub struct ModelInfo {
 /// Body of `POST /v1/model` (hot swap). At least one source must be present.
 #[derive(Debug, Deserialize)]
 pub struct ModelSwapRequest {
+    /// Packed quantized checkpoint, GGUF, or SafeTensors path (auto-detected).
+    #[serde(default)]
+    pub model: Option<String>,
     /// Path to a GGUF model file.
     pub gguf: Option<String>,
     /// Path to a SafeTensors model file.
