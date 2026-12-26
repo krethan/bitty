@@ -1,6 +1,7 @@
 use bitllm_tensor::{DType, Tensor};
 use std::cell::OnceCell;
 
+use crate::embed_quant::{empty_fp32_weight, CompressedMatrix, EmbedDType, SharedCompressed};
 use crate::GpuContext;
 
 /// Add a 1-D bias `[n]` to every row of a `[m, n]` tensor in place.
@@ -247,10 +248,13 @@ impl RmsNorm {
 }
 
 pub struct Embedding {
+    /// FP32 table. Empty (`[0, 0]`) when [`Self::compressed`] holds F16/Q8.
     pub weight: Tensor,
     pub vocab_size: usize,
     pub embed_dim: usize,
     cached_f32: OnceCell<Tensor>,
+    /// F16 or Q8 table kept packed at runtime. Shared with a tied `lm_head`.
+    pub compressed: Option<SharedCompressed>,
 }
 
 impl Embedding {
@@ -260,6 +264,7 @@ impl Embedding {
             vocab_size,
             embed_dim,
             cached_f32: OnceCell::new(),
+            compressed: None,
         }
     }
 
@@ -270,12 +275,72 @@ impl Embedding {
             vocab_size,
             embed_dim,
             cached_f32: OnceCell::new(),
+            compressed: None,
         }
+    }
+
+    /// Build an embedding table that stays compressed in memory.
+    pub fn from_compressed(table: SharedCompressed) -> Self {
+        let vocab_size = table.rows;
+        let embed_dim = table.cols;
+        Self {
+            weight: empty_fp32_weight(),
+            vocab_size,
+            embed_dim,
+            cached_f32: OnceCell::new(),
+            compressed: Some(table),
+        }
+    }
+
+    pub fn dtype(&self) -> EmbedDType {
+        self.compressed
+            .as_ref()
+            .map(|t| t.dtype)
+            .unwrap_or(EmbedDType::Fp32)
+    }
+
+    pub fn nbytes(&self) -> usize {
+        if let Some(ref table) = self.compressed {
+            table.nbytes()
+        } else {
+            self.weight.nbytes()
+        }
+    }
+
+    /// Compress the FP32 table in place and drop the FP32 storage.
+    pub fn compress(&mut self, dtype: EmbedDType) {
+        if dtype == EmbedDType::Fp32 {
+            return;
+        }
+        if self.compressed.is_some() {
+            return;
+        }
+        let data = self.weight.as_f32_slice();
+        let table = CompressedMatrix::from_f32(data, self.vocab_size, self.embed_dim, dtype);
+        self.compressed = Some(std::sync::Arc::new(table));
+        self.weight = empty_fp32_weight();
+        self.cached_f32 = OnceCell::new();
     }
 
     pub fn forward(&self, token_ids: &[u32]) -> Tensor {
         let seq_len = token_ids.len();
         let mut result = Tensor::zeros(&[seq_len, self.embed_dim], DType::F32);
+        let out_slice = result.as_f32_slice_mut();
+
+        if let Some(ref table) = self.compressed {
+            for (pos, &token_id) in token_ids.iter().enumerate() {
+                let id = token_id as usize;
+                assert!(
+                    id < self.vocab_size,
+                    "token id {} out of vocab range {}",
+                    id,
+                    self.vocab_size
+                );
+                let dst = &mut out_slice[pos * self.embed_dim..(pos + 1) * self.embed_dim];
+                table.dequant_row(id, dst);
+            }
+            return result;
+        }
 
         let w_slice = if self.weight.dtype() == DType::F32 {
             self.weight.as_f32_slice()
@@ -283,8 +348,6 @@ impl Embedding {
             let f32_tensor = self.cached_f32.get_or_init(|| self.weight.to_f32());
             f32_tensor.as_f32_slice()
         };
-
-        let out_slice = result.as_f32_slice_mut();
 
         for (pos, &token_id) in token_ids.iter().enumerate() {
             let id = token_id as usize;

@@ -15,6 +15,11 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **F16/Q8 token embeddings and `lm_head`**: packed `.bittyq` checkpoints can
+  store the embedding table and untied `lm_head` as IEEE binary16 or Q8
+  (`--embed-dtype fp32|f16|q8`, optional `--lm-head-dtype`). Runtime keeps
+  those tables compressed, dequantizes lookup rows on the fly, and projects
+  `lm_head` with AVX2+FMA kernels. Existing v1 FP32 checkpoints still load.
 - **Q8 KV-cache + AVX2 attention**: optional symmetric int8 KV storage
   (`--kv-cache q8` / `--kv-q8`) with Q8_0-style 32-dim block scales, plus
   AVX2+FMA SDPA kernels for FP32 and Q8 decode/prefill. FP32 remains the

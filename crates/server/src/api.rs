@@ -108,6 +108,12 @@ pub struct ModelSwapRequest {
     /// KV-cache storage: `"fp32"` (default) or `"q8"`.
     #[serde(default)]
     pub kv_cache: Option<String>,
+    /// Token embedding dtype after on-load quantization: `"fp32"`, `"f16"`, or `"q8"`.
+    #[serde(default)]
+    pub embed_dtype: Option<String>,
+    /// Untied `lm_head` dtype. Defaults to `embed_dtype` when omitted.
+    #[serde(default)]
+    pub lm_head_dtype: Option<String>,
     /// Optional new model id reported by `/v1/models`.
     pub name: Option<String>,
 }

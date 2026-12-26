@@ -2,6 +2,9 @@ use crate::attention::{Attention, KvCache, KvCacheDType, RoPECache};
 use crate::bitlinear::BitLinear;
 use crate::bittransformer::BitTransformerLayer;
 use crate::config::{Activation, ModelConfig};
+use crate::embed_quant::{
+    compressed_lm_head_tensor, empty_fp32_weight, CompressedMatrix, EmbedDType, SharedCompressed,
+};
 use crate::layers::{Embedding, Linear, RmsNorm};
 use crate::sampler::Sampler;
 use crate::GpuContext;
@@ -199,6 +202,9 @@ pub struct Model {
     /// When set, the lm_head readout runs through a fused packed BitLinear
     /// (ternary or binary) instead of FP32. Quantized alongside `bit_layers`.
     pub lm_head_q: Option<BitLinear>,
+    /// F16 or Q8 `lm_head` kept compressed at runtime. Tied models share the
+    /// embedding table (`Arc`). `None` means the FP32 [`Self::lm_head`] path.
+    pub lm_head_c: Option<SharedCompressed>,
     pub norm: RmsNorm,
     pub lm_head: Linear,
     pub cache: Option<KvCache>,
@@ -249,19 +255,12 @@ impl Model {
     /// packed quantized checkpoint so startup does not pay for weights that
     /// would immediately be discarded.
     pub fn quantized_shell(config: ModelConfig) -> Self {
-        let embedding = Embedding::new(
-            Tensor::zeros(&[config.vocab_size, config.hidden_size], DType::F32),
-            config.vocab_size,
-            config.hidden_size,
-        );
+        let embedding = Embedding::new(empty_fp32_weight(), config.vocab_size, config.hidden_size);
         let pos_embedding = config
             .position_embeddings
             .map(|max_pos| Tensor::zeros(&[max_pos, config.hidden_size], DType::F32));
         let norm = make_norm(&config);
-        let lm_head = Linear::new(
-            Tensor::zeros(&[config.vocab_size, config.hidden_size], DType::F32),
-            None,
-        );
+        let lm_head = Linear::new(empty_fp32_weight(), None);
         Self::from_parts(
             config,
             embedding,
@@ -310,6 +309,7 @@ impl Model {
             layers,
             bit_layers,
             lm_head_q: None,
+            lm_head_c: None,
             norm,
             lm_head,
             cache,
@@ -350,11 +350,15 @@ impl Model {
                 }
             })
             .collect();
-        let embedding = Embedding::new(
-            self.embedding.weight.clone(),
-            self.embedding.vocab_size,
-            self.embedding.embed_dim,
-        );
+        let embedding = if let Some(ref table) = self.embedding.compressed {
+            Embedding::from_compressed(table.clone())
+        } else {
+            Embedding::new(
+                self.embedding.weight.clone(),
+                self.embedding.vocab_size,
+                self.embedding.embed_dim,
+            )
+        };
         let norm = clone_norm(&self.norm);
         let lm_head = clone_linear(&self.lm_head);
         let cache = self.cache.clone();
@@ -366,6 +370,7 @@ impl Model {
             layers,
             bit_layers: None,
             lm_head_q: None,
+            lm_head_c: self.lm_head_c.clone(),
             norm,
             lm_head,
             cache,
@@ -490,8 +495,88 @@ impl Model {
     /// Tie word embeddings: copy the embedding weight to lm_head.
     /// Used by models like LLaMA-2 (7B), Gemma, and T5 where the embedding
     /// and output projection share weights.
+    ///
+    /// Compressed F16/Q8 tables are shared (`Arc`) rather than expanded.
     pub fn tie_embeddings(&mut self) {
-        self.lm_head.weight = self.embedding.weight.clone();
+        if let Some(ref table) = self.embedding.compressed {
+            self.lm_head_c = Some(table.clone());
+            self.lm_head.weight = empty_fp32_weight();
+        } else {
+            self.lm_head_c = None;
+            self.lm_head.weight = self.embedding.weight.clone();
+        }
+    }
+
+    /// Compress token embeddings and `lm_head` to F16 or Q8, dropping the
+    /// FP32 tables. Tied models store one shared compressed table.
+    ///
+    /// A ternary/Q4 `lm_head_q` is left unchanged; only embeddings compress.
+    pub fn compress_embed_lm_head(
+        &mut self,
+        embed_dtype: EmbedDType,
+        lm_head_dtype: EmbedDType,
+    ) -> Result<(), String> {
+        if self.lm_head_q.is_some() && lm_head_dtype != EmbedDType::Fp32 {
+            return Err(
+                "cannot compress lm_head to f16/q8 when a packed ternary/Q4 lm_head is present"
+                    .to_string(),
+            );
+        }
+        let tied = self.config.tie_word_embeddings;
+        let head_dtype = if tied { embed_dtype } else { lm_head_dtype };
+
+        if embed_dtype != EmbedDType::Fp32 {
+            self.embedding.compress(embed_dtype);
+        }
+
+        if self.lm_head_q.is_some() {
+            return Ok(());
+        }
+
+        if tied {
+            if embed_dtype != EmbedDType::Fp32 {
+                self.tie_embeddings();
+            }
+            return Ok(());
+        }
+
+        if head_dtype != EmbedDType::Fp32 {
+            if self.lm_head_c.is_some() {
+                return Ok(());
+            }
+            let w = &self.lm_head.weight;
+            if w.shape() != [self.config.vocab_size, self.config.hidden_size] {
+                return Err(format!(
+                    "lm_head weight shape {:?} != [{}, {}]",
+                    w.shape(),
+                    self.config.vocab_size,
+                    self.config.hidden_size
+                ));
+            }
+            let table = CompressedMatrix::from_f32(
+                w.as_f32_slice(),
+                self.config.vocab_size,
+                self.config.hidden_size,
+                head_dtype,
+            );
+            self.lm_head_c = Some(std::sync::Arc::new(table));
+            self.lm_head.weight = empty_fp32_weight();
+        }
+        Ok(())
+    }
+
+    /// Dtype of the token embedding table.
+    pub fn embed_dtype(&self) -> EmbedDType {
+        self.embedding.dtype()
+    }
+
+    /// Dtype of the `lm_head` readout (FP32, F16, Q8, or packed BitLinear).
+    pub fn lm_head_dtype(&self) -> EmbedDType {
+        if let Some(ref table) = self.lm_head_c {
+            table.dtype
+        } else {
+            EmbedDType::Fp32
+        }
     }
 
     /// Add learned position embeddings (GPT-2/Phi `wpe`) in place, for a
@@ -562,11 +647,20 @@ impl Model {
         logits
     }
 
+    /// Project normalized hidden states through `lm_head` (packed, F16/Q8, or
+    /// FP32). Exposed for microbenchmarks of the readout.
+    pub fn lm_head_logits(&self, normed: &Tensor) -> Tensor {
+        self.head_logits(normed, None)
+    }
+
     /// Run the language-model head on the (already normalized) hidden states.
-    /// Uses the quantified `lm_head_q` readout when present, else the FP32 head.
+    /// Uses the quantified `lm_head_q` readout when present, else a compressed
+    /// F16/Q8 head, else the FP32 head.
     fn head_logits(&self, normed: &Tensor, gpu: Option<&GpuContext>) -> Tensor {
         if let Some(ref head) = self.lm_head_q {
             head.forward(normed)
+        } else if let Some(ref table) = self.lm_head_c {
+            compressed_lm_head_tensor(normed, table, self.lm_head.bias.as_ref())
         } else {
             self.lm_head.forward_gpu(normed, gpu)
         }

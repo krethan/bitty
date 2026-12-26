@@ -262,6 +262,31 @@ fn serve_gguf_ternary_and_q4_quantize() {
 }
 
 #[test]
+fn serve_packed_f16_and_q8_embeddings_load_without_flags() {
+    for dtype in ["f16", "q8"] {
+        let mut opts = tiny_opts(Some("ternary"));
+        opts.quant_group_size = Some(8);
+        opts.embed_dtype = Some(dtype.to_string());
+        let loaded = load_model(&opts).unwrap();
+        assert_eq!(loaded.model.embed_dtype().as_str(), dtype);
+        let path = std::env::temp_dir().join(format!(
+            "bitty_serve_packed_{dtype}_{:?}.bittyq",
+            std::thread::current().id()
+        ));
+        loaded.model.save_quantized(&path).unwrap();
+
+        let packed = ModelLoadOptions {
+            model: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        let packed_loaded = load_model(&packed).unwrap();
+        assert_eq!(packed_loaded.model.embed_dtype().as_str(), dtype);
+        assert_quantized_generate(&packed, &format!("packed {dtype} embed"));
+        std::fs::remove_file(&path).ok();
+    }
+}
+
+#[test]
 fn serve_packed_checkpoint_loads_without_requantize() {
     let mut opts = tiny_opts(Some("ternary"));
     opts.quant_group_size = Some(8);
