@@ -147,6 +147,15 @@ pub enum Commands {
         /// Bounded inference queue depth; requests beyond this get a 503.
         #[arg(long, default_value_t = DEFAULT_QUEUE_CAPACITY)]
         queue_depth: usize,
+
+        /// Disable KV-cache prefix reuse across requests.
+        #[arg(long)]
+        no_prefix_cache: bool,
+
+        /// Prefix-cache memory budget in MiB (default 256). Ignored with
+        /// `--no-prefix-cache`.
+        #[arg(long, default_value_t = 256)]
+        prefix_cache_mb: usize,
     },
     /// Quantize an FP32/BF16 checkpoint and write a packed `BITTYQNT1` file.
     Quantize {
@@ -165,14 +174,22 @@ pub enum Commands {
         #[arg(short, long)]
         tokenizer: Option<String>,
 
-        #[arg(short, long, default_value = "Hello")]
-        prompt: String,
+        #[arg(short, long, default_value = "Hello", action = clap::ArgAction::Append)]
+        prompt: Vec<String>,
 
         #[arg(long, default_value_t = 32)]
         max_tokens: usize,
 
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+
+        /// Disable KV-cache prefix reuse.
+        #[arg(long)]
+        no_prefix_cache: bool,
+
+        /// Prefix-cache memory budget in MiB (default 256).
+        #[arg(long, default_value_t = 256)]
+        prefix_cache_mb: usize,
     },
     Bench {
         #[arg(short, long, default_value = "tiny")]
@@ -203,6 +220,8 @@ pub async fn run() -> anyhow::Result<()> {
             source,
             gpu,
             queue_depth,
+            no_prefix_cache,
+            prefix_cache_mb,
         } => {
             let device = resolve_device(gpu);
             let opts = source.to_load_options(device);
@@ -213,11 +232,19 @@ pub async fn run() -> anyhow::Result<()> {
             let tok = load_tokenizer(tokenizer.as_deref())?;
 
             let metrics = Arc::new(Metrics::new());
+            let prefix = if no_prefix_cache {
+                None
+            } else {
+                Some(bitllm_runtime::PrefixCacheConfig::with_mb(
+                    prefix_cache_mb.max(1),
+                ))
+            };
             let state = Arc::new(AppState {
-                worker: InferenceWorker::with_capacity(
+                worker: InferenceWorker::with_capacity_and_prefix_cache(
                     loaded.model,
                     Arc::clone(&metrics),
                     queue_depth,
+                    prefix,
                 ),
                 tokenizer: Arc::new(tok),
                 metrics,
@@ -273,30 +300,52 @@ pub async fn run() -> anyhow::Result<()> {
             prompt,
             max_tokens,
             temperature,
+            no_prefix_cache,
+            prefix_cache_mb,
         } => {
             let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
             let loaded = load_model(&opts)?;
             let mut model = loaded.model;
+            if !no_prefix_cache {
+                model.enable_prefix_cache(bitllm_runtime::PrefixCacheConfig::with_mb(
+                    prefix_cache_mb.max(1),
+                ));
+            }
             let tok = load_tokenizer(tokenizer.as_deref())?;
-            let prompt_tokens = tok.encode(&prompt);
-            anyhow::ensure!(
-                !prompt_tokens.is_empty(),
-                "prompt encoded to an empty token sequence"
-            );
             let sampler = if temperature > 0.0 {
                 Sampler::temperature(temperature)
             } else {
                 Sampler::greedy()
             };
-            let generated = model.generate(&prompt_tokens, max_tokens, &sampler);
-            let text = tok.decode(&generated).unwrap_or_else(|_| {
-                generated
-                    .iter()
-                    .map(|t| t.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
-            println!("{text}");
+            let encoded: Vec<Vec<u32>> = prompt.iter().map(|p| tok.encode(p)).collect();
+            anyhow::ensure!(
+                encoded.iter().all(|t| !t.is_empty()),
+                "prompt encoded to an empty token sequence"
+            );
+            if encoded.len() == 1 {
+                let generated = model.generate(&encoded[0], max_tokens, &sampler);
+                let text = tok.decode(&generated).unwrap_or_else(|_| {
+                    generated
+                        .iter()
+                        .map(|t| t.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                println!("{text}");
+            } else {
+                let refs: Vec<&[u32]> = encoded.iter().map(|t| t.as_slice()).collect();
+                let outputs = model.generate_batch(&refs, max_tokens, &sampler, None);
+                for (i, generated) in outputs.iter().enumerate() {
+                    let text = tok.decode(generated).unwrap_or_else(|_| {
+                        generated
+                            .iter()
+                            .map(|t| t.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    });
+                    println!("[{i}] {text}");
+                }
+            }
         }
         Commands::Bench {
             model,

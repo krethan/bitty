@@ -150,7 +150,13 @@ HuggingFace JSON or GGUF:
   `[batch, kv_heads, max_seq, head_dim]`. Optional Q8 (`Q8_0`-style) keeps
   the same token-major layout with `i8` payloads and one `f32` scale per
   32-dim block. Enable with `--kv-cache q8` or `--kv-q8` on `generate`,
-  `serve`, and `bench`.
+  `serve`, and `bench`. Batched decode writes each sequence into its own
+  cache slot at that sequence's `pos_i` and runs every linear projection as
+  one `[B, k] × [k, n]` matmul.
+- KV-cache prefix cache: an LRU of compact FP32/Q8 prefix snapshots keyed
+  by token prefix. Prefill restores the longest match of length `L < n`
+  and computes only the suffix. Enabled by default on `serve`/`generate`;
+  disable with `--no-prefix-cache` or size with `--prefix-cache-mb`.
 
 `Model::quantize_with_config` (alias of `quantize_ternary_with_config`) replaces
 each FP32 `TransformerLayer` with a `BitTransformerLayer` whose seven
@@ -177,7 +183,8 @@ checkpoint (`--latent`), then packs every layer. CLI knobs: `--quantize
 ternary|q4|binary`, `--quant-group-size`, `--quant-bitnet`,
 `--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`,
 `--kv-cache fp32|q8`, `--kv-q8`, `--embed-dtype fp32|f16|q8`,
-`--lm-head-dtype fp32|f16|q8`, `--no-mmap`.
+`--lm-head-dtype fp32|f16|q8`, `--no-mmap`, `--prefix-cache-mb`,
+`--no-prefix-cache`.
 
 Sampling: greedy, temperature, top-k, top-p.
 

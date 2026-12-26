@@ -15,6 +15,16 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **Batched quantized decode**: `Model::forward_batch_decode_slots` runs
+  `B` concurrent sequences (heterogeneous lengths and cache slots) as one
+  `[B, k] × [k, n]` matmul so AVX2 `MR=8` ternary/Q4 GEMM unpacks each
+  weight panel once. `bitllm generate --prompt` is repeatable for
+  multi-prompt batches.
+- **KV-cache prefix cache**: bounded LRU snapshots of FP32 and Q8 KV
+  prefixes. A matching prompt restores the longest cached prefix (`L < n`)
+  and prefills only the suffix. `serve`/`generate` enable it by default
+  (`--prefix-cache-mb`, `--no-prefix-cache`); `/health` reports hit/miss
+  and cached vs computed token counts.
 - **Memory-mapped `.bittyq` load**: `Model::load_quantized` maps packed
   checkpoints and keeps ternary/Q4 weight bytes plus compressed embedding /
   `lm_head` buffers as zero-copy slices. New files use `BITTYQNT1` v3 with

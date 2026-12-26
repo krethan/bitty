@@ -6,6 +6,7 @@ use crate::embed_quant::{
     compressed_lm_head_tensor, empty_fp32_weight, CompressedMatrix, EmbedDType, SharedCompressed,
 };
 use crate::layers::{Embedding, Linear, RmsNorm};
+use crate::prefix_cache::{restore_prefix, PrefixCache, PrefixCacheConfig, PrefixCacheStats};
 use crate::sampler::Sampler;
 use crate::GpuContext;
 use bitllm_quantization::QuantConfig;
@@ -134,6 +135,39 @@ impl TransformerLayer {
         h
     }
 
+    /// Batched decode into explicit cache slots with heterogeneous positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_slots_gpu(
+        &self,
+        input: &Tensor,
+        cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        slots: &[usize],
+        positions: &[usize],
+        gpu: Option<&GpuContext>,
+        rope_cache: Option<&RoPECache>,
+    ) -> Tensor {
+        let normed = self.attn_norm.forward_gpu(input, gpu);
+        let attn_out = self
+            .attention
+            .forward_batch_slots_gpu(&normed, cache, layer_idx, slots, positions, gpu, rope_cache);
+
+        let mut h = input.clone();
+        h.add_assign(&attn_out).unwrap();
+        let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
+        let ffn_out = ffn_forward(
+            &self.config,
+            &normed2,
+            &self.ffn_up,
+            &self.ffn_gate,
+            &self.ffn_down,
+            gpu,
+        );
+        let ffn_out = self.post_ffn(ffn_out, gpu);
+        h.add_assign(&ffn_out).unwrap();
+        h
+    }
+
     /// FP32 forward that records each quantized projection's `(input, output)`
     /// pair into `recorder` for quantization-aware training. Mirrors the CPU
     /// path of [`TransformerLayer::forward_gpu`].
@@ -211,6 +245,8 @@ pub struct Model {
     /// FP32 (default) or Q8 KV-cache storage. Applied whenever the cache is
     /// rebuilt (`ensure_cache_batch`, `set_kv_cache_dtype`).
     pub kv_cache_dtype: KvCacheDType,
+    /// Optional KV-cache prefix cache. `None` disables prefix reuse.
+    pub prefix_cache: Option<PrefixCache>,
     pub rope_cache: Option<RoPECache>,
     #[cfg(feature = "gpu")]
     pub gpu: Option<GpuContext>,
@@ -314,6 +350,7 @@ impl Model {
             lm_head,
             cache,
             kv_cache_dtype: KvCacheDType::Fp32,
+            prefix_cache: None,
             rope_cache,
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -375,6 +412,7 @@ impl Model {
             lm_head,
             cache,
             kv_cache_dtype: self.kv_cache_dtype,
+            prefix_cache: None,
             rope_cache,
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -413,6 +451,7 @@ impl Model {
                 .collect(),
         );
         self.layers.clear();
+        self.invalidate_prefix_cache();
     }
 
     /// Quantize the lm_head readout into a packed BitLinear using `config`,
@@ -426,6 +465,7 @@ impl Model {
     /// per-logit magnitude variation that a shared scale cannot represent.
     pub fn quantize_lm_head(&mut self, config: &QuantConfig) {
         self.lm_head_q = Some(BitLinear::from_linear_per_neuron(&self.lm_head, config));
+        self.invalidate_prefix_cache();
     }
 
     /// Like [`quantize_ternary`], keeping the top `outlier_frac` fraction of
@@ -524,6 +564,7 @@ impl Model {
         }
         let tied = self.config.tie_word_embeddings;
         let head_dtype = if tied { embed_dtype } else { lm_head_dtype };
+        self.invalidate_prefix_cache();
 
         if embed_dtype != EmbedDType::Fp32 {
             self.embedding.compress(embed_dtype);
@@ -780,26 +821,47 @@ impl Model {
     /// Batched decode step. `next_tokens[b]` is the current token for batch
     /// slot `b`, to be written into the cache at absolute `positions[b]`.
     /// Returns `[batch, vocab_size]` logits, one row per slot.
+    ///
+    /// Every linear projection (`Q/K/V/O`, FFN, `lm_head`) runs as one
+    /// `[batch, k] × [k, n]` matmul so AVX2 `MR=8` quantized GEMM unpacks
+    /// each weight panel once across the batch.
     pub fn forward_batch_decode(
         &mut self,
         next_tokens: &[u32],
         positions: &[usize],
         gpu: Option<&GpuContext>,
     ) -> Tensor {
+        let slots: Vec<usize> = (0..next_tokens.len()).collect();
+        self.forward_batch_decode_slots(next_tokens, &slots, positions, gpu)
+    }
+
+    /// Batched decode into explicit KV-cache slots. `slots[i]`, `positions[i]`,
+    /// and `next_tokens[i]` describe sequence `i`. Sequence lengths may differ
+    /// across the batch, and slots need not be packed as `0..batch`.
+    pub fn forward_batch_decode_slots(
+        &mut self,
+        next_tokens: &[u32],
+        slots: &[usize],
+        positions: &[usize],
+        gpu: Option<&GpuContext>,
+    ) -> Tensor {
+        assert_eq!(next_tokens.len(), slots.len());
+        assert_eq!(next_tokens.len(), positions.len());
         let mut hidden = self.embedding.forward(next_tokens);
         self.add_position_embedding_batch_inplace(&mut hidden, positions);
 
         if let Some(ref mut cache) = self.cache {
-            for (b, &pos) in positions.iter().enumerate() {
-                cache.reserve(b, pos, 1);
+            for (&slot, &pos) in slots.iter().zip(positions.iter()) {
+                cache.reserve(slot, pos, 1);
             }
 
             if let Some(ref bit_layers) = self.bit_layers {
                 for (i, layer) in bit_layers.iter().enumerate() {
-                    hidden = layer.forward_batch_gpu(
+                    hidden = layer.forward_batch_slots_gpu(
                         &hidden,
                         Some(cache),
                         i,
+                        slots,
                         positions,
                         gpu,
                         self.rope_cache.as_ref(),
@@ -807,10 +869,11 @@ impl Model {
                 }
             } else {
                 for (i, layer) in self.layers.iter().enumerate() {
-                    hidden = layer.forward_batch_gpu(
+                    hidden = layer.forward_batch_slots_gpu(
                         &hidden,
                         Some(cache),
                         i,
+                        slots,
                         positions,
                         gpu,
                         self.rope_cache.as_ref(),
@@ -826,10 +889,11 @@ impl Model {
 
         if let Some(ref bit_layers) = self.bit_layers {
             for (i, layer) in bit_layers.iter().enumerate() {
-                hidden = layer.forward_batch_gpu(
+                hidden = layer.forward_batch_slots_gpu(
                     &hidden,
                     None,
                     i,
+                    slots,
                     positions,
                     gpu,
                     self.rope_cache.as_ref(),
@@ -837,10 +901,11 @@ impl Model {
             }
         } else {
             for (i, layer) in self.layers.iter().enumerate() {
-                hidden = layer.forward_batch_gpu(
+                hidden = layer.forward_batch_slots_gpu(
                     &hidden,
                     None,
                     i,
+                    slots,
                     positions,
                     gpu,
                     self.rope_cache.as_ref(),
@@ -964,6 +1029,80 @@ impl Model {
             self.config.head_dim(),
             dtype,
         ));
+        if let Some(ref mut pc) = self.prefix_cache {
+            pc.set_dtype(dtype);
+        }
+    }
+
+    /// Enable KV-cache prefix reuse with the given capacity / memory budget.
+    pub fn enable_prefix_cache(&mut self, config: PrefixCacheConfig) {
+        self.prefix_cache = Some(PrefixCache::new(config, self.kv_cache_dtype));
+    }
+
+    /// Disable prefix reuse and drop any cached prefixes.
+    pub fn disable_prefix_cache(&mut self) {
+        self.prefix_cache = None;
+    }
+
+    /// Drop cached prefixes after a model reload or weight change.
+    pub fn invalidate_prefix_cache(&mut self) {
+        if let Some(ref mut pc) = self.prefix_cache {
+            pc.invalidate();
+        }
+    }
+
+    pub fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        self.prefix_cache.as_ref().map(|pc| pc.stats())
+    }
+
+    /// Prefill `tokens` into slot 0, restoring the longest cached prefix when
+    /// prefix caching is enabled. Returns logits for every computed suffix
+    /// token (the last row is the prompt's next-token distribution).
+    pub fn prefill_with_prefix_cache(&mut self, tokens: &[u32]) -> Tensor {
+        #[cfg(feature = "gpu")]
+        let gpu_ctx = self.gpu.clone();
+        #[cfg(not(feature = "gpu"))]
+        let gpu_ctx: Option<GpuContext> = None;
+        self.prefill_slot_with_prefix_cache(tokens, 0, gpu_ctx.as_ref())
+    }
+
+    fn prefill_slot_with_prefix_cache(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        gpu: Option<&GpuContext>,
+    ) -> Tensor {
+        if tokens.is_empty() {
+            return self.forward_slot(&[0], slot, gpu);
+        }
+        if self.cache.as_ref().is_none_or(|c| c.batch <= slot) {
+            self.ensure_cache_batch(slot + 1);
+        }
+        if let Some(ref mut cache) = self.cache {
+            cache.clear_slot(slot);
+        }
+
+        let mut start = 0usize;
+        if let Some(ref mut pc) = self.prefix_cache {
+            if let Some((len, snap)) = pc.lookup(tokens) {
+                if let Some(ref mut cache) = self.cache {
+                    restore_prefix(cache, slot, &snap, len);
+                    start = len;
+                }
+            }
+        }
+
+        let logits = self.forward_slot(&tokens[start..], slot, gpu);
+
+        if self.prefix_cache.is_some() {
+            if let Some(ref cache) = self.cache {
+                let snap = cache.export_slot_prefix(slot, tokens.len());
+                if let Some(ref mut pc) = self.prefix_cache {
+                    pc.insert(tokens.to_vec(), snap);
+                }
+            }
+        }
+        logits
     }
 
     /// Public wrapper around [`Model::ensure_cache_batch`]: size the KV cache
@@ -1069,17 +1208,20 @@ impl Model {
             return;
         }
 
-        // Each generate call is an independent request: start from an empty
-        // KV cache so autoregressive decode does not continue from a prior
-        // prompt's positions.
-        self.clear_cache();
-
+        // Each generate call is an independent request. Prefix caching may
+        // restore a matching KV prefix; otherwise the cache starts empty so
+        // autoregressive decode does not continue from a prior prompt.
         #[cfg(feature = "gpu")]
         let gpu_ctx = self.gpu.clone();
         #[cfg(not(feature = "gpu"))]
         let gpu_ctx: Option<GpuContext> = None;
 
-        let logits = self.forward_gpu(&tokens, gpu_ctx.as_ref());
+        let logits = if self.prefix_cache.is_some() {
+            self.prefill_slot_with_prefix_cache(&tokens, 0, gpu_ctx.as_ref())
+        } else {
+            self.clear_cache();
+            self.forward_gpu(&tokens, gpu_ctx.as_ref())
+        };
         let last_row = logits.shape()[0] - 1;
         let mut next_token = self.logits_to_token(&logits, last_row, sampler);
         tokens.push(next_token);

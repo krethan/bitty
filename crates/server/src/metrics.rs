@@ -5,6 +5,7 @@
 //! stored behind atomics/mutexes and rendered on demand by the `/metrics`
 //! endpoint.
 
+use bitllm_runtime::PrefixCacheStats;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -28,6 +29,13 @@ pub struct Metrics {
     duration_buckets: [AtomicU64; DURATION_BUCKETS.len()],
     duration_sum_us: AtomicU64,
     duration_count: AtomicU64,
+    prefix_enabled: AtomicU64,
+    prefix_hits: AtomicU64,
+    prefix_misses: AtomicU64,
+    prefix_cached_tokens: AtomicU64,
+    prefix_computed_tokens: AtomicU64,
+    prefix_entries: AtomicU64,
+    prefix_bytes: AtomicU64,
 }
 
 impl Metrics {
@@ -67,6 +75,40 @@ impl Metrics {
     pub fn set_queue_capacity(&self, capacity: usize) {
         self.queue_capacity
             .store(capacity as u64, Ordering::Relaxed);
+    }
+
+    /// Publish the latest prefix-cache counters. `None` means the cache is off.
+    pub fn set_prefix_cache_stats(&self, stats: Option<PrefixCacheStats>) {
+        match stats {
+            Some(s) => {
+                self.prefix_enabled.store(1, Ordering::Relaxed);
+                self.prefix_hits.store(s.hits, Ordering::Relaxed);
+                self.prefix_misses.store(s.misses, Ordering::Relaxed);
+                self.prefix_cached_tokens
+                    .store(s.cached_prefix_tokens, Ordering::Relaxed);
+                self.prefix_computed_tokens
+                    .store(s.computed_tokens, Ordering::Relaxed);
+                self.prefix_entries
+                    .store(s.entries as u64, Ordering::Relaxed);
+                self.prefix_bytes.store(s.bytes as u64, Ordering::Relaxed);
+            }
+            None => {
+                self.prefix_enabled.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Snapshot of prefix-cache stats for `/health`.
+    pub fn prefix_cache_health(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.prefix_enabled.load(Ordering::Relaxed) == 1,
+            "hits": self.prefix_hits.load(Ordering::Relaxed),
+            "misses": self.prefix_misses.load(Ordering::Relaxed),
+            "cached_prefix_tokens": self.prefix_cached_tokens.load(Ordering::Relaxed),
+            "computed_tokens": self.prefix_computed_tokens.load(Ordering::Relaxed),
+            "entries": self.prefix_entries.load(Ordering::Relaxed),
+            "bytes": self.prefix_bytes.load(Ordering::Relaxed),
+        })
     }
 
     /// Record one completed request. `secs` is the wall-clock latency.
@@ -158,6 +200,31 @@ impl Metrics {
             self.duration_sum_us.load(Ordering::Relaxed) as f64 / 1e6
         ));
         out.push_str(&format!("bitllm_request_duration_seconds_count {count}\n"));
+
+        out.push_str("# HELP bitllm_prefix_cache_hits_total Prefix-cache hits\n");
+        out.push_str("# TYPE bitllm_prefix_cache_hits_total counter\n");
+        out.push_str(&format!(
+            "bitllm_prefix_cache_hits_total {}\n",
+            self.prefix_hits.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP bitllm_prefix_cache_misses_total Prefix-cache misses\n");
+        out.push_str("# TYPE bitllm_prefix_cache_misses_total counter\n");
+        out.push_str(&format!(
+            "bitllm_prefix_cache_misses_total {}\n",
+            self.prefix_misses.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP bitllm_prefix_cache_cached_tokens_total Prompt tokens restored from the prefix cache\n");
+        out.push_str("# TYPE bitllm_prefix_cache_cached_tokens_total counter\n");
+        out.push_str(&format!(
+            "bitllm_prefix_cache_cached_tokens_total {}\n",
+            self.prefix_cached_tokens.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP bitllm_prefix_cache_computed_tokens_total Prompt tokens computed after prefix lookup\n");
+        out.push_str("# TYPE bitllm_prefix_cache_computed_tokens_total counter\n");
+        out.push_str(&format!(
+            "bitllm_prefix_cache_computed_tokens_total {}\n",
+            self.prefix_computed_tokens.load(Ordering::Relaxed)
+        ));
 
         out
     }

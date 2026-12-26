@@ -8,6 +8,7 @@
 
 use crate::metrics::Metrics;
 use bitllm_runtime::Model;
+use bitllm_runtime::PrefixCacheConfig;
 use bitllm_runtime::Sampler;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -52,8 +53,24 @@ impl InferenceWorker {
         Self::with_capacity(model, metrics, DEFAULT_QUEUE_CAPACITY)
     }
 
-    /// Create a worker with a custom queue bound.
+    /// Create a worker with a custom queue bound. Prefix caching is enabled
+    /// with the default 256 MiB budget.
     pub fn with_capacity(model: Model, metrics: Arc<Metrics>, capacity: usize) -> Self {
+        Self::with_capacity_and_prefix_cache(
+            model,
+            metrics,
+            capacity,
+            Some(PrefixCacheConfig::default()),
+        )
+    }
+
+    /// Create a worker with a custom queue bound and optional prefix cache.
+    pub fn with_capacity_and_prefix_cache(
+        model: Model,
+        metrics: Arc<Metrics>,
+        capacity: usize,
+        prefix_cache: Option<PrefixCacheConfig>,
+    ) -> Self {
         let capacity = capacity.max(1);
         let (tx, mut rx) = mpsc::channel::<InferenceRequest>(capacity);
         metrics.set_queue_capacity(capacity);
@@ -61,6 +78,8 @@ impl InferenceWorker {
 
         tokio::spawn(async move {
             let mut model = model;
+            apply_prefix_cache(&mut model, prefix_cache.as_ref());
+            publish_prefix_stats(&model, &task_metrics);
 
             while let Some(req) = rx.recv().await {
                 task_metrics.set_queue_depth(rx.capacity());
@@ -73,6 +92,7 @@ impl InferenceWorker {
                     } => {
                         let generated = model.generate(&prompt_tokens, max_tokens, &sampler);
                         task_metrics.inc_tokens(generated.len() as u64);
+                        publish_prefix_stats(&model, &task_metrics);
                         let _ = response_tx.send(generated);
                     }
                     InferenceRequest::GenerateStreaming {
@@ -90,12 +110,15 @@ impl InferenceWorker {
                             &mut count,
                         );
                         task_metrics.inc_tokens(count);
+                        publish_prefix_stats(&model, &task_metrics);
                     }
                     InferenceRequest::Swap {
                         model: new_model,
                         ack,
                     } => {
                         model = *new_model;
+                        apply_prefix_cache(&mut model, prefix_cache.as_ref());
+                        publish_prefix_stats(&model, &task_metrics);
                         task_metrics.inc_swaps();
                         log::info!("Inference worker: model hot-swapped");
                         let _ = ack.send(());
@@ -174,4 +197,15 @@ impl InferenceWorker {
         let _ = ack_rx.await;
         Ok(())
     }
+}
+
+fn apply_prefix_cache(model: &mut Model, config: Option<&PrefixCacheConfig>) {
+    match config {
+        Some(cfg) => model.enable_prefix_cache(cfg.clone()),
+        None => model.disable_prefix_cache(),
+    }
+}
+
+fn publish_prefix_stats(model: &Model, metrics: &Metrics) {
+    metrics.set_prefix_cache_stats(model.prefix_cache_stats());
 }

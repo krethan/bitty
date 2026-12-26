@@ -584,6 +584,7 @@ pub fn scaled_dot_product_attention_batched(
     } else {
         fp32_batched_bare_view(k, v)
     };
+    let slots: Vec<usize> = (0..batch).collect();
     sdpa_batched_with_view(
         q,
         view,
@@ -591,6 +592,7 @@ pub fn scaled_dot_product_attention_batched(
         num_kv_heads,
         head_dim,
         batch,
+        &slots,
         kv_lens,
         window,
         scores,
@@ -600,7 +602,7 @@ pub fn scaled_dot_product_attention_batched(
     )
 }
 
-/// Batched decode SDPA reading a [`KvCache`].
+/// Batched decode SDPA reading a [`KvCache`]. Row `b` attends cache slot `b`.
 #[allow(clippy::too_many_arguments)]
 pub fn scaled_dot_product_attention_batched_cached(
     q: &Tensor,
@@ -617,6 +619,45 @@ pub fn scaled_dot_product_attention_batched_cached(
     attn_scale: f32,
     softcap: f32,
 ) -> Tensor {
+    let slots: Vec<usize> = (0..batch).collect();
+    scaled_dot_product_attention_batched_cached_slots(
+        q,
+        cache,
+        layer_idx,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        batch,
+        &slots,
+        kv_lens,
+        window,
+        scores,
+        acc,
+        attn_scale,
+        softcap,
+    )
+}
+
+/// Like [`scaled_dot_product_attention_batched_cached`], attending cache slot
+/// `slots[b]` for batch row `b`. `kv_lens[b]` is the populated length of that
+/// slot.
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_batched_cached_slots(
+    q: &Tensor,
+    cache: &KvCache,
+    layer_idx: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    batch: usize,
+    slots: &[usize],
+    kv_lens: &[usize],
+    window: Option<usize>,
+    scores: &mut [f32],
+    acc: &mut [f32],
+    attn_scale: f32,
+    softcap: f32,
+) -> Tensor {
     sdpa_batched_with_view(
         q,
         cache.kv_view(layer_idx),
@@ -624,6 +665,7 @@ pub fn scaled_dot_product_attention_batched_cached(
         num_kv_heads,
         head_dim,
         batch,
+        slots,
         kv_lens,
         window,
         scores,
@@ -641,6 +683,7 @@ fn sdpa_batched_with_view(
     num_kv_heads: usize,
     head_dim: usize,
     batch: usize,
+    slots: &[usize],
     kv_lens: &[usize],
     window: Option<usize>,
     scores: &mut [f32],
@@ -663,6 +706,7 @@ fn sdpa_batched_with_view(
 
     let run_one = |h: usize, b: usize, scores: &mut [f32], acc: &mut [f32], out_row: &mut [f32]| {
         let q_row = &q_slice[(h * batch + b) * head_dim..][..head_dim];
+        let slot = slots[b];
         if cache_layout {
             let kv_len = kv_lens[b].min(kv_stride).max(1);
             let kv_start = window.map_or(0, |w| kv_len.saturating_sub(w));
@@ -670,7 +714,7 @@ fn sdpa_batched_with_view(
                 q_row,
                 kv,
                 h,
-                b,
+                slot,
                 num_heads,
                 num_kv_heads,
                 head_dim,
