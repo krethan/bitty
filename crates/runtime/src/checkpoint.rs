@@ -6,6 +6,12 @@
 //! Load reconstructs [`BitLinear`] / [`BitTransformerLayer`] from those buffers
 //! with no FP32 re-quantization and no layout repack, so AVX2 prefill/decode
 //! kernels see the same `data[q * n + j]` layout produced at quantize time.
+//!
+//! Version 3 writes 64-byte-aligned tensor payloads so [`Model::load_quantized`]
+//! can mmap the file and keep packed `u8`/`i8` weights plus aligned F16/F32
+//! buffers as zero-copy slices. Versions 1 and 2 still load: `u8`/`i8` payloads
+//! map directly, and unaligned `u16`/`f32` arrays fall back to an owned copy.
+//! Slice casts are never performed on unaligned pointers.
 
 use crate::bitlinear::BitLinear;
 use crate::bittransformer::{BitAttention, BitTransformerLayer};
@@ -14,8 +20,12 @@ use crate::embed_quant::{CompressedMatrix, EmbedDType};
 use crate::kv_cache::{q8_n_blocks, Q8_BLOCK};
 use crate::layers::{Embedding, Linear, NormKind, RmsNorm};
 use crate::model::Model;
-use bitllm_quantization::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor, ScaleMode};
+use bitllm_quantization::{
+    ByteStorage, F32Storage, I8Storage, OutlierMap, QuantConfig, QuantScheme, QuantizedTensor,
+    ScaleMode, U16Storage,
+};
 use bitllm_tensor::Tensor;
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -25,10 +35,14 @@ use std::sync::Arc;
 
 /// Magic header of the packed quantized checkpoint format.
 pub const PACKED_MAGIC: &[u8] = b"BITTYQNT1\n";
-/// Current on-disk format version for FP32 embeddings / `lm_head`.
+/// Format version for FP32 embeddings / `lm_head` without payload padding.
 pub const PACKED_VERSION: u32 = 1;
 /// Format version used when embeddings or `lm_head` are stored as F16 or Q8.
 pub const PACKED_VERSION_V2: u32 = 2;
+/// Format version with 64-byte-aligned tensor payloads for mmap zero-copy.
+pub const PACKED_VERSION_V3: u32 = 3;
+/// Payload alignment written by version 3 checkpoints.
+pub const PACKED_PAYLOAD_ALIGN: usize = 64;
 /// Default file extension for packed quantized checkpoints.
 pub const PACKED_EXTENSION: &str = "bittyq";
 
@@ -143,11 +157,26 @@ fn expected_f32_nbytes(shape: &[usize]) -> io::Result<usize> {
 
 struct Writer<W: Write> {
     inner: W,
+    pos: usize,
+    payload_align: usize,
 }
 
 impl<W: Write> Writer<W> {
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.inner.write_all(buf)
+        self.inner.write_all(buf)?;
+        self.pos += buf.len();
+        Ok(())
+    }
+
+    fn pad_payload(&mut self) -> io::Result<()> {
+        if self.payload_align <= 1 {
+            return Ok(());
+        }
+        let pad = (self.payload_align - (self.pos % self.payload_align)) % self.payload_align;
+        if pad > 0 {
+            self.write_all(&vec![0u8; pad])?;
+        }
+        Ok(())
     }
 
     fn u8(&mut self, v: u8) -> io::Result<()> {
@@ -225,6 +254,7 @@ impl<W: Write> Writer<W> {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    payload_align: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -245,6 +275,28 @@ impl<'a> Reader<'a> {
         let start = self.pos;
         self.pos += n;
         Ok(&self.data[start..self.pos])
+    }
+
+    fn skip_payload_align(&mut self) -> io::Result<()> {
+        if self.payload_align <= 1 {
+            return Ok(());
+        }
+        let pad = (self.payload_align - (self.pos % self.payload_align)) % self.payload_align;
+        if pad == 0 {
+            return Ok(());
+        }
+        let bytes = self.take(pad)?;
+        if bytes.iter().any(|&b| b != 0) {
+            return Err(invalid("non-zero packed checkpoint alignment padding"));
+        }
+        Ok(())
+    }
+
+    fn take_payload(&mut self, n: usize) -> io::Result<(usize, &'a [u8])> {
+        self.skip_payload_align()?;
+        let start = self.pos;
+        let bytes = self.take(n)?;
+        Ok((start, bytes))
     }
 
     fn u8(&mut self) -> io::Result<u8> {
@@ -289,45 +341,67 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| invalid("tensor name is not valid UTF-8"))
     }
 
-    fn u16_vec(&mut self, n: usize) -> io::Result<Vec<u16>> {
-        let nbytes = n
-            .checked_mul(2)
-            .ok_or_else(|| invalid("f16 vector length overflow"))?;
-        let bytes = self.take(nbytes)?;
-        let mut out = Vec::with_capacity(n);
-        for chunk in bytes.as_chunks::<2>().0 {
-            out.push(u16::from_le_bytes(*chunk));
-        }
-        Ok(out)
-    }
-
-    fn i8_vec(&mut self, n: usize) -> io::Result<Vec<i8>> {
-        let bytes = self.take(n)?;
-        Ok(bytes.iter().map(|&b| b as i8).collect())
-    }
-
     fn f32_vec(&mut self, n: usize) -> io::Result<Vec<f32>> {
-        let nbytes = n
-            .checked_mul(4)
-            .ok_or_else(|| invalid("f32 vector length overflow"))?;
-        let bytes = self.take(nbytes)?;
-        let mut out = Vec::with_capacity(n);
-        for chunk in bytes.as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(*chunk));
-        }
-        Ok(out)
+        Ok(self.f32_storage(n, None)?.to_vec())
     }
 
     fn u32_vec(&mut self, n: usize) -> io::Result<Vec<u32>> {
         let nbytes = n
             .checked_mul(4)
             .ok_or_else(|| invalid("u32 vector length overflow"))?;
+        self.skip_payload_align()?;
         let bytes = self.take(nbytes)?;
         let mut out = Vec::with_capacity(n);
         for chunk in bytes.as_chunks::<4>().0 {
             out.push(u32::from_le_bytes(*chunk));
         }
         Ok(out)
+    }
+
+    fn f32_storage(&mut self, n: usize, mmap: Option<&Arc<Mmap>>) -> io::Result<F32Storage> {
+        let nbytes = n
+            .checked_mul(4)
+            .ok_or_else(|| invalid("f32 vector length overflow"))?;
+        let (start, bytes) = self.take_payload(nbytes)?;
+        if let Some(mmap) = mmap {
+            if let Some(mapped) = F32Storage::mapped(Arc::clone(mmap), start..start + nbytes) {
+                return Ok(mapped);
+            }
+        }
+        F32Storage::from_le_bytes(bytes).ok_or_else(|| invalid("invalid f32 payload length"))
+    }
+
+    fn u16_storage(&mut self, n: usize, mmap: Option<&Arc<Mmap>>) -> io::Result<U16Storage> {
+        let nbytes = n
+            .checked_mul(2)
+            .ok_or_else(|| invalid("f16 vector length overflow"))?;
+        let (start, bytes) = self.take_payload(nbytes)?;
+        if let Some(mmap) = mmap {
+            if let Some(mapped) = U16Storage::mapped(Arc::clone(mmap), start..start + nbytes) {
+                return Ok(mapped);
+            }
+        }
+        U16Storage::from_le_bytes(bytes).ok_or_else(|| invalid("invalid f16 payload length"))
+    }
+
+    fn i8_storage(&mut self, n: usize, mmap: Option<&Arc<Mmap>>) -> io::Result<I8Storage> {
+        let (start, bytes) = self.take_payload(n)?;
+        if let Some(mmap) = mmap {
+            if let Some(mapped) = I8Storage::mapped(Arc::clone(mmap), start..start + n) {
+                return Ok(mapped);
+            }
+        }
+        Ok(I8Storage::from_bytes(bytes))
+    }
+
+    fn u8_storage(&mut self, n: usize, mmap: Option<&Arc<Mmap>>) -> io::Result<ByteStorage> {
+        let (start, bytes) = self.take_payload(n)?;
+        if let Some(mmap) = mmap {
+            if let Some(mapped) = ByteStorage::mapped(Arc::clone(mmap), start..start + n) {
+                return Ok(mapped);
+            }
+        }
+        Ok(ByteStorage::from(bytes.to_vec()))
     }
 }
 
@@ -339,12 +413,12 @@ enum SavedTensor {
     Packed(SavedPacked),
     F16 {
         shape: Vec<usize>,
-        data: Vec<u16>,
+        data: U16Storage,
     },
     Q8 {
         shape: Vec<usize>,
-        data: Vec<i8>,
-        scales: Vec<f32>,
+        data: I8Storage,
+        scales: F32Storage,
     },
 }
 
@@ -352,11 +426,23 @@ struct SavedPacked {
     n: usize,
     k: usize,
     config: QuantConfig,
-    data: Vec<u8>,
+    data: ByteStorage,
     scales: Vec<f32>,
     outliers: Option<OutlierMap>,
     bias: Option<Vec<f32>>,
     a8: bool,
+}
+
+fn payload_align_for_version(version: u32) -> usize {
+    if version >= PACKED_VERSION_V3 {
+        PACKED_PAYLOAD_ALIGN
+    } else {
+        0
+    }
+}
+
+fn supported_packed_version(version: u32) -> bool {
+    version == PACKED_VERSION || version == PACKED_VERSION_V2 || version == PACKED_VERSION_V3
 }
 
 fn expected_f16_nbytes(shape: &[usize]) -> io::Result<usize> {
@@ -420,6 +506,7 @@ fn write_f16_matrix<W: Write>(
         )));
     }
     w.u64(nbytes as u64)?;
+    w.pad_payload()?;
     w.u16_slice(table.f16_bits())
 }
 
@@ -444,7 +531,9 @@ fn write_q8_matrix<W: Write>(
         )));
     }
     w.u64(nbytes as u64)?;
+    w.pad_payload()?;
     w.f32_slice(table.q8_scales())?;
+    w.pad_payload()?;
     w.i8_slice(table.q8_data())
 }
 
@@ -500,6 +589,7 @@ fn write_f32_tensor<W: Write>(w: &mut Writer<W>, name: &str, t: &Tensor) -> io::
         )));
     }
     w.u64(nbytes as u64)?;
+    w.pad_payload()?;
     w.f32_slice(data)
 }
 
@@ -561,8 +651,10 @@ fn write_packed<W: Write>(
     w.f32(q.config.zero_threshold)?;
     w.u8(scale_mode_code(q.config.scale_mode))?;
     w.u64(q.data.len() as u64)?;
+    w.pad_payload()?;
     w.write_all(&q.data)?;
     w.u32(q.scales.len() as u32)?;
+    w.pad_payload()?;
     w.f32_slice(&q.scales)?;
     match &q.outliers {
         Some(o) => {
@@ -572,7 +664,9 @@ fn write_packed<W: Write>(
                 )));
             }
             w.u32(o.indices.len() as u32)?;
+            w.pad_payload()?;
             w.u32_slice(&o.indices)?;
+            w.pad_payload()?;
             w.f32_slice(&o.values)?;
         }
         None => w.u32(0)?,
@@ -582,6 +676,7 @@ fn write_packed<W: Write>(
             w.u8(1)?;
             let data = b.as_f32_slice();
             w.u32(data.len() as u32)?;
+            w.pad_payload()?;
             w.f32_slice(data)?;
         }
         None => w.u8(0)?,
@@ -651,7 +746,10 @@ fn read_shape(r: &mut Reader<'_>) -> io::Result<Vec<usize>> {
     Ok(shape)
 }
 
-fn read_f16_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<u16>)> {
+fn read_f16_tensor(
+    r: &mut Reader<'_>,
+    mmap: Option<&Arc<Mmap>>,
+) -> io::Result<(Vec<usize>, U16Storage)> {
     let shape = read_shape(r)?;
     let nbytes = r.u64()? as usize;
     let expect = expected_f16_nbytes(&shape)?;
@@ -660,11 +758,14 @@ fn read_f16_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<u16>)> {
             "f16 tensor byte length {nbytes} != expected {expect} for shape {shape:?}"
         )));
     }
-    let data = r.u16_vec(nbytes / 2)?;
+    let data = r.u16_storage(nbytes / 2, mmap)?;
     Ok((shape, data))
 }
 
-fn read_q8_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<i8>, Vec<f32>)> {
+fn read_q8_tensor(
+    r: &mut Reader<'_>,
+    mmap: Option<&Arc<Mmap>>,
+) -> io::Result<(Vec<usize>, I8Storage, F32Storage)> {
     let shape = read_shape(r)?;
     if shape.len() != 2 {
         return Err(invalid(format!(
@@ -692,13 +793,13 @@ fn read_q8_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<i8>, Vec<f3
             "q8 tensor byte length {nbytes} != expected {expect} for shape {shape:?}"
         )));
     }
-    let scales = r.f32_vec(n_scales)?;
+    let scales = r.f32_storage(n_scales, mmap)?;
     for (i, &s) in scales.iter().enumerate() {
         if !s.is_finite() || s < 0.0 {
             return Err(invalid(format!("invalid q8 scale {s} at index {i}")));
         }
     }
-    let data = r.i8_vec(n_data)?;
+    let data = r.i8_storage(n_data, mmap)?;
     Ok((shape, data, scales))
 }
 
@@ -722,7 +823,7 @@ fn read_f32_tensor(r: &mut Reader<'_>) -> io::Result<(Vec<usize>, Vec<f32>)> {
     Ok((shape, data))
 }
 
-fn read_packed(r: &mut Reader<'_>) -> io::Result<SavedPacked> {
+fn read_packed(r: &mut Reader<'_>, mmap: Option<&Arc<Mmap>>) -> io::Result<SavedPacked> {
     let n = r.u32()? as usize;
     let k = r.u32()? as usize;
     if n == 0 || k == 0 {
@@ -747,7 +848,7 @@ fn read_packed(r: &mut Reader<'_>) -> io::Result<SavedPacked> {
             "packed data length {data_len} != expected {expect} for shape [{n}, {k}] scheme {scheme:?}"
         )));
     }
-    let data = r.take(data_len)?.to_vec();
+    let data = r.u8_storage(data_len, mmap)?;
     let n_scales = r.u32()? as usize;
     if n_scales == 0 {
         return Err(invalid("packed tensor has no scales"));
@@ -864,7 +965,7 @@ fn take_matrix(
                 )));
             }
             Ok(LoadedMatrix::Compressed(Arc::new(
-                CompressedMatrix::from_f16_bits(data, rows, cols),
+                CompressedMatrix::from_f16_storage(data, rows, cols),
             )))
         }
         Some(SavedTensor::Q8 {
@@ -880,7 +981,7 @@ fn take_matrix(
                 )));
             }
             Ok(LoadedMatrix::Compressed(Arc::new(
-                CompressedMatrix::from_q8(data, scales, rows, cols),
+                CompressedMatrix::from_q8_storage(data, scales, rows, cols),
             )))
         }
         Some(SavedTensor::Packed(_)) => Err(invalid(format!(
@@ -1001,12 +1102,33 @@ fn check_packed_shape(lin: &BitLinear, n: usize, k: usize, name: &str) -> io::Re
 impl Model {
     /// Save a packed quantized checkpoint. The model must already be quantized
     /// (`bit_layers` present). Packed weight bytes are written in the same
-    /// chunk-major layout the AVX2 kernels consume.
+    /// chunk-major layout the AVX2 kernels consume. New files use version 3
+    /// with 64-byte-aligned payloads so mmap load can zero-copy F16/F32 arrays.
     pub fn save_quantized(&self, path: &Path) -> io::Result<()> {
+        self.save_quantized_version(path, PACKED_VERSION_V3)
+    }
+
+    /// Save a packed checkpoint using an explicit `BITTYQNT1` version.
+    ///
+    /// Version 1 stores FP32 embeddings without payload padding. Version 2 adds
+    /// F16/Q8 tables, still unpadded. Version 3 keeps the v2 tensor kinds and
+    /// inserts 64-byte alignment padding before every payload.
+    pub fn save_quantized_version(&self, path: &Path, version: u32) -> io::Result<()> {
         if !self.is_quantized() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "save_quantized requires a packed quantized model",
+            ));
+        }
+        if !supported_packed_version(version) {
+            return Err(invalid(format!(
+                "unsupported packed checkpoint version {version}"
+            )));
+        }
+        let compressed = self.embedding.compressed.is_some() || self.lm_head_c.is_some();
+        if compressed && version == PACKED_VERSION {
+            return Err(invalid(
+                "f16/q8 embeddings require packed checkpoint version 2 or 3",
             ));
         }
         let layers = self.bit_layers.as_ref().unwrap();
@@ -1038,14 +1160,10 @@ impl Model {
         }
 
         let n_tensors = count_model_tensors(self)?;
-        let compressed = self.embedding.compressed.is_some() || self.lm_head_c.is_some();
-        let version = if compressed {
-            PACKED_VERSION_V2
-        } else {
-            PACKED_VERSION
-        };
         let mut w = Writer {
             inner: io::BufWriter::new(fs::File::create(path)?),
+            pos: 0,
+            payload_align: payload_align_for_version(version),
         };
         w.write_all(PACKED_MAGIC)?;
         w.u32(version)?;
@@ -1147,28 +1265,64 @@ impl Model {
     }
 
     /// Load a packed quantized checkpoint written by [`Self::save_quantized`].
-    /// Reconstructs packed `bit_layers` directly from the stored byte buffers.
+    /// Memory-maps the file and keeps packed weights plus compressed
+    /// embedding/`lm_head` buffers as zero-copy slices when alignment allows.
     pub fn load_quantized(path: &Path) -> io::Result<Self> {
+        Self::load_quantized_mmap(path)
+    }
+
+    /// Eagerly read a packed checkpoint onto the heap (no mmap).
+    pub fn load_quantized_eager(path: &Path) -> io::Result<Self> {
         let bytes = fs::read(path)?;
         Self::load_quantized_from_bytes(&bytes)
     }
 
+    /// Memory-map a packed checkpoint and reconstruct the quantized model.
+    ///
+    /// The mapping is held for the lifetime of the returned [`Model`]. Do not
+    /// mutate or truncate the file while the model is alive.
+    pub fn load_quantized_mmap(path: &Path) -> io::Result<Self> {
+        let file = fs::File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < (PACKED_MAGIC.len() + 4) as u64 {
+            return Err(invalid("packed checkpoint is truncated"));
+        }
+        // SAFETY: the file is opened read-only. Callers must not mutate the
+        // checkpoint while this mapping is alive; that is the same contract as
+        // the existing SafeTensors / GGUF mmap loaders.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = Arc::new(mmap);
+        let model = Self::load_quantized_from_mapped(&mmap)?;
+        prefault_mapped_weights(&model);
+        Ok(model)
+    }
+
     /// Parse a packed quantized checkpoint from an in-memory buffer.
     pub fn load_quantized_from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        Self::parse_quantized_checkpoint(bytes, None)
+    }
+
+    fn load_quantized_from_mapped(mmap: &Arc<Mmap>) -> io::Result<Self> {
+        Self::parse_quantized_checkpoint(mmap, Some(mmap))
+    }
+
+    fn parse_quantized_checkpoint(bytes: &[u8], mmap: Option<&Arc<Mmap>>) -> io::Result<Self> {
         let mut r = Reader {
             data: bytes,
             pos: 0,
+            payload_align: 0,
         };
         let magic = r.take(PACKED_MAGIC.len())?;
         if magic != PACKED_MAGIC {
             return Err(invalid("not a bitty packed quantized checkpoint"));
         }
         let version = r.u32()?;
-        if version != PACKED_VERSION && version != PACKED_VERSION_V2 {
+        if !supported_packed_version(version) {
             return Err(invalid(format!(
-                "unsupported packed checkpoint version {version} (expected {PACKED_VERSION} or {PACKED_VERSION_V2})"
+                "unsupported packed checkpoint version {version} (expected {PACKED_VERSION}, {PACKED_VERSION_V2}, or {PACKED_VERSION_V3})"
             )));
         }
+        r.payload_align = payload_align_for_version(version);
         let header_len = r.u32()?;
         if header_len == 0 || header_len > MAX_HEADER_BYTES {
             return Err(invalid(format!(
@@ -1201,23 +1355,23 @@ impl Model {
                     let (shape, data) = read_f32_tensor(&mut r)?;
                     SavedTensor::F32 { shape, data }
                 }
-                KIND_PACKED => SavedTensor::Packed(read_packed(&mut r)?),
+                KIND_PACKED => SavedTensor::Packed(read_packed(&mut r, mmap)?),
                 KIND_F16 => {
                     if version == PACKED_VERSION {
                         return Err(invalid(format!(
-                            "f16 tensor {name} requires packed checkpoint version {PACKED_VERSION_V2}"
+                            "f16 tensor {name} requires packed checkpoint version {PACKED_VERSION_V2} or {PACKED_VERSION_V3}"
                         )));
                     }
-                    let (shape, data) = read_f16_tensor(&mut r)?;
+                    let (shape, data) = read_f16_tensor(&mut r, mmap)?;
                     SavedTensor::F16 { shape, data }
                 }
                 KIND_Q8 => {
                     if version == PACKED_VERSION {
                         return Err(invalid(format!(
-                            "q8 tensor {name} requires packed checkpoint version {PACKED_VERSION_V2}"
+                            "q8 tensor {name} requires packed checkpoint version {PACKED_VERSION_V2} or {PACKED_VERSION_V3}"
                         )));
                     }
-                    let (shape, data, scales) = read_q8_tensor(&mut r)?;
+                    let (shape, data, scales) = read_q8_tensor(&mut r, mmap)?;
                     SavedTensor::Q8 {
                         shape,
                         data,
@@ -1236,6 +1390,108 @@ impl Model {
         }
 
         reconstruct_model(header, map)
+    }
+}
+
+/// Memory-map a packed `.bittyq` checkpoint. Alias of [`Model::load_quantized_mmap`].
+pub fn load_packed_mmap(path: &Path) -> io::Result<Model> {
+    Model::load_quantized_mmap(path)
+}
+
+fn prefault_bytes(bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        std::hint::black_box(bytes[i]);
+        i += 4096;
+    }
+    if let Some(&last) = bytes.last() {
+        std::hint::black_box(last);
+    }
+}
+
+fn prefault_u16(values: &[u16]) {
+    let mut i = 0;
+    while i < values.len() {
+        std::hint::black_box(values[i]);
+        i += 2048;
+    }
+    if let Some(&last) = values.last() {
+        std::hint::black_box(last);
+    }
+}
+
+fn prefault_i8(values: &[i8]) {
+    let mut i = 0;
+    while i < values.len() {
+        std::hint::black_box(values[i]);
+        i += 4096;
+    }
+    if let Some(&last) = values.last() {
+        std::hint::black_box(last);
+    }
+}
+
+fn prefault_f32(values: &[f32]) {
+    let mut i = 0;
+    while i < values.len() {
+        std::hint::black_box(values[i]);
+        i += 1024;
+    }
+    if let Some(&last) = values.last() {
+        std::hint::black_box(last);
+    }
+}
+
+fn prefault_compressed(table: &CompressedMatrix) {
+    if !table.payload_is_mapped() {
+        return;
+    }
+    match table.dtype {
+        EmbedDType::F16 => prefault_u16(table.f16_bits()),
+        EmbedDType::Q8 => {
+            prefault_i8(table.q8_data());
+            prefault_f32(table.q8_scales());
+        }
+        EmbedDType::Fp32 => {}
+    }
+}
+
+fn prefault_mapped_weights(model: &Model) {
+    if let Some(layers) = model.bit_layers.as_ref() {
+        for layer in layers {
+            for lin in [
+                &layer.attention.q_proj,
+                &layer.attention.k_proj,
+                &layer.attention.v_proj,
+                &layer.attention.o_proj,
+                &layer.ffn_up,
+                &layer.ffn_gate,
+                &layer.ffn_down,
+            ] {
+                if lin.weight_q.data.is_mapped() {
+                    prefault_bytes(lin.weight_q.data.as_slice());
+                }
+            }
+        }
+    }
+    if let Some(head) = model.lm_head_q.as_ref() {
+        if head.weight_q.data.is_mapped() {
+            prefault_bytes(head.weight_q.data.as_slice());
+        }
+    }
+    if let Some(table) = model.embedding.compressed.as_ref() {
+        prefault_compressed(table);
+    }
+    if let Some(table) = model.lm_head_c.as_ref() {
+        let tied = model
+            .embedding
+            .compressed
+            .as_ref()
+            .map(|embed| Arc::ptr_eq(embed, table))
+            .unwrap_or(false);
+        if !tied {
+            prefault_compressed(table);
+        }
     }
 }
 

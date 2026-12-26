@@ -114,6 +114,9 @@ pub struct ModelSwapRequest {
     /// Untied `lm_head` dtype. Defaults to `embed_dtype` when omitted.
     #[serde(default)]
     pub lm_head_dtype: Option<String>,
+    /// Memory-map packed `.bittyq` files. Defaults to true when omitted.
+    #[serde(default)]
+    pub mmap: Option<bool>,
     /// Optional new model id reported by `/v1/models`.
     pub name: Option<String>,
 }

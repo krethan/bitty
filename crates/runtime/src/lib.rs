@@ -45,8 +45,9 @@ pub use bitlinear::BitLinear;
 pub use bitllm_quantization::{QuantConfig, QuantScheme, ScaleMode};
 pub use bittransformer::{BitAttention, BitTransformerLayer};
 pub use checkpoint::{
-    is_gguf_file, is_packed_quantized_checkpoint, PackedCheckpointHeader, PACKED_EXTENSION,
-    PACKED_MAGIC, PACKED_VERSION, PACKED_VERSION_V2,
+    is_gguf_file, is_packed_quantized_checkpoint, load_packed_mmap, PackedCheckpointHeader,
+    PACKED_EXTENSION, PACKED_MAGIC, PACKED_PAYLOAD_ALIGN, PACKED_VERSION, PACKED_VERSION_V2,
+    PACKED_VERSION_V3,
 };
 pub use config::{Activation, Architecture, ModelConfig, NormType};
 pub use embed_quant::{

@@ -21,7 +21,7 @@ cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --all-
 # Q8 KV-cache memory, attention microbench, long-context decode
 cargo run --release -p bitllm-runtime --example attention_kv_bench
 
-# Packed .bittyq size, load time, and F16/Q8 embedding / lm_head latency
+# Packed .bittyq size, eager vs mmap load time, RSS, and decode tok/s
 cargo run --release -p bitllm-runtime --example packed_checkpoint_bench -- --all-shapes
 
 # Built-in CLI bench (tiny randomly-initialized model)
@@ -65,6 +65,30 @@ FP32 weights are 621.13 MiB. Embeddings/`lm_head` default to FP32.
 
 h1024 (`vocab=4096`, 8 layers): ternary files are 72.07 / 56.07 / 49.07 MiB
 for fp32 / f16 / q8 embeddings; Q4 files are 104.07 / 88.07 / 81.07 MiB.
+
+### Memory-mapped `.bittyq` load (`packed_checkpoint_bench`, this VM)
+
+v3 files keep packed weights and compressed embeddings as mmap slices
+(`copied 0 B`). Warm mmap load stays near 8–14 ms once the file is in page
+cache. Decode tok/s is in the same band as eager load; run-to-run variance on
+this 4-core VM is large, so compare mapped vs copied bytes and warm load time
+first.
+
+SmolLM2-135M shape, ternary:
+
+| Embed | Eager cold/warm ms | mmap cold/warm ms | mmap mapped B | Eager decode tok/s | mmap decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| fp32 | 220.5 / 536.1 | 155.8 / 253.9 | 26542080 | 51.3 | 38.0 |
+| f16 | 74.3 / 75.2 | 76.0 / 7.5 | 83165184 | 56.3 | 56.0 |
+| q8 | 52.8 / 42.4 | 77.0 / 10.3 | 58392576 | 72.8 | 67.2 |
+
+h1024, ternary:
+
+| Embed | Eager cold/warm ms | mmap cold/warm ms | mmap mapped B | Eager decode tok/s | mmap decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| fp32 | 93.6 / 69.8 | 85.6 / 37.3 | 33554432 | 70.8 | 75.9 |
+| f16 | 69.3 / 44.1 | 54.1 / 9.3 | 41943040 | 81.0 | 98.5 |
+| q8 | 52.4 / 32.0 | 45.0 / 9.8 | 38273024 | 126.1 | 138.0 |
 
 ## FP32 model quality
 

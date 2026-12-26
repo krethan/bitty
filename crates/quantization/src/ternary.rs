@@ -263,7 +263,7 @@ fn quantize_ternary_impl(
     };
 
     QuantizedTensor {
-        data,
+        data: data.into(),
         shape: tensor.shape().to_vec(),
         scales,
         config,
@@ -375,7 +375,7 @@ pub fn quantize_per_neuron_with_threshold_and_scale(
     c.zero_threshold = zero_threshold;
     c.scale_mode = scale_mode;
     QuantizedTensor {
-        data,
+        data: data.into(),
         shape: tensor.shape().to_vec(),
         scales,
         config: c,
@@ -440,7 +440,7 @@ pub fn binary_quantize(tensor: &Tensor) -> QuantizedTensor {
     }
 
     QuantizedTensor {
-        data,
+        data: data.into(),
         shape: tensor.shape().to_vec(),
         scales: vec![scale],
         config: QuantConfig::binary(),
@@ -490,7 +490,7 @@ pub fn binary_quantize_per_neuron(tensor: &Tensor) -> QuantizedTensor {
     }
 
     QuantizedTensor {
-        data,
+        data: data.into(),
         shape: tensor.shape().to_vec(),
         scales,
         config: QuantConfig::binary(),

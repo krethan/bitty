@@ -15,6 +15,11 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **Memory-mapped `.bittyq` load**: `Model::load_quantized` maps packed
+  checkpoints and keeps ternary/Q4 weight bytes plus compressed embedding /
+  `lm_head` buffers as zero-copy slices. New files use `BITTYQNT1` v3 with
+  64-byte-aligned payloads. v1 and v2 files still load; unaligned F16/`f32`
+  arrays copy. `--no-mmap` restores the eager heap read.
 - **F16/Q8 token embeddings and `lm_head`**: packed `.bittyq` checkpoints can
   store the embedding table and untied `lm_head` as IEEE binary16 or Q8
   (`--embed-dtype fp32|f16|q8`, optional `--lm-head-dtype`). Runtime keeps

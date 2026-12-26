@@ -379,6 +379,7 @@ async fn handle_swap_model(
         kv_cache: request.kv_cache.clone(),
         embed_dtype: request.embed_dtype.clone(),
         lm_head_dtype: request.lm_head_dtype.clone(),
+        mmap: request.mmap.unwrap_or(true),
         device: Device::Cpu,
     };
 

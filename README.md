@@ -78,7 +78,8 @@ cargo run --release --bin bitllm -- quantize \
   --embed-dtype q8 \
   --output model.bittyq
 
-# Load the packed file without --quantize or FP32 re-quantization
+# Load the packed file without --quantize or FP32 re-quantization.
+# Packed loads memory-map the file by default; pass --no-mmap for an eager read.
 cargo run --release --bin bitllm -- serve --model model.bittyq
 cargo run --release --bin bitllm -- generate --model model.bittyq --prompt "Hello" --max-tokens 32
 ```

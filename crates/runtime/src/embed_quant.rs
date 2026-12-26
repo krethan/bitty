@@ -8,6 +8,7 @@
 //! against compressed rows with AVX2+FMA when available.
 
 use crate::kv_cache::{dequantize_q8_row, q8_n_blocks, quantize_q8_row, Q8_BLOCK};
+use bitllm_quantization::{F32Storage, I8Storage, U16Storage};
 use bitllm_tensor::{DType, Tensor};
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -210,9 +211,9 @@ pub struct CompressedMatrix {
     pub rows: usize,
     pub cols: usize,
     pub dtype: EmbedDType,
-    f16: Vec<u16>,
-    q8: Vec<i8>,
-    q8_scales: Vec<f32>,
+    f16: U16Storage,
+    q8: I8Storage,
+    q8_scales: F32Storage,
 }
 
 impl CompressedMatrix {
@@ -227,9 +228,9 @@ impl CompressedMatrix {
                     rows,
                     cols,
                     dtype,
-                    f16,
-                    q8: Vec::new(),
-                    q8_scales: Vec::new(),
+                    f16: U16Storage::from_vec(f16),
+                    q8: I8Storage::default(),
+                    q8_scales: F32Storage::default(),
                 }
             }
             EmbedDType::Q8 => {
@@ -246,9 +247,9 @@ impl CompressedMatrix {
                     rows,
                     cols,
                     dtype,
-                    f16: Vec::new(),
-                    q8,
-                    q8_scales,
+                    f16: U16Storage::default(),
+                    q8: I8Storage::from_vec(q8),
+                    q8_scales: F32Storage::from_vec(q8_scales),
                 }
             }
         }
@@ -256,28 +257,52 @@ impl CompressedMatrix {
 
     /// Reconstruct a compressed matrix from checkpoint payloads.
     pub fn from_f16_bits(bits: Vec<u16>, rows: usize, cols: usize) -> Self {
+        Self::from_f16_storage(U16Storage::from_vec(bits), rows, cols)
+    }
+
+    /// Reconstruct a compressed matrix from owned or mapped F16 bits.
+    pub fn from_f16_storage(bits: U16Storage, rows: usize, cols: usize) -> Self {
         assert_eq!(bits.len(), rows * cols);
         Self {
             rows,
             cols,
             dtype: EmbedDType::F16,
             f16: bits,
-            q8: Vec::new(),
-            q8_scales: Vec::new(),
+            q8: I8Storage::default(),
+            q8_scales: F32Storage::default(),
         }
     }
 
     /// Reconstruct a Q8 matrix from `i8` payloads and per-block scales.
     pub fn from_q8(data: Vec<i8>, scales: Vec<f32>, rows: usize, cols: usize) -> Self {
+        Self::from_q8_storage(
+            I8Storage::from_vec(data),
+            F32Storage::from_vec(scales),
+            rows,
+            cols,
+        )
+    }
+
+    /// Reconstruct a Q8 matrix from owned or mapped payloads.
+    pub fn from_q8_storage(data: I8Storage, scales: F32Storage, rows: usize, cols: usize) -> Self {
         assert_eq!(data.len(), rows * cols);
         assert_eq!(scales.len(), rows * q8_n_blocks(cols));
         Self {
             rows,
             cols,
             dtype: EmbedDType::Q8,
-            f16: Vec::new(),
+            f16: U16Storage::default(),
             q8: data,
             q8_scales: scales,
+        }
+    }
+
+    /// True when the compressed payload is a zero-copy mmap view.
+    pub fn payload_is_mapped(&self) -> bool {
+        match self.dtype {
+            EmbedDType::Fp32 => false,
+            EmbedDType::F16 => self.f16.is_mapped(),
+            EmbedDType::Q8 => self.q8.is_mapped(),
         }
     }
 
@@ -290,15 +315,15 @@ impl CompressedMatrix {
     }
 
     pub fn f16_bits(&self) -> &[u16] {
-        &self.f16
+        self.f16.as_slice()
     }
 
     pub fn q8_data(&self) -> &[i8] {
-        &self.q8
+        self.q8.as_slice()
     }
 
     pub fn q8_scales(&self) -> &[f32] {
-        &self.q8_scales
+        self.q8_scales.as_slice()
     }
 
     pub fn n_blocks(&self) -> usize {

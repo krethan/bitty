@@ -317,6 +317,26 @@ fn serve_packed_checkpoint_loads_without_requantize() {
 }
 
 #[test]
+fn serve_packed_checkpoint_eager_load_without_mmap() {
+    let mut opts = tiny_opts(Some("ternary"));
+    opts.quant_group_size = Some(8);
+    let loaded = load_model(&opts).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "bitty_serve_packed_eager_{:?}.bittyq",
+        std::thread::current().id()
+    ));
+    loaded.model.save_quantized(&path).unwrap();
+
+    let packed = ModelLoadOptions {
+        model: Some(path.display().to_string()),
+        mmap: false,
+        ..Default::default()
+    };
+    assert_quantized_generate(&packed, "packed ternary eager");
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn serve_kv_cache_q8_flag_smoke() {
     let mut opts = tiny_opts(None);
     opts.kv_cache = Some("q8".to_string());

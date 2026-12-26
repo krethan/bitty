@@ -163,13 +163,21 @@ scales). Those tables stay compressed in memory: lookup dequantizes one row,
 and `lm_head` uses AVX2+FMA dots (`BITTY_FORCE_SCALAR=1` keeps the scalar
 path).
 
+Packed `.bittyq` files are written as `BITTYQNT1` version 3: the v2 tensor
+kinds plus 64-byte alignment padding before every payload. `Model::load_quantized`
+memory-maps the file and keeps packed `u8` weights and Q8 `i8` payloads as
+zero-copy slices. Aligned little-endian F16/`f32` arrays are also mapped;
+unaligned v1/v2 payloads fall back to an owned copy. Versions 1 and 2 still
+load. Pass `--no-mmap` (or `"mmap": false` on `POST /v1/model`) for an eager
+heap read. Do not mutate a checkpoint while a mapped model is alive.
+
 The `bitllm serve` / `load_model` path loads FP32 weights from SafeTensors,
 GGUF, or a built-in config, optionally restores a `BITTYQAT1` latent
 checkpoint (`--latent`), then packs every layer. CLI knobs: `--quantize
 ternary|q4|binary`, `--quant-group-size`, `--quant-bitnet`,
 `--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`,
 `--kv-cache fp32|q8`, `--kv-q8`, `--embed-dtype fp32|f16|q8`,
-`--lm-head-dtype fp32|f16|q8`.
+`--lm-head-dtype fp32|f16|q8`, `--no-mmap`.
 
 Sampling: greedy, temperature, top-k, top-p.
 
