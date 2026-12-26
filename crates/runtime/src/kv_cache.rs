@@ -310,7 +310,8 @@ impl KvCache {
 
     /// Copy a batched block into the cache. `new_k`/`new_v` are laid out as
     /// `[num_heads, batch, head_dim]` (one current token per batch slot) and
-    /// `positions` holds each slot's absolute position.
+    /// `positions` holds each slot's absolute position. Row `b` is written
+    /// into cache slot `b`.
     pub fn update_batch(
         &mut self,
         layer_idx: usize,
@@ -318,10 +319,26 @@ impl KvCache {
         new_v: &Tensor,
         positions: &[usize],
     ) {
+        let batch = new_k.shape()[1];
+        let slots: Vec<usize> = (0..batch).collect();
+        self.update_batch_slots(layer_idx, new_k, new_v, &slots, positions);
+    }
+
+    /// Like [`Self::update_batch`], writing row `i` into cache slot `slots[i]`.
+    pub fn update_batch_slots(
+        &mut self,
+        layer_idx: usize,
+        new_k: &Tensor,
+        new_v: &Tensor,
+        slots: &[usize],
+        positions: &[usize],
+    ) {
         let num_heads = new_k.shape()[0];
         let batch = new_k.shape()[1];
         let head_dim = new_k.shape()[2];
         debug_assert_eq!(head_dim, self.head_dim);
+        debug_assert_eq!(slots.len(), batch);
+        debug_assert_eq!(positions.len(), batch);
 
         let k_data = new_k.as_f32_slice();
         let v_data = new_v.as_f32_slice();
@@ -332,10 +349,10 @@ impl KvCache {
                 let cache_seq_len = self.k[layer_idx].shape()[2];
                 let cache_k = self.k[layer_idx].as_f32_slice_mut();
                 let cache_v = self.v[layer_idx].as_f32_slice_mut();
-                for (b, &position) in positions.iter().enumerate() {
+                for (b, (&slot, &position)) in slots.iter().zip(positions.iter()).enumerate() {
                     for h in 0..num_heads {
                         let src_base = (h * batch + b) * head_dim;
-                        let dst_base = (b * cache_num_kv_heads + h) * cache_seq_len * head_dim
+                        let dst_base = (slot * cache_num_kv_heads + h) * cache_seq_len * head_dim
                             + position * head_dim;
                         cache_k[dst_base..dst_base + head_dim]
                             .copy_from_slice(&k_data[src_base..src_base + head_dim]);
@@ -345,11 +362,11 @@ impl KvCache {
                 }
             }
             KvCacheDType::Q8 => {
-                for (b, &position) in positions.iter().enumerate() {
+                for (b, (&slot, &position)) in slots.iter().zip(positions.iter()).enumerate() {
                     for h in 0..num_heads {
                         let src_base = (h * batch + b) * head_dim;
-                        let dst = self.kv_offset(b, h, position);
-                        let sc = self.scale_offset(b, h, position);
+                        let dst = self.kv_offset(slot, h, position);
+                        let sc = self.scale_offset(slot, h, position);
                         let layer = &mut self.q8[layer_idx];
                         quantize_q8_row(
                             &k_data[src_base..src_base + head_dim],
@@ -448,6 +465,176 @@ impl KvCache {
         self.seq_lens[slot] = len.min(self.seq_lens[slot]);
     }
 
+    /// Bytes required to snapshot `len` positions of one slot.
+    pub fn prefix_nbytes(&self, len: usize) -> usize {
+        let kv = self.num_layers * self.num_kv_heads * len * self.head_dim;
+        match self.dtype {
+            KvCacheDType::Fp32 => kv * 2 * 4,
+            KvCacheDType::Q8 => {
+                let scales = self.num_layers * self.num_kv_heads * len * self.n_blocks;
+                kv * 2 + scales * 2 * 4
+            }
+        }
+    }
+
+    /// Compact copy of K/V for positions `0..len` of `slot`.
+    pub fn export_slot_prefix(&self, slot: usize, len: usize) -> KvPrefixSnapshot {
+        let len = len.min(self.max_seq_len);
+        let heads = self.num_kv_heads;
+        let dim = self.head_dim;
+        let n_blocks = self.n_blocks;
+        match self.dtype {
+            KvCacheDType::Fp32 => {
+                let mut k = Vec::with_capacity(self.num_layers);
+                let mut v = Vec::with_capacity(self.num_layers);
+                for layer in 0..self.num_layers {
+                    let mut lk = vec![0.0f32; heads * len * dim];
+                    let mut lv = vec![0.0f32; heads * len * dim];
+                    let src_k = self.k[layer].as_f32_slice();
+                    let src_v = self.v[layer].as_f32_slice();
+                    for h in 0..heads {
+                        for pos in 0..len {
+                            let src = self.kv_offset(slot, h, pos);
+                            let dst = (h * len + pos) * dim;
+                            lk[dst..dst + dim].copy_from_slice(&src_k[src..src + dim]);
+                            lv[dst..dst + dim].copy_from_slice(&src_v[src..src + dim]);
+                        }
+                    }
+                    k.push(lk);
+                    v.push(lv);
+                }
+                KvPrefixSnapshot {
+                    dtype: self.dtype,
+                    len,
+                    num_layers: self.num_layers,
+                    num_kv_heads: heads,
+                    head_dim: dim,
+                    n_blocks,
+                    fp32_k: k,
+                    fp32_v: v,
+                    q8_k: Vec::new(),
+                    q8_v: Vec::new(),
+                    q8_k_scale: Vec::new(),
+                    q8_v_scale: Vec::new(),
+                }
+            }
+            KvCacheDType::Q8 => {
+                let mut k = Vec::with_capacity(self.num_layers);
+                let mut v = Vec::with_capacity(self.num_layers);
+                let mut ks = Vec::with_capacity(self.num_layers);
+                let mut vs = Vec::with_capacity(self.num_layers);
+                for layer_idx in 0..self.num_layers {
+                    let layer = &self.q8[layer_idx];
+                    let mut lk = vec![0i8; heads * len * dim];
+                    let mut lv = vec![0i8; heads * len * dim];
+                    let mut lks = vec![0.0f32; heads * len * n_blocks];
+                    let mut lvs = vec![0.0f32; heads * len * n_blocks];
+                    for h in 0..heads {
+                        for pos in 0..len {
+                            let src = self.kv_offset(slot, h, pos);
+                            let dst = (h * len + pos) * dim;
+                            lk[dst..dst + dim].copy_from_slice(&layer.k[src..src + dim]);
+                            lv[dst..dst + dim].copy_from_slice(&layer.v[src..src + dim]);
+                            let src_sc = self.scale_offset(slot, h, pos);
+                            let dst_sc = (h * len + pos) * n_blocks;
+                            lks[dst_sc..dst_sc + n_blocks]
+                                .copy_from_slice(&layer.k_scale[src_sc..src_sc + n_blocks]);
+                            lvs[dst_sc..dst_sc + n_blocks]
+                                .copy_from_slice(&layer.v_scale[src_sc..src_sc + n_blocks]);
+                        }
+                    }
+                    k.push(lk);
+                    v.push(lv);
+                    ks.push(lks);
+                    vs.push(lvs);
+                }
+                KvPrefixSnapshot {
+                    dtype: self.dtype,
+                    len,
+                    num_layers: self.num_layers,
+                    num_kv_heads: heads,
+                    head_dim: dim,
+                    n_blocks,
+                    fp32_k: Vec::new(),
+                    fp32_v: Vec::new(),
+                    q8_k: k,
+                    q8_v: v,
+                    q8_k_scale: ks,
+                    q8_v_scale: vs,
+                }
+            }
+        }
+    }
+
+    /// Restore the first `len` positions of `snap` into `slot` and mark them
+    /// populated. `len` must be `<= snap.len`.
+    pub fn import_slot_prefix(&mut self, slot: usize, snap: &KvPrefixSnapshot, len: usize) {
+        assert_eq!(snap.dtype, self.dtype, "prefix snapshot dtype mismatch");
+        assert_eq!(snap.num_layers, self.num_layers);
+        assert_eq!(snap.num_kv_heads, self.num_kv_heads);
+        assert_eq!(snap.head_dim, self.head_dim);
+        assert!(len <= snap.len);
+        assert!(len <= self.max_seq_len);
+        let heads = self.num_kv_heads;
+        let dim = self.head_dim;
+        let n_blocks = self.n_blocks;
+        let max_seq_len = self.max_seq_len;
+        let kv_offset = |slot: usize, head: usize, pos: usize| {
+            ((slot * heads + head) * max_seq_len + pos) * dim
+        };
+        let scale_offset = |slot: usize, head: usize, pos: usize| {
+            ((slot * heads + head) * max_seq_len + pos) * n_blocks
+        };
+        match self.dtype {
+            KvCacheDType::Fp32 => {
+                for layer in 0..self.num_layers {
+                    let dst_k = self.k[layer].as_f32_slice_mut();
+                    for h in 0..heads {
+                        for pos in 0..len {
+                            let src = (h * snap.len + pos) * dim;
+                            let dst = kv_offset(slot, h, pos);
+                            dst_k[dst..dst + dim]
+                                .copy_from_slice(&snap.fp32_k[layer][src..src + dim]);
+                        }
+                    }
+                    let dst_v = self.v[layer].as_f32_slice_mut();
+                    for h in 0..heads {
+                        for pos in 0..len {
+                            let src = (h * snap.len + pos) * dim;
+                            let dst = kv_offset(slot, h, pos);
+                            dst_v[dst..dst + dim]
+                                .copy_from_slice(&snap.fp32_v[layer][src..src + dim]);
+                        }
+                    }
+                }
+            }
+            KvCacheDType::Q8 => {
+                for layer_idx in 0..self.num_layers {
+                    for h in 0..heads {
+                        for pos in 0..len {
+                            let src = (h * snap.len + pos) * dim;
+                            let dst = kv_offset(slot, h, pos);
+                            let src_sc = (h * snap.len + pos) * n_blocks;
+                            let dst_sc = scale_offset(slot, h, pos);
+                            let layer = &mut self.q8[layer_idx];
+                            layer.k[dst..dst + dim]
+                                .copy_from_slice(&snap.q8_k[layer_idx][src..src + dim]);
+                            layer.v[dst..dst + dim]
+                                .copy_from_slice(&snap.q8_v[layer_idx][src..src + dim]);
+                            layer.k_scale[dst_sc..dst_sc + n_blocks].copy_from_slice(
+                                &snap.q8_k_scale[layer_idx][src_sc..src_sc + n_blocks],
+                            );
+                            layer.v_scale[dst_sc..dst_sc + n_blocks].copy_from_slice(
+                                &snap.q8_v_scale[layer_idx][src_sc..src_sc + n_blocks],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.seq_lens[slot] = len;
+    }
+
     /// Dequantize one cached K (or V) row into `dst`. FP32 copies; Q8 reconstructs.
     pub fn dequant_row(
         &self,
@@ -483,6 +670,43 @@ impl KvCache {
                     &scales[sc..sc + self.n_blocks],
                     dst,
                 );
+            }
+        }
+    }
+}
+
+/// Compact K/V snapshot of one cache slot prefix, used by the prefix cache.
+#[derive(Clone)]
+pub struct KvPrefixSnapshot {
+    pub dtype: KvCacheDType,
+    pub len: usize,
+    pub num_layers: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub n_blocks: usize,
+    fp32_k: Vec<Vec<f32>>,
+    fp32_v: Vec<Vec<f32>>,
+    q8_k: Vec<Vec<i8>>,
+    q8_v: Vec<Vec<i8>>,
+    q8_k_scale: Vec<Vec<f32>>,
+    q8_v_scale: Vec<Vec<f32>>,
+}
+
+impl KvPrefixSnapshot {
+    /// Bytes occupied by this snapshot's payloads.
+    pub fn nbytes(&self) -> usize {
+        match self.dtype {
+            KvCacheDType::Fp32 => {
+                (self.fp32_k.iter().map(|v| v.len()).sum::<usize>()
+                    + self.fp32_v.iter().map(|v| v.len()).sum::<usize>())
+                    * 4
+            }
+            KvCacheDType::Q8 => {
+                self.q8_k.iter().map(|v| v.len()).sum::<usize>()
+                    + self.q8_v.iter().map(|v| v.len()).sum::<usize>()
+                    + (self.q8_k_scale.iter().map(|v| v.len()).sum::<usize>()
+                        + self.q8_v_scale.iter().map(|v| v.len()).sum::<usize>())
+                        * 4
             }
         }
     }

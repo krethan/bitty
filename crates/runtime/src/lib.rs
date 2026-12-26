@@ -12,6 +12,7 @@ pub mod kv_cache;
 pub mod layers;
 pub mod loader;
 pub mod model;
+pub mod prefix_cache;
 pub mod quant;
 pub mod record;
 pub mod sampler;
@@ -53,12 +54,13 @@ pub use config::{Activation, Architecture, ModelConfig, NormType};
 pub use embed_quant::{
     compressed_lm_head, embed_avx2_enabled, with_scalar_embed, CompressedMatrix, EmbedDType,
 };
-pub use kv_cache::KvCache;
+pub use kv_cache::{KvCache, KvPrefixSnapshot};
 pub use loader::{
     apply_weight_target, load_safetensors_weights, map_weight_for_architecture, CustomWeightMapper,
     GemmaWeightMapper, Gpt2WeightMapper, LlamaWeightMapper, LoadingStats, MistralWeightMapper,
     PhiWeightMapper, QwenWeightMapper, SafeTensorsLoader, WeightMapper, WeightTarget,
 };
 pub use model::Model;
+pub use prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheStats};
 pub use quant::{apply_deploy_quantization, QuantLoadSpec, LATENT_MAGIC};
 pub use sampler::{Sampler, SamplingStrategy};

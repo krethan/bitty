@@ -8,7 +8,7 @@ pub use crate::kv_cache::{KvCache, KvCacheDType, Q8_BLOCK};
 pub use crate::sdpa::{attention_avx2_enabled, set_force_scalar, with_scalar_attention};
 pub(crate) use crate::sdpa::{
     scaled_dot_product_attention, scaled_dot_product_attention_batched,
-    scaled_dot_product_attention_batched_cached, scaled_dot_product_attention_cached,
+    scaled_dot_product_attention_batched_cached_slots, scaled_dot_product_attention_cached,
     scaled_dot_product_attention_owned,
 };
 
@@ -154,13 +154,33 @@ impl Attention {
     pub fn forward_batch_gpu(
         &self,
         input: &Tensor,
-        mut cache: Option<&mut KvCache>,
+        cache: Option<&mut KvCache>,
         layer_idx: usize,
         positions: &[usize],
         gpu: Option<&GpuContext>,
         rope_cache: Option<&RoPECache>,
     ) -> Tensor {
+        let slots: Vec<usize> = (0..input.shape()[0]).collect();
+        self.forward_batch_slots_gpu(input, cache, layer_idx, &slots, positions, gpu, rope_cache)
+    }
+
+    /// Batched decode into explicit cache slots. `slots[b]` is the KV-cache
+    /// slot for batch row `b`; `positions[b]` is that sequence's absolute
+    /// position. Sequence lengths may differ across the batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_slots_gpu(
+        &self,
+        input: &Tensor,
+        cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        slots: &[usize],
+        positions: &[usize],
+        gpu: Option<&GpuContext>,
+        rope_cache: Option<&RoPECache>,
+    ) -> Tensor {
         let batch = input.shape()[0];
+        debug_assert_eq!(slots.len(), batch);
+        debug_assert_eq!(positions.len(), batch);
         let num_heads = self.config.num_heads;
         let num_kv_heads = self.config.num_kv_heads();
         let head_dim = self.config.head_dim();
@@ -197,18 +217,59 @@ impl Attention {
             acc_buf.resize(head_dim, 0.0);
         }
 
-        let output = match cache.as_mut() {
+        let output = self.attend_batch_cached_or_bare(
+            cache,
+            layer_idx,
+            &q_reshaped,
+            &k_reshaped,
+            &v_reshaped,
+            slots,
+            positions,
+            batch,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            window,
+            max_seq_len,
+            &mut scores_buf,
+            &mut acc_buf,
+        );
+        let reshaped = sdp_batched_output_to_hidden(&output, batch, num_heads, head_dim);
+        self.o_proj.forward_gpu(&reshaped, gpu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_batch_cached_or_bare(
+        &self,
+        mut cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        q_reshaped: &Tensor,
+        k_reshaped: &Tensor,
+        v_reshaped: &Tensor,
+        slots: &[usize],
+        positions: &[usize],
+        batch: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        window: Option<usize>,
+        max_seq_len: usize,
+        scores_buf: &mut [f32],
+        acc_buf: &mut [f32],
+    ) -> Tensor {
+        match cache.as_mut() {
             Some(c) => {
-                c.update_batch(layer_idx, &k_reshaped, &v_reshaped, positions);
-                let kv_lens = c.kv_lens().to_vec();
-                scaled_dot_product_attention_batched_cached(
-                    &q_reshaped,
+                c.update_batch_slots(layer_idx, k_reshaped, v_reshaped, slots, positions);
+                let kv_lens: Vec<usize> = slots.iter().map(|&s| c.seq_len(s)).collect();
+                scaled_dot_product_attention_batched_cached_slots(
+                    q_reshaped,
                     c,
                     layer_idx,
                     num_heads,
                     num_kv_heads,
                     head_dim,
                     batch,
+                    slots,
                     &kv_lens,
                     window,
                     &mut scores_buf[..max_seq_len],
@@ -220,9 +281,9 @@ impl Attention {
             None => {
                 let ones: Vec<usize> = vec![1; batch];
                 scaled_dot_product_attention_batched(
-                    &q_reshaped,
-                    &k_reshaped,
-                    &v_reshaped,
+                    q_reshaped,
+                    k_reshaped,
+                    v_reshaped,
                     num_heads,
                     num_kv_heads,
                     head_dim,
@@ -235,10 +296,7 @@ impl Attention {
                     self.config.attn_logit_softcap(),
                 )
             }
-        };
-
-        let reshaped = sdp_batched_output_to_hidden(&output, batch, num_heads, head_dim);
-        self.o_proj.forward_gpu(&reshaped, gpu)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -509,6 +509,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "queue_depth": state.worker.queue_depth(),
+        "prefix_cache": state.metrics.prefix_cache_health(),
     }))
 }
 
