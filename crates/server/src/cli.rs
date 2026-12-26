@@ -67,6 +67,14 @@ pub struct ModelSourceArgs {
     /// onto FP32 projections before quantization.
     #[arg(long)]
     pub latent: Option<String>,
+
+    /// KV-cache storage: `fp32` (default) or `q8` (symmetric int8).
+    #[arg(long, default_value = "fp32")]
+    pub kv_cache: String,
+
+    /// Shorthand for `--kv-cache q8`.
+    #[arg(long)]
+    pub kv_q8: bool,
 }
 
 impl ModelSourceArgs {
@@ -84,6 +92,11 @@ impl ModelSourceArgs {
             quant_zero_threshold: self.quant_zero_threshold,
             quant_outlier_frac: self.quant_outlier_frac,
             latent: self.latent.clone(),
+            kv_cache: Some(if self.kv_q8 {
+                "q8".to_string()
+            } else {
+                self.kv_cache.clone()
+            }),
             device,
         }
     }
@@ -147,6 +160,14 @@ pub enum Commands {
 
         #[arg(short, long, default_value = "10")]
         iterations: usize,
+
+        /// KV-cache storage: `fp32` (default) or `q8`.
+        #[arg(long, default_value = "fp32")]
+        kv_cache: String,
+
+        /// Shorthand for `--kv-cache q8`.
+        #[arg(long)]
+        kv_q8: bool,
     },
 }
 
@@ -256,7 +277,12 @@ pub async fn run() -> anyhow::Result<()> {
             });
             println!("{text}");
         }
-        Commands::Bench { model, iterations } => {
+        Commands::Bench {
+            model,
+            iterations,
+            kv_cache,
+            kv_q8,
+        } => {
             println!(
                 "Running benchmark: model={}, iterations={}",
                 model, iterations
@@ -267,6 +293,9 @@ pub async fn run() -> anyhow::Result<()> {
             };
 
             let mut m = Model::new(config);
+            let dtype = bitllm_runtime::KvCacheDType::parse(if kv_q8 { "q8" } else { &kv_cache })
+                .map_err(|e| anyhow::anyhow!(e))?;
+            m.set_kv_cache_dtype(dtype);
             let sampler = bitllm_runtime::Sampler::greedy();
             let tokens = vec![0u32; 8];
 

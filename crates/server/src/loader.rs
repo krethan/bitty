@@ -29,6 +29,8 @@ pub struct ModelLoadOptions {
     /// Optional QAT latent checkpoint (`BITTYQAT1` / `QAT_SAVE_LATENT` format)
     /// applied to FP32 projections before quantization.
     pub latent: Option<String>,
+    /// KV-cache storage: `"fp32"` (default) or `"q8"`.
+    pub kv_cache: Option<String>,
     pub device: bitllm_tensor::Device,
 }
 
@@ -47,6 +49,7 @@ impl Default for ModelLoadOptions {
             quant_zero_threshold: None,
             quant_outlier_frac: None,
             latent: None,
+            kv_cache: None,
             device: bitllm_tensor::Device::Cpu,
         }
     }
@@ -221,15 +224,32 @@ fn load_packed_model(path: &str, opts: &ModelLoadOptions) -> anyhow::Result<Load
     })
 }
 
+fn apply_kv_cache(
+    model: &mut bitllm_runtime::Model,
+    opts: &ModelLoadOptions,
+) -> anyhow::Result<()> {
+    let dtype = match opts.kv_cache.as_deref() {
+        None | Some("") => bitllm_runtime::KvCacheDType::Fp32,
+        Some(s) => bitllm_runtime::KvCacheDType::parse(s).map_err(|e| anyhow::anyhow!(e))?,
+    };
+    if dtype != bitllm_runtime::KvCacheDType::Fp32 {
+        model.set_kv_cache_dtype(dtype);
+        log::info!("KV cache dtype: {}", dtype.as_str());
+    }
+    Ok(())
+}
+
 /// Load a model from a packed quantized checkpoint, GGUF file, SafeTensors
 /// file, or a built-in config.
 pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
-    match resolve_weight_source(opts)? {
-        WeightSource::Packed(path) => load_packed_model(&path, opts),
-        WeightSource::Gguf(gguf_path) => load_gguf_model(&gguf_path, opts),
-        WeightSource::SafeTensors(st_path) => load_safetensors_model(&st_path, opts),
-        WeightSource::Builtin => load_builtin_model(opts),
-    }
+    let mut loaded = match resolve_weight_source(opts)? {
+        WeightSource::Packed(path) => load_packed_model(&path, opts)?,
+        WeightSource::Gguf(gguf_path) => load_gguf_model(&gguf_path, opts)?,
+        WeightSource::SafeTensors(st_path) => load_safetensors_model(&st_path, opts)?,
+        WeightSource::Builtin => load_builtin_model(opts)?,
+    };
+    apply_kv_cache(&mut loaded.model, opts)?;
+    Ok(loaded)
 }
 
 fn load_gguf_model(gguf_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {

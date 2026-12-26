@@ -376,6 +376,7 @@ async fn handle_swap_model(
         quant_zero_threshold: request.quant_zero_threshold,
         quant_outlier_frac: request.quant_outlier_frac,
         latent: request.latent.clone(),
+        kv_cache: request.kv_cache.clone(),
         device: Device::Cpu,
     };
 

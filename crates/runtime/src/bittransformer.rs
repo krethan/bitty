@@ -7,6 +7,9 @@ use crate::bitlinear::BitLinear;
 use crate::config::ModelConfig;
 use crate::layers::RmsNorm;
 use crate::model::{activate_ffn, TransformerLayer};
+use crate::sdpa::{
+    scaled_dot_product_attention_batched_cached, scaled_dot_product_attention_cached,
+};
 use crate::GpuContext;
 use bitllm_quantization::QuantConfig;
 use bitllm_tensor::{DType, Tensor};
@@ -126,32 +129,51 @@ impl BitAttention {
         if let Some(c) = cache.as_mut() {
             c.update(layer_idx, slot, &k_reshaped, &v_reshaped, position);
         }
-        let (k_ref, v_ref, kv_seq_len) = match cache.as_ref() {
-            Some(c) => c.get_kv_used(layer_idx, slot),
-            None => (&k_reshaped, &v_reshaped, k_reshaped.shape()[1]),
+        let kv_seq_len = match cache.as_ref() {
+            Some(c) => c.seq_len(slot).max(1),
+            None => k_reshaped.shape()[1],
         };
 
         let window = self.config.sliding_window;
         let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
         let mut scores = vec![0.0f32; kv_seq_len];
         let mut acc = vec![0.0f32; head_dim];
-        let output = scaled_dot_product_attention(
-            &q_reshaped,
-            k_ref,
-            v_ref,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            seq_len,
-            kv_seq_len,
-            kv_start,
-            slot,
-            position,
-            &mut scores,
-            &mut acc,
-            self.config.attn_logit_scale(),
-            self.config.attn_logit_softcap(),
-        );
+        let output = match cache.as_ref() {
+            Some(c) => scaled_dot_product_attention_cached(
+                &q_reshaped,
+                c,
+                layer_idx,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq_len,
+                kv_seq_len,
+                kv_start,
+                slot,
+                position,
+                &mut scores,
+                &mut acc,
+                self.config.attn_logit_scale(),
+                self.config.attn_logit_softcap(),
+            ),
+            None => scaled_dot_product_attention(
+                &q_reshaped,
+                &k_reshaped,
+                &v_reshaped,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq_len,
+                kv_seq_len,
+                kv_start,
+                slot,
+                position,
+                &mut scores,
+                &mut acc,
+                self.config.attn_logit_scale(),
+                self.config.attn_logit_softcap(),
+            ),
+        };
 
         let mut hidden = sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
         if let Some(ref sub) = self.attn_sub_norm {
@@ -215,16 +237,16 @@ impl BitAttention {
         let output = match cache.as_mut() {
             Some(c) => {
                 c.update_batch(layer_idx, &k_reshaped, &v_reshaped, positions);
-                let kv_lens = c.kv_lens();
-                scaled_dot_product_attention_batched(
+                let kv_lens = c.kv_lens().to_vec();
+                scaled_dot_product_attention_batched_cached(
                     &q_reshaped,
-                    &c.k[layer_idx],
-                    &c.v[layer_idx],
+                    c,
+                    layer_idx,
                     num_heads,
                     num_kv_heads,
                     head_dim,
                     batch,
-                    kv_lens,
+                    &kv_lens,
                     window,
                     &mut scores,
                     &mut acc,

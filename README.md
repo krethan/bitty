@@ -12,6 +12,7 @@ BitLLM dramatically reduces memory requirements for running large language model
 - **Grouped quantization**: Per-group scales to handle tensors with heterogeneous magnitude bands
 - **Outlier channel correction**: Top-fraction weights kept exact in FP32 and corrected at matmul time
 - **Transformer inference**: Full LLaMA/GPT-2 architecture support with KV-cache
+  (FP32 default, optional Q8 via `--kv-cache q8`) and AVX2 attention kernels
 - **OpenAI-compatible API server**: Drop-in replacement for `/v1/chat/completions`
 - **Tensor parallelism**: Multi-device model partitioning
 - **BPE tokenizer**: Built-in tokenization with special token support

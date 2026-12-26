@@ -105,6 +105,9 @@ pub struct ModelSwapRequest {
     /// Optional QAT latent checkpoint restored before quantization.
     #[serde(default)]
     pub latent: Option<String>,
+    /// KV-cache storage: `"fp32"` (default) or `"q8"`.
+    #[serde(default)]
+    pub kv_cache: Option<String>,
     /// Optional new model id reported by `/v1/models`.
     pub name: Option<String>,
 }

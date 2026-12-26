@@ -18,6 +18,9 @@ cargo run --release -p bitllm-quantization --example prefill_matmul_bench
 cargo run --release -p bitllm-runtime --example quantized_decode_bench
 cargo run --release -p bitllm-runtime --example quantized_decode_bench -- --all-shapes
 
+# Q8 KV-cache memory, attention microbench, long-context decode
+cargo run --release -p bitllm-runtime --example attention_kv_bench
+
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 

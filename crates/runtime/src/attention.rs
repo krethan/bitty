@@ -1,9 +1,16 @@
 use crate::config::ModelConfig;
 use crate::layers::Linear;
 use crate::GpuContext;
-use bitllm_tensor::simd;
 use bitllm_tensor::{DType, Tensor};
 use std::cell::RefCell;
+
+pub use crate::kv_cache::{KvCache, KvCacheDType, Q8_BLOCK};
+pub use crate::sdpa::{attention_avx2_enabled, set_force_scalar, with_scalar_attention};
+pub(crate) use crate::sdpa::{
+    scaled_dot_product_attention, scaled_dot_product_attention_batched,
+    scaled_dot_product_attention_batched_cached, scaled_dot_product_attention_cached,
+    scaled_dot_product_attention_owned,
+};
 
 /// Precomputed RoPE cos/sin table for efficient lookups.
 #[derive(Clone)]
@@ -48,166 +55,6 @@ impl RoPECache {
             theta,
             scaling_factor,
         }
-    }
-}
-
-/// KV cache with a leading batch (slot) dimension.
-///
-/// Tensors are laid out as `[batch, num_kv_heads, max_seq_len, head_dim]`.
-/// Slot 0 of a batch-1 cache matches the previous single-sequence layout for
-/// all positions, so single-sequence kernels can index slot 0 unchanged.
-pub struct KvCache {
-    pub k: Vec<Tensor>,
-    pub v: Vec<Tensor>,
-    pub batch: usize,
-    pub seq_lens: Vec<usize>,
-}
-
-impl Clone for KvCache {
-    fn clone(&self) -> Self {
-        Self {
-            k: self.k.clone(),
-            v: self.v.clone(),
-            batch: self.batch,
-            seq_lens: self.seq_lens.clone(),
-        }
-    }
-}
-
-impl KvCache {
-    pub fn new(
-        num_layers: usize,
-        batch: usize,
-        max_seq_len: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-    ) -> Self {
-        let k = (0..num_layers)
-            .map(|_| Tensor::zeros(&[batch, num_kv_heads, max_seq_len, head_dim], DType::F32))
-            .collect();
-        let v = (0..num_layers)
-            .map(|_| Tensor::zeros(&[batch, num_kv_heads, max_seq_len, head_dim], DType::F32))
-            .collect();
-        Self {
-            k,
-            v,
-            batch,
-            seq_lens: vec![0; batch],
-        }
-    }
-
-    /// Copy a contiguous `[num_heads, seq_len, head_dim]` block into the cache
-    /// slot at `position`. `num_heads` must equal the number of KV heads.
-    pub fn update(
-        &mut self,
-        layer_idx: usize,
-        slot: usize,
-        new_k: &Tensor,
-        new_v: &Tensor,
-        position: usize,
-    ) {
-        let num_heads = new_k.shape()[0];
-        let seq_len = new_k.shape()[1];
-        let head_dim = new_k.shape()[2];
-        let cache_num_kv_heads = self.k[layer_idx].shape()[1];
-        let cache_seq_len = self.k[layer_idx].shape()[2];
-
-        let k_data = new_k.as_f32_slice();
-        let v_data = new_v.as_f32_slice();
-        let cache_k = self.k[layer_idx].as_f32_slice_mut();
-        let cache_v = self.v[layer_idx].as_f32_slice_mut();
-
-        for h in 0..num_heads {
-            for pos in 0..seq_len {
-                let src_base = h * seq_len * head_dim + pos * head_dim;
-                let dst_base = (slot * cache_num_kv_heads + h) * cache_seq_len * head_dim
-                    + (position + pos) * head_dim;
-                cache_k[dst_base..dst_base + head_dim]
-                    .copy_from_slice(&k_data[src_base..src_base + head_dim]);
-                cache_v[dst_base..dst_base + head_dim]
-                    .copy_from_slice(&v_data[src_base..src_base + head_dim]);
-            }
-        }
-    }
-
-    /// Copy a batched block into the cache. `new_k`/`new_v` are laid out as
-    /// `[num_heads, batch, head_dim]` (one current token per batch slot) and
-    /// `positions` holds each slot's absolute position.
-    pub fn update_batch(
-        &mut self,
-        layer_idx: usize,
-        new_k: &Tensor,
-        new_v: &Tensor,
-        positions: &[usize],
-    ) {
-        let num_heads = new_k.shape()[0];
-        let batch = new_k.shape()[1];
-        let head_dim = new_k.shape()[2];
-        let cache_num_kv_heads = self.k[layer_idx].shape()[1];
-        let cache_seq_len = self.k[layer_idx].shape()[2];
-
-        let k_data = new_k.as_f32_slice();
-        let v_data = new_v.as_f32_slice();
-        let cache_k = self.k[layer_idx].as_f32_slice_mut();
-        let cache_v = self.v[layer_idx].as_f32_slice_mut();
-
-        for (b, &position) in positions.iter().enumerate() {
-            for h in 0..num_heads {
-                let src_base = (h * batch + b) * head_dim;
-                let dst_base =
-                    (b * cache_num_kv_heads + h) * cache_seq_len * head_dim + position * head_dim;
-                cache_k[dst_base..dst_base + head_dim]
-                    .copy_from_slice(&k_data[src_base..src_base + head_dim]);
-                cache_v[dst_base..dst_base + head_dim]
-                    .copy_from_slice(&v_data[src_base..src_base + head_dim]);
-            }
-        }
-    }
-
-    pub fn get_kv(&self, layer_idx: usize) -> (&Tensor, &Tensor) {
-        (&self.k[layer_idx], &self.v[layer_idx])
-    }
-
-    /// Returns references to the KV cache tensors and the number of
-    /// positions actually populated for the given slot. This avoids copying
-    /// the entire cache on every attention call.
-    pub fn get_kv_used(&self, layer_idx: usize, slot: usize) -> (&Tensor, &Tensor, usize) {
-        let kv_len = self.seq_lens[slot].max(1);
-        (&self.k[layer_idx], &self.v[layer_idx], kv_len)
-    }
-
-    /// Number of positions populated per slot.
-    pub fn kv_lens(&self) -> &[usize] {
-        &self.seq_lens
-    }
-
-    pub fn seq_len(&self, slot: usize) -> usize {
-        self.seq_lens[slot]
-    }
-
-    /// Mark `len` positions starting at `position` as populated for a slot.
-    /// Call before running a forward so attention sees the full written range.
-    pub fn reserve(&mut self, slot: usize, position: usize, len: usize) {
-        self.seq_lens[slot] = position + len;
-    }
-
-    pub fn clear(&mut self) {
-        for s in self.seq_lens.iter_mut() {
-            *s = 0;
-        }
-    }
-
-    /// Reset a single slot's populated length to zero so the slot can be
-    /// reused by a new sequence (continuous batching).
-    pub fn clear_slot(&mut self, slot: usize) {
-        self.seq_lens[slot] = 0;
-    }
-
-    /// Roll a slot's populated length back to `len` (no larger than its
-    /// current length). Used by speculative decoding to discard rejected
-    /// draft tokens; the stale KV rows are simply ignored and overwritten.
-    pub fn truncate(&mut self, slot: usize, len: usize) {
-        self.seq_lens[slot] = len.min(self.seq_lens[slot]);
     }
 }
 
@@ -353,16 +200,16 @@ impl Attention {
         let output = match cache.as_mut() {
             Some(c) => {
                 c.update_batch(layer_idx, &k_reshaped, &v_reshaped, positions);
-                let kv_lens = c.kv_lens();
-                scaled_dot_product_attention_batched(
+                let kv_lens = c.kv_lens().to_vec();
+                scaled_dot_product_attention_batched_cached(
                     &q_reshaped,
-                    &c.k[layer_idx],
-                    &c.v[layer_idx],
+                    c,
+                    layer_idx,
                     num_heads,
                     num_kv_heads,
                     head_dim,
                     batch,
-                    kv_lens,
+                    &kv_lens,
                     window,
                     &mut scores_buf[..max_seq_len],
                     &mut acc_buf[..head_dim],
@@ -440,9 +287,9 @@ impl Attention {
         if let Some(c) = cache.as_mut() {
             c.update(layer_idx, slot, &k_reshaped, &v_reshaped, position);
         }
-        let (k_ref, v_ref, kv_seq_len) = match cache.as_ref() {
-            Some(c) => c.get_kv_used(layer_idx, slot),
-            None => (&k_reshaped, &v_reshaped, k_reshaped.shape()[1]),
+        let kv_seq_len = match cache.as_ref() {
+            Some(c) => c.seq_len(slot).max(1),
+            None => k_reshaped.shape()[1],
         };
 
         let window = self.config.sliding_window;
@@ -458,23 +305,42 @@ impl Attention {
             acc_buf.resize(head_dim, 0.0);
         }
 
-        let output = scaled_dot_product_attention(
-            &q_reshaped,
-            k_ref,
-            v_ref,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            seq_len,
-            kv_seq_len,
-            kv_start,
-            slot,
-            position,
-            &mut scores_buf[..kv_seq_len],
-            &mut acc_buf[..head_dim],
-            self.config.attn_logit_scale(),
-            self.config.attn_logit_softcap(),
-        );
+        let output = match cache.as_ref() {
+            Some(c) => scaled_dot_product_attention_cached(
+                &q_reshaped,
+                c,
+                layer_idx,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq_len,
+                kv_seq_len,
+                kv_start,
+                slot,
+                position,
+                &mut scores_buf[..kv_seq_len],
+                &mut acc_buf[..head_dim],
+                self.config.attn_logit_scale(),
+                self.config.attn_logit_softcap(),
+            ),
+            None => scaled_dot_product_attention(
+                &q_reshaped,
+                &k_reshaped,
+                &v_reshaped,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq_len,
+                kv_seq_len,
+                kv_start,
+                slot,
+                position,
+                &mut scores_buf[..kv_seq_len],
+                &mut acc_buf[..head_dim],
+                self.config.attn_logit_scale(),
+                self.config.attn_logit_softcap(),
+            ),
+        };
 
         let reshaped = sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
         self.o_proj.forward_gpu(&reshaped, gpu)
@@ -536,227 +402,6 @@ pub(crate) fn apply_qk_norm(
             }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scaled_dot_product_attention(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    seq_len: usize,
-    kv_seq_len: usize,
-    kv_start: usize,
-    slot: usize,
-    position: usize,
-    scores: &mut [f32],
-    acc: &mut [f32],
-    attn_scale: f32,
-    softcap: f32,
-) -> Tensor {
-    // Cache tensors are [batch, num_kv_heads, max_seq_len, head_dim]; a bare
-    // (non-cached) k/v is [num_heads, seq_len, head_dim].
-    let batch_layout = k.shape().len() == 4;
-    let kv_stride = if batch_layout {
-        k.shape()[2]
-    } else {
-        k.shape()[1]
-    };
-    let kv_groups = num_heads / num_kv_heads;
-    let window_len = kv_seq_len - kv_start;
-
-    let mut output = Tensor::zeros(&[num_heads, seq_len, head_dim], DType::F32);
-
-    let q_slice = q.as_f32_slice();
-    let k_slice = k.as_f32_slice();
-    let v_slice = v.as_f32_slice();
-    let out_slice = output.as_f32_slice_mut();
-
-    for h in 0..num_heads {
-        let kv_h = h / kv_groups;
-        let head_base = if batch_layout {
-            (slot * num_kv_heads + kv_h) * kv_stride * head_dim
-        } else {
-            kv_h * kv_stride * head_dim
-        };
-        for pos_q in 0..seq_len {
-            let q_row = &q_slice[h * seq_len * head_dim + pos_q * head_dim..][..head_dim];
-
-            // Causal mask: a query may only attend to keys at or before its own
-            // position. Cache keys are absolute; bare keys are block-relative.
-            let max_k = if batch_layout {
-                position + pos_q
-            } else {
-                pos_q
-            };
-            let attn_len = window_len.min((max_k + 1).saturating_sub(kv_start));
-
-            let mut max_val: f32 = f32::NEG_INFINITY;
-
-            for (t, s) in scores.iter_mut().enumerate().take(attn_len) {
-                let pos_k = kv_start + t;
-                let k_row = &k_slice[head_base + pos_k * head_dim..][..head_dim];
-                let dot = simd::f32_dot(q_row, k_row);
-                let score = scale_softcap(dot * attn_scale, softcap);
-                *s = score;
-                if score > max_val {
-                    max_val = score;
-                }
-            }
-
-            simd::f32_add_scalar_inplace(&mut scores[..attn_len], -max_val);
-            simd::f32_exp_inplace(&mut scores[..attn_len]);
-            let sum_exp: f32 = simd::f32_sum(&scores[..attn_len]);
-            simd::f32_scale_inplace(&mut scores[..attn_len], 1.0 / sum_exp);
-
-            acc[..head_dim].fill(0.0);
-            for (t, score) in scores[..attn_len].iter().enumerate() {
-                let pos_k = kv_start + t;
-                let v_row = &v_slice[head_base + pos_k * head_dim..][..head_dim];
-                simd::f32_axpy(v_row, *score, &mut acc[..head_dim]);
-            }
-            let out_row = &mut out_slice[h * seq_len * head_dim + pos_q * head_dim..][..head_dim];
-            out_row.copy_from_slice(&acc[..head_dim]);
-        }
-    }
-
-    output
-}
-
-/// Apply logit soft-capping `cap * tanh(score / cap)` when `softcap > 0`.
-#[inline]
-fn scale_softcap(score: f32, softcap: f32) -> f32 {
-    if softcap > 0.0 {
-        softcap * (score / softcap).tanh()
-    } else {
-        score
-    }
-}
-
-/// Reused by the QAT activation recorder (`crate::record`) which needs the
-/// bare (non-batched) attention output without owning private buffers.
-///
-/// Delegates to the scratch-buffer [`scaled_dot_product_attention`] used by
-/// inference so recorded activations are bit-identical to the teacher's.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scaled_dot_product_attention_owned(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    seq_len: usize,
-    kv_seq_len: usize,
-    kv_start: usize,
-    position: usize,
-    attn_scale: f32,
-    softcap: f32,
-) -> Tensor {
-    let mut scores = vec![0.0f32; kv_seq_len];
-    let mut acc = vec![0.0f32; head_dim];
-    scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        num_heads,
-        num_kv_heads,
-        head_dim,
-        seq_len,
-        kv_seq_len,
-        kv_start,
-        0,
-        position,
-        &mut scores,
-        &mut acc,
-        attn_scale,
-        softcap,
-    )
-}
-
-/// Batched decode SDPA. `q` is `[num_heads, batch, head_dim]`. `k`/`v` are
-/// either the cache tensors (`[batch, num_kv_heads, max_seq_len, head_dim]`)
-/// with one `kv_lens[b]` per slot, or bare `[num_kv_heads, batch, head_dim]`
-/// blocks where each row attends only to itself.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scaled_dot_product_attention_batched(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    batch: usize,
-    kv_lens: &[usize],
-    window: Option<usize>,
-    scores: &mut [f32],
-    acc: &mut [f32],
-    attn_scale: f32,
-    softcap: f32,
-) -> Tensor {
-    let cache_layout = k.shape().len() == 4;
-    let kv_stride = if cache_layout {
-        k.shape()[2]
-    } else {
-        k.shape()[1]
-    };
-    let kv_groups = num_heads / num_kv_heads;
-
-    let mut output = Tensor::zeros(&[num_heads, batch, head_dim], DType::F32);
-
-    let q_slice = q.as_f32_slice();
-    let k_slice = k.as_f32_slice();
-    let v_slice = v.as_f32_slice();
-    let out_slice = output.as_f32_slice_mut();
-
-    for h in 0..num_heads {
-        let kv_h = h / kv_groups;
-        for b in 0..batch {
-            let kv_len = if cache_layout {
-                kv_lens[b].min(kv_stride).max(1)
-            } else {
-                1
-            };
-            let kv_start = window.map_or(0, |w| kv_len.saturating_sub(w));
-            let window_len = kv_len - kv_start;
-            let q_row = &q_slice[(h * batch + b) * head_dim..][..head_dim];
-            let head_base = if cache_layout {
-                (b * num_kv_heads + kv_h) * kv_stride * head_dim
-            } else {
-                (kv_h * batch + b) * head_dim
-            };
-
-            let mut max_val: f32 = f32::NEG_INFINITY;
-            for (t, s) in scores.iter_mut().enumerate().take(window_len) {
-                let pos_k = kv_start + t;
-                let k_row = &k_slice[head_base + pos_k * head_dim..][..head_dim];
-                let dot = simd::f32_dot(q_row, k_row);
-                let score = scale_softcap(dot * attn_scale, softcap);
-                *s = score;
-                if score > max_val {
-                    max_val = score;
-                }
-            }
-
-            simd::f32_add_scalar_inplace(&mut scores[..window_len], -max_val);
-            simd::f32_exp_inplace(&mut scores[..window_len]);
-            let sum_exp: f32 = simd::f32_sum(&scores[..window_len]);
-            simd::f32_scale_inplace(&mut scores[..window_len], 1.0 / sum_exp);
-
-            acc[..head_dim].fill(0.0);
-            for (t, score) in scores[..window_len].iter().enumerate() {
-                let pos_k = kv_start + t;
-                let v_row = &v_slice[head_base + pos_k * head_dim..][..head_dim];
-                simd::f32_axpy(v_row, *score, &mut acc[..head_dim]);
-            }
-            let out_row = &mut out_slice[(h * batch + b) * head_dim..][..head_dim];
-            out_row.copy_from_slice(&acc[..head_dim]);
-        }
-    }
-
-    output
 }
 
 /// Permute a `[outer, inner, dim]` attention output into `[inner, outer * dim]`,

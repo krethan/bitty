@@ -15,6 +15,10 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **Q8 KV-cache + AVX2 attention**: optional symmetric int8 KV storage
+  (`--kv-cache q8` / `--kv-q8`) with Q8_0-style 32-dim block scales, plus
+  AVX2+FMA SDPA kernels for FP32 and Q8 decode/prefill. FP32 remains the
+  default cache dtype.
 - **Packed quantized checkpoints (`BITTYQNT1`)**: save/load ternary and Q4
   models with exact chunk-major packed bytes, scales, outliers, embeddings,
   norms, and architecture config. `bitllm quantize --output model.bittyq`
