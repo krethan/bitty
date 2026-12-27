@@ -24,6 +24,9 @@ cargo run --release -p bitllm-runtime --example attention_kv_bench
 # Packed .bittyq size, eager vs mmap load time, RSS, and decode tok/s
 cargo run --release -p bitllm-runtime --example packed_checkpoint_bench -- --all-shapes
 
+# Batched quantized decode throughput and prefix-cache TTFT
+cargo run --release -p bitllm-runtime --example batched_prefix_bench -- --all-shapes
+
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 
@@ -289,6 +292,49 @@ Q4 AVX2 decode is **2.53× FP32** and **2.95×** scalar Q4. Ternary AVX2 is
 | h2048 | 11.3 | 40.5 | 57.3 | 3.58× | 5.07× |
 
 Pass `--safetensors` / `--gguf` to score a real model.
+
+## Batched decode and prefix-cache TTFT (`batched_prefix_bench`, this VM)
+
+Synthetic ternary + Q8 embeddings, decode=16 after heterogeneous prefills.
+Aggregate tok/s is `B * decode_steps / wall_time`. Numbers move between runs
+on this 4-thread VM.
+
+### SmolLM2-135M shape (`hidden=576`, 30 layers, GQA 9/3)
+
+| B | Aggregate tok/s | Per-sequence tok/s |
+|---|---:|---:|
+| 1 | 49.85 | 49.85 |
+| 2 | 61.32 | 30.66 |
+| 4 | 71.20 | 17.80 |
+| 8 | 86.78 | 10.85 |
+
+| KV | Shared + suffix | Cold TTFT ms | Warm prefix-hit TTFT ms |
+|---|---|---:|---:|
+| fp32 | 256 + 32 | 2963.09 | 359.60 |
+| fp32 | 512 + 32 | 5143.55 | 339.87 |
+| q8 | 256 + 32 | 2850.18 | 422.48 |
+| q8 | 512 + 32 | 5910.79 | 272.73 |
+
+### `hidden=1024` (8 layers)
+
+| B | Aggregate tok/s | Per-sequence tok/s |
+|---|---:|---:|
+| 1 | 75.77 | 75.77 |
+| 2 | 60.03 | 30.01 |
+| 4 | 63.83 | 15.96 |
+| 8 | 135.02 | 16.88 |
+
+| KV | Shared + suffix | Cold TTFT ms | Warm prefix-hit TTFT ms |
+|---|---|---:|---:|
+| fp32 | 256 + 32 | 1403.04 | 272.92 |
+| fp32 | 512 + 32 | 3600.08 | 253.27 |
+| q8 | 256 + 32 | 2036.05 | 275.88 |
+| q8 | 512 + 32 | 3899.88 | 282.79 |
+
+Warm TTFT restores the shared prefix and prefills only the 32-token suffix.
+Parity tests in `crates/runtime/tests/batched_prefix.rs` check batched decode
+against independent single-sequence decode (`<= 1e-4`) and prefix-cache
+prefill against uncached full prefill (`0.0` FP32 KV, `<= 1e-5` Q8 KV).
 
 ## Weight memory (raw packing, activations remain FP32)
 

@@ -156,7 +156,8 @@ impl Model {
                     .iter()
                     .map(|&b| self.cache.as_ref().map_or(0, |c| c.seq_len(b)))
                     .collect();
-                let logits = self.forward_batch_decode(&decode_tokens, &positions, gpu);
+                let logits =
+                    self.forward_batch_decode_slots(&decode_tokens, &decode_slots, &positions, gpu);
                 let slice = logits.as_f32_slice();
                 for (i, &b) in decode_slots.iter().enumerate() {
                     let start = i * vocab;

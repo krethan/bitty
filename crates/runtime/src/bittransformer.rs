@@ -8,7 +8,7 @@ use crate::config::ModelConfig;
 use crate::layers::RmsNorm;
 use crate::model::{activate_ffn, TransformerLayer};
 use crate::sdpa::{
-    scaled_dot_product_attention_batched_cached, scaled_dot_product_attention_cached,
+    scaled_dot_product_attention_batched_cached_slots, scaled_dot_product_attention_cached,
 };
 use crate::GpuContext;
 use bitllm_quantization::QuantConfig;
@@ -198,12 +198,28 @@ impl BitAttention {
     pub fn forward_batch_gpu(
         &self,
         input: &Tensor,
-        mut cache: Option<&mut KvCache>,
+        cache: Option<&mut KvCache>,
         layer_idx: usize,
         positions: &[usize],
         rope_cache: Option<&RoPECache>,
     ) -> Tensor {
+        let slots: Vec<usize> = (0..input.shape()[0]).collect();
+        self.forward_batch_slots_gpu(input, cache, layer_idx, &slots, positions, rope_cache)
+    }
+
+    /// Batched decode into explicit cache slots with heterogeneous lengths.
+    pub fn forward_batch_slots_gpu(
+        &self,
+        input: &Tensor,
+        mut cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        slots: &[usize],
+        positions: &[usize],
+        rope_cache: Option<&RoPECache>,
+    ) -> Tensor {
         let batch = input.shape()[0];
+        debug_assert_eq!(slots.len(), batch);
+        debug_assert_eq!(positions.len(), batch);
         let num_heads = self.config.num_heads;
         let num_kv_heads = self.config.num_kv_heads();
         let head_dim = self.config.head_dim();
@@ -236,9 +252,9 @@ impl BitAttention {
 
         let output = match cache.as_mut() {
             Some(c) => {
-                c.update_batch(layer_idx, &k_reshaped, &v_reshaped, positions);
-                let kv_lens = c.kv_lens().to_vec();
-                scaled_dot_product_attention_batched_cached(
+                c.update_batch_slots(layer_idx, &k_reshaped, &v_reshaped, slots, positions);
+                let kv_lens: Vec<usize> = slots.iter().map(|&s| c.seq_len(s)).collect();
+                scaled_dot_product_attention_batched_cached_slots(
                     &q_reshaped,
                     c,
                     layer_idx,
@@ -246,6 +262,7 @@ impl BitAttention {
                     num_kv_heads,
                     head_dim,
                     batch,
+                    slots,
                     &kv_lens,
                     window,
                     &mut scores,
@@ -353,6 +370,32 @@ impl BitTransformerLayer {
         let attn_out = self
             .attention
             .forward_batch_gpu(&normed, cache, layer_idx, positions, rope_cache);
+        let h = gpu_add(input, &attn_out, gpu);
+
+        let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
+        let ffn_out = self.ffn_forward(&normed2, gpu);
+        let ffn_out = self.post_ffn(ffn_out, gpu);
+        gpu_add(&h, &ffn_out, gpu)
+    }
+
+    /// Batched decode into explicit cache slots. Linear projections run as a
+    /// single `[batch, k] × [k, n]` matmul so quantized GEMM unpacks each
+    /// weight panel once across the batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_slots_gpu(
+        &self,
+        input: &Tensor,
+        cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        slots: &[usize],
+        positions: &[usize],
+        gpu: Option<&GpuContext>,
+        rope_cache: Option<&RoPECache>,
+    ) -> Tensor {
+        let normed = self.attn_norm.forward_gpu(input, gpu);
+        let attn_out = self
+            .attention
+            .forward_batch_slots_gpu(&normed, cache, layer_idx, slots, positions, rope_cache);
         let h = gpu_add(input, &attn_out, gpu);
 
         let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
