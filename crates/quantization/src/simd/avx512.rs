@@ -7,7 +7,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use super::{avx512_enabled, q4_from_nibble, tern_from_2bit};
+use super::{avx512_enabled, q4_from_nibble, tern_from_2bit, ternary_scale_mode, ScaleMode};
 use crate::scheme::QuantizedTensor;
 use std::arch::x86_64::*;
 
@@ -92,30 +92,6 @@ pub(crate) fn q4_i8_cols(
         q4_i8_cols_avx512(xq, act_inv_scale, weight, out_chunk, j_start, j_end, k, n);
     }
     true
-}
-
-#[inline]
-pub(super) fn ternary_scale_mode(weight: &QuantizedTensor, n: usize, k: usize) -> ScaleMode {
-    let gs = weight.config.group_size;
-    if gs > 0 {
-        if weight.scales.len() == k.div_ceil(gs) {
-            ScaleMode::GroupedShared
-        } else {
-            ScaleMode::Grouped
-        }
-    } else if weight.scales.len() == n {
-        ScaleMode::PerNeuron
-    } else {
-        ScaleMode::Single
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ScaleMode {
-    Single,
-    PerNeuron,
-    Grouped,
-    GroupedShared,
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]

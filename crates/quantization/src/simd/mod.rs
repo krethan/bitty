@@ -37,6 +37,34 @@ pub(crate) fn tern_from_2bit(v: u8) -> i32 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ScaleMode {
+    Single,
+    PerNeuron,
+    Grouped,
+    GroupedShared,
+}
+
+#[inline]
+pub(super) fn ternary_scale_mode(
+    weight: &crate::scheme::QuantizedTensor,
+    n: usize,
+    k: usize,
+) -> ScaleMode {
+    let gs = weight.config.group_size;
+    if gs > 0 {
+        if weight.scales.len() == k.div_ceil(gs) {
+            ScaleMode::GroupedShared
+        } else {
+            ScaleMode::Grouped
+        }
+    } else if weight.scales.len() == n {
+        ScaleMode::PerNeuron
+    } else {
+        ScaleMode::Single
+    }
+}
+
 /// Decode a Q4 nibble to a signed level in `[-7, 7]`.
 #[inline(always)]
 pub(crate) fn q4_from_nibble(v: u8) -> i32 {
