@@ -30,6 +30,11 @@ pub enum GgmlType {
     I16 = 25,
     I32 = 26,
     BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
+    /// Microsoft `bitnet.cpp` I2_S. Type id 36 is unused in current upstream
+    /// llama.cpp; accepted so official BitNet GGUFs can load.
+    I2S = 36,
 }
 
 impl GgmlType {
@@ -53,6 +58,9 @@ impl GgmlType {
             25 => Some(Self::I16),
             26 => Some(Self::I32),
             30 => Some(Self::BF16),
+            34 => Some(Self::TQ1_0),
+            35 => Some(Self::TQ2_0),
+            36 => Some(Self::I2S),
             _ => None,
         }
     }
@@ -70,6 +78,21 @@ impl GgmlType {
             Self::Q6K => 32,
             Self::Q8K => 32,
             Self::I32 => 4,
+            Self::TQ1_0 | Self::TQ2_0 => 256,
+            Self::I2S => 128,
+        }
+    }
+
+    pub fn is_native_ternary(&self) -> bool {
+        matches!(self, Self::TQ1_0 | Self::TQ2_0 | Self::I2S)
+    }
+
+    pub fn ternary_kind(&self) -> Option<crate::gguf_ternary::GgmlTernaryKind> {
+        match self {
+            Self::TQ1_0 => Some(crate::gguf_ternary::GgmlTernaryKind::Tq1),
+            Self::TQ2_0 => Some(crate::gguf_ternary::GgmlTernaryKind::Tq2),
+            Self::I2S => Some(crate::gguf_ternary::GgmlTernaryKind::I2s),
+            _ => None,
         }
     }
 }
@@ -451,6 +474,20 @@ impl GgufLoader {
         Ok(Tensor::from_slice(&floats, &shape))
     }
 
+    /// Raw tensor payload starting at this tensor's aligned offset.
+    pub fn tensor_raw(&self, name: &str) -> Result<&[u8], GgufError> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| GgufError::MissingField(name.to_string()))?;
+        let tensor_data_start = (self.data_offset + info.offset) as usize;
+        if tensor_data_start > self.mmap.len() {
+            return Err(GgufError::MissingField(format!(
+                "tensor '{name}' offset out of range"
+            )));
+        }
+        Ok(&self.mmap[tensor_data_start..])
+    }
+
     pub fn tensor_infos(&self) -> &[GgufTensorInfo] {
         &self.header.tensor_infos
     }
@@ -506,6 +543,13 @@ fn dequantize_ggml(ty: GgmlType, raw: &[u8], n: usize) -> Result<Vec<f32>, GgufE
         GgmlType::Q4K => Ok(dequant_q4_k(raw, n)),
         GgmlType::Q5K => Ok(dequant_q5_k(raw, n)),
         GgmlType::Q6K => Ok(dequant_q6_k(raw, n)),
+        GgmlType::TQ1_0 => {
+            crate::gguf_ternary::dequant_tq1_0(raw, n).map_err(GgufError::MissingField)
+        }
+        GgmlType::TQ2_0 => {
+            crate::gguf_ternary::dequant_tq2_0(raw, n).map_err(GgufError::MissingField)
+        }
+        GgmlType::I2S => crate::gguf_ternary::dequant_i2_s(raw, n).map_err(GgufError::MissingField),
         other => Err(GgufError::InvalidGgmlType(other as u32)),
     }
 }
@@ -857,7 +901,10 @@ impl GgufLoader {
         let max_seq_len = get_u64("context_length").unwrap_or(2048) as usize;
         let norm_eps = get_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-5);
         let rope_theta = get_f32("rope.freq_base").unwrap_or(10000.0);
-        let tie_word_embeddings = get_bool("tie_word_embeddings").unwrap_or(false);
+        let tie_word_embeddings = get_bool("tie_word_embeddings").unwrap_or_else(|| {
+            matches!(architecture, crate::config::Architecture::BitNet)
+                && !self.has_tensor("output.weight")
+        });
 
         let vocab_size = meta
             .get("tokenizer.ggml.tokens")
@@ -866,8 +913,23 @@ impl GgufLoader {
             .unwrap_or(32000);
 
         let is_gemma2 = arch == "gemma2";
+        let is_bitnet = matches!(architecture, crate::config::Architecture::BitNet);
 
-        let activation = architecture.default_activation();
+        let activation = if is_bitnet {
+            match meta
+                .get(&format!("{prefix}hidden_activation"))
+                .or_else(|| meta.get("hidden_activation"))
+                .and_then(|v| v.as_str())
+            {
+                Some("relu2" | "relu_squared" | "squared_relu") | None => {
+                    crate::config::Activation::Relu2Gated
+                }
+                Some("silu" | "swish") => crate::config::Activation::SiluGated,
+                Some(_) => crate::config::Activation::Relu2Gated,
+            }
+        } else {
+            architecture.default_activation()
+        };
         let norm_type = if architecture.uses_rms_norm() {
             crate::config::NormType::RmsNorm
         } else {
@@ -899,7 +961,7 @@ impl GgufLoader {
             max_seq_len,
             rope_theta,
             tie_word_embeddings,
-            sub_ln: false,
+            sub_ln: is_bitnet,
             rope_scaling,
             architecture,
             activation,
@@ -1038,6 +1100,12 @@ impl GgufWeightMapper {
                         "ffn_norm.weight" => crate::loader::WeightTarget::FfnNorm { layer_idx },
                         "ffn_post_norm.weight" | "post_ffw_norm.weight" => {
                             crate::loader::WeightTarget::PostFfnNorm { layer_idx }
+                        }
+                        "attn_sub_norm.weight" => {
+                            crate::loader::WeightTarget::AttnSubNorm { layer_idx }
+                        }
+                        "ffn_sub_norm.weight" => {
+                            crate::loader::WeightTarget::FfnSubNorm { layer_idx }
                         }
                         _ => crate::loader::WeightTarget::Unknown(name.to_string()),
                     };

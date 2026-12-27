@@ -21,7 +21,7 @@ BitLLM dramatically reduces memory requirements for running large language model
 - **Tensor parallelism**: Multi-device model partitioning
 - **BPE tokenizer**: Built-in tokenization with special token support
 - **Multiple sampling strategies**: Greedy, temperature, top-k, top-p
-- **Broad model format support**: Loads safetensors (including sharded indexes), GGUF, and packed `.bittyq` v1–v3 (F32/F16/BF16/INT8/INT4 weights are converted to F32 at load time)
+- **Broad model format support**: Loads safetensors (including sharded indexes), GGUF, and packed `.bittyq` v1–v3 (F32/F16/BF16/INT8/INT4 weights are converted to F32 at load time). Native HuggingFace BitNet b1.58 packed `U8` checkpoints and GGUF `TQ1_0`/`TQ2_0`/`I2_S` tensors load directly into packed ternary weights with the checkpoint scales preserved.
 - **Hub pull + cache**: `bitllm pull <org/repo>` downloads HuggingFace models into `$BITTY_CACHE_DIR` (or `~/.cache/bitty/models`) with resume, token auth, and optional one-shot `--quantize`
 
 ## Quick Start

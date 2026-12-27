@@ -161,8 +161,11 @@ impl Attention {
             self.config.attn_logit_softcap(),
         );
 
-        let reshaped =
+        let mut reshaped =
             crate::attention::sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
+        if let Some(ref sub) = self.attn_sub_norm {
+            reshaped = sub.forward(&reshaped);
+        }
         let o = self.o_proj.forward(&reshaped);
         recorder.push(ProjectionSample {
             layer: layer_idx,

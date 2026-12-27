@@ -11,6 +11,7 @@ pub enum Architecture {
     Gemma,
     Qwen2,
     Qwen3,
+    BitNet,
     Custom(String),
 }
 
@@ -24,6 +25,7 @@ impl std::fmt::Display for Architecture {
             Architecture::Gemma => write!(f, "Gemma"),
             Architecture::Qwen2 => write!(f, "Qwen2"),
             Architecture::Qwen3 => write!(f, "Qwen3"),
+            Architecture::BitNet => write!(f, "BitNet"),
             Architecture::Custom(s) => write!(f, "{}", s),
         }
     }
@@ -44,6 +46,7 @@ impl Architecture {
                         }
                         "Qwen2ForCausalLM" | "Qwen2Model" => Architecture::Qwen2,
                         "Qwen3ForCausalLM" | "Qwen3Model" => Architecture::Qwen3,
+                        "BitNetForCausalLM" | "BitNetModel" => Architecture::BitNet,
                         other => Architecture::Custom(other.to_string()),
                     });
                 }
@@ -60,6 +63,7 @@ impl Architecture {
                 "gemma" | "gemma2" => Architecture::Gemma,
                 "qwen2" => Architecture::Qwen2,
                 "qwen3" => Architecture::Qwen3,
+                "bitnet" => Architecture::BitNet,
                 other => Architecture::Custom(other.to_string()),
             })
     }
@@ -74,6 +78,7 @@ impl Architecture {
             "gemma" | "gemma2" => Architecture::Gemma,
             "qwen2" => Architecture::Qwen2,
             "qwen3" => Architecture::Qwen3,
+            "bitnet" | "bitnet-b1.58" | "bitnet_b1_58" => Architecture::BitNet,
             other => Architecture::Custom(other.to_string()),
         }
     }
@@ -95,6 +100,7 @@ impl Architecture {
         match self {
             Architecture::Gpt2 | Architecture::Phi => Activation::Gelu,
             Architecture::Gemma => Activation::GeluGated,
+            Architecture::BitNet => Activation::Relu2Gated,
             _ => Activation::SiluGated,
         }
     }
@@ -105,12 +111,14 @@ impl Architecture {
 /// - `SiluGated`: SwiGLU `down(silu(gate) * up)` (LLaMA/Mistral/Qwen)
 /// - `GeluGated`: `down(gelu(gate) * up)` (Gemma)
 /// - `Gelu`: single-FC `down(gelu(up))` (GPT-2, Phi-1/2)
+/// - `Relu2Gated`: `down(relu(gate)^2 * up)` (BitNet b1.58 squared ReLU)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Activation {
     #[default]
     SiluGated,
     GeluGated,
     Gelu,
+    Relu2Gated,
 }
 
 impl Activation {
@@ -132,6 +140,7 @@ pub enum NormType {
 fn parse_activation(s: &str, arch: &Architecture) -> Activation {
     match s {
         "silu" | "swish" => Activation::SiluGated,
+        "relu2" | "relu_squared" | "squared_relu" => Activation::Relu2Gated,
         "gelu" => match arch {
             // Gemma config.json uses `hidden_act: "gelu_pytorch_tanh"`; a bare
             // "gelu" on a Gemma checkpoint means the gated variant.
@@ -163,12 +172,11 @@ pub struct ModelConfig {
     pub max_seq_len: usize,
     pub rope_theta: f32,
     pub tie_word_embeddings: bool,
-    /// BitNet b1.58 sub-layer normalization. When true, quantized layers keep
-    /// the usual pre-attention / pre-FFN norms and apply an extra RMSNorm
-    /// immediately before `o_proj` (`attn_sub_norm`, `hidden_size`) and
-    /// `down_proj` (`ffn_sub_norm`, `intermediate_size`). FP32 layers do not
-    /// carry these weights, so quantization initializes them to identity
-    /// (ones).
+    /// BitNet b1.58 sub-layer normalization. When true, both FP32 and
+    /// quantized layers keep the usual pre-attention / pre-FFN norms and
+    /// apply an extra RMSNorm immediately before `o_proj` (`attn_sub_norm`,
+    /// `hidden_size`) and `down_proj` (`ffn_sub_norm`, `intermediate_size`).
+    /// Missing checkpoint tensors initialize to identity (ones).
     #[serde(default)]
     pub sub_ln: bool,
     /// RoPE scaling configuration for extended context (LLaMA-2/3).
@@ -334,6 +342,7 @@ impl ModelConfig {
             Architecture::Qwen2 | Architecture::Qwen3 => "chatml",
             Architecture::Gemma => "gemma",
             Architecture::Llama | Architecture::Mistral => "llama3",
+            Architecture::BitNet => "bitnet",
             _ => "plain",
         }
     }
@@ -478,7 +487,8 @@ impl ModelConfig {
             .unwrap_or(2048);
         let rope_theta = get_f32("rope_theta").unwrap_or(10000.0);
         let tie_word_embeddings = get_bool("tie_word_embeddings").unwrap_or(false);
-        let sub_ln = get_bool("sub_ln").unwrap_or(false);
+        let architecture = Architecture::from_huggingface(&v).unwrap_or(Architecture::Llama);
+        let sub_ln = get_bool("sub_ln").unwrap_or(matches!(architecture, Architecture::BitNet));
 
         // Parse rope_scaling. HuggingFace Llama 3 uses `rope_type`; older
         // configs use `type`. Llama-3 also carries frequency-band factors.
@@ -514,8 +524,6 @@ impl ModelConfig {
                 None
             }
         });
-
-        let architecture = Architecture::from_huggingface(&v).unwrap_or(Architecture::Llama);
 
         let is_gemma2 = v.get("model_type").and_then(|m| m.as_str()) == Some("gemma2")
             || v.get("architectures")
@@ -944,5 +952,32 @@ mod tests {
         assert_eq!(rs.llama3_low_freq_factor(), 1.0);
         assert_eq!(rs.llama3_high_freq_factor(), 4.0);
         assert_eq!(rs.llama3_original_max_position_embeddings(), 8192);
+    }
+
+    #[test]
+    fn test_bitnet_hf_config_enables_sub_ln_and_relu2() {
+        let json = r#"{
+            "architectures": ["BitNetForCausalLM"],
+            "model_type": "bitnet",
+            "hidden_act": "relu2",
+            "hidden_size": 2560,
+            "intermediate_size": 6912,
+            "max_position_embeddings": 4096,
+            "num_attention_heads": 20,
+            "num_hidden_layers": 30,
+            "num_key_value_heads": 5,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "tie_word_embeddings": true,
+            "vocab_size": 128256
+        }"#;
+        let config = ModelConfig::from_huggingface_json(json).unwrap();
+        assert_eq!(config.architecture, Architecture::BitNet);
+        assert_eq!(config.activation, Activation::Relu2Gated);
+        assert!(config.sub_ln);
+        assert_eq!(config.rope_theta, 500000.0);
+        assert_eq!(config.num_kv_heads(), 5);
+        assert!(config.tie_word_embeddings);
+        assert_eq!(config.chat_template_kind(), "bitnet");
     }
 }

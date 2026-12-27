@@ -125,6 +125,8 @@ pub struct Attention {
     pub q_norm: Option<crate::layers::RmsNorm>,
     /// Gemma-style per-head K norm.
     pub k_norm: Option<crate::layers::RmsNorm>,
+    /// BitNet SubLN applied to concatenated head outputs immediately before `o_proj`.
+    pub attn_sub_norm: Option<crate::layers::RmsNorm>,
     pub config: ModelConfig,
     scores: RefCell<Vec<f32>>,
     acc: RefCell<Vec<f32>>,
@@ -160,6 +162,14 @@ impl Attention {
             o_proj,
             q_norm,
             k_norm,
+            attn_sub_norm: if config.sub_ln {
+                Some(crate::layers::RmsNorm::new(
+                    bitllm_tensor::Tensor::ones(&[config.hidden_size], bitllm_tensor::DType::F32),
+                    config.norm_eps,
+                ))
+            } else {
+                None
+            },
             config,
             scores: RefCell::new(Vec::with_capacity(max_seq_len)),
             acc: RefCell::new(Vec::with_capacity(head_dim)),
@@ -178,6 +188,7 @@ impl Attention {
             o_proj: Linear::new(self.o_proj.weight.clone(), self.o_proj.bias.clone()),
             q_norm: self.q_norm.clone(),
             k_norm: self.k_norm.clone(),
+            attn_sub_norm: self.attn_sub_norm.clone(),
             config: self.config.clone(),
             scores: RefCell::new(Vec::with_capacity(max_seq_len)),
             acc: RefCell::new(Vec::with_capacity(head_dim)),
@@ -292,7 +303,10 @@ impl Attention {
             &mut scores_buf,
             &mut acc_buf,
         );
-        let reshaped = sdp_batched_output_to_hidden(&output, batch, num_heads, head_dim);
+        let mut reshaped = sdp_batched_output_to_hidden(&output, batch, num_heads, head_dim);
+        if let Some(ref sub) = self.attn_sub_norm {
+            reshaped = sub.forward_gpu(&reshaped, gpu);
+        }
         self.o_proj.forward_gpu(&reshaped, gpu)
     }
 
@@ -458,7 +472,10 @@ impl Attention {
             ),
         };
 
-        let reshaped = sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
+        let mut reshaped = sdp_output_to_hidden(&output, seq_len, num_heads, head_dim);
+        if let Some(ref sub) = self.attn_sub_norm {
+            reshaped = sub.forward_gpu(&reshaped, gpu);
+        }
         self.o_proj.forward_gpu(&reshaped, gpu)
     }
 }

@@ -189,6 +189,25 @@ impl SafeTensorsLoader {
         bytes_to_tensor(&info.dtype, tensor_data, &info.shape)
     }
 
+    /// Raw tensor payload bytes without dtype conversion.
+    pub fn load_raw(&self, name: &str) -> Result<Vec<u8>, LoadError> {
+        let info = self
+            .header
+            .tensors
+            .get(name)
+            .ok_or_else(|| LoadError::InvalidFormat(format!("Tensor '{}' not found", name)))?;
+        let [start, end] = info.data_offsets;
+        if end > self.data.len() || start > end {
+            return Err(LoadError::OffsetOutOfBounds {
+                name: name.to_string(),
+                start,
+                end,
+                data_len: self.data.len(),
+            });
+        }
+        Ok(self.data[start..end].to_vec())
+    }
+
     pub fn load_all_tensors(&self) -> Result<HashMap<String, Tensor>, LoadError> {
         let mut tensors = HashMap::new();
         for name in self.tensor_names() {
@@ -258,6 +277,11 @@ fn bytes_to_tensor(dtype: &str, data: &[u8], shape: &[usize]) -> Result<Tensor, 
             tensor.data_mut().copy_from_slice(data);
             tensor
         }
+        "U8" | "u8" | "uint8" | "Uint8" => {
+            return Err(LoadError::UnsupportedDtype(
+                "U8 packed BitNet weights must be loaded through the native ternary path".into(),
+            ));
+        }
         _ => return Err(LoadError::UnsupportedDtype(dtype.to_string())),
     })
 }
@@ -321,6 +345,25 @@ impl MmapSafeTensors {
 
         let tensor_data = &self.mmap[self.data_start + start..self.data_start + end];
         bytes_to_tensor(&info.dtype, tensor_data, &info.shape)
+    }
+
+    pub fn load_raw(&self, name: &str) -> Result<Vec<u8>, LoadError> {
+        let info = self
+            .header
+            .tensors
+            .get(name)
+            .ok_or_else(|| LoadError::InvalidFormat(format!("Tensor '{}' not found", name)))?;
+        let [start, end] = info.data_offsets;
+        let data_len = self.mmap.len() - self.data_start;
+        if end > data_len || start > end {
+            return Err(LoadError::OffsetOutOfBounds {
+                name: name.to_string(),
+                start,
+                end,
+                data_len,
+            });
+        }
+        Ok(self.mmap[self.data_start + start..self.data_start + end].to_vec())
     }
 
     pub fn load_all_tensors(&self) -> Result<HashMap<String, Tensor>, LoadError> {
@@ -409,6 +452,18 @@ impl ShardedSafeTensorsLoader {
         self.shards[idx].load_tensor(name)
     }
 
+    pub fn tensor_info(&self, name: &str) -> Option<(&str, &[usize], [usize; 2])> {
+        let idx = *self.weight_map.get(name)?;
+        self.shards[idx].tensor_info(name)
+    }
+
+    pub fn load_raw(&self, name: &str) -> Result<Vec<u8>, LoadError> {
+        let idx = *self.weight_map.get(name).ok_or_else(|| {
+            LoadError::InvalidFormat(format!("Tensor '{}' not found in sharded index", name))
+        })?;
+        self.shards[idx].load_raw(name)
+    }
+
     pub fn metadata(&self) -> &HashMap<String, String> {
         &self.metadata
     }
@@ -467,6 +522,30 @@ impl<'a> SafeTensorsArchive<'a> {
             Self::Single(s) => s.load_tensor(name),
             Self::SingleRef(s) => s.load_tensor(name),
             Self::Sharded(s) => s.load_tensor(name),
+        }
+    }
+
+    pub fn tensor_info(&self, name: &str) -> Option<(&str, &[usize], [usize; 2])> {
+        match self {
+            Self::Single(s) => s.tensor_info(name),
+            Self::SingleRef(s) => s.tensor_info(name),
+            Self::Sharded(s) => s.tensor_info(name),
+        }
+    }
+
+    pub fn has_tensor(&self, name: &str) -> bool {
+        match self {
+            Self::Single(s) => s.has_tensor(name),
+            Self::SingleRef(s) => s.has_tensor(name),
+            Self::Sharded(s) => s.has_tensor(name),
+        }
+    }
+
+    pub fn load_raw(&self, name: &str) -> Result<Vec<u8>, LoadError> {
+        match self {
+            Self::Single(s) => s.load_raw(name),
+            Self::SingleRef(s) => s.load_raw(name),
+            Self::Sharded(s) => s.load_raw(name),
         }
     }
 
@@ -550,6 +629,12 @@ impl LlamaWeightMapper {
                 }
                 "attn_k_norm.weight" | "self_attn.k_norm.weight" => {
                     WeightTarget::AttentionKNorm { layer_idx }
+                }
+                "self_attn.attn_sub_norm.weight" | "attn_sub_norm.weight" => {
+                    WeightTarget::AttnSubNorm { layer_idx }
+                }
+                "mlp.ffn_sub_norm.weight" | "ffn_sub_norm.weight" => {
+                    WeightTarget::FfnSubNorm { layer_idx }
                 }
                 // FFN projections
                 "feed_forward.w1.weight"
@@ -711,6 +796,14 @@ pub enum WeightTarget {
     },
     /// Gemma-2 post-feedforward RMSNorm weight.
     PostFfnNorm {
+        layer_idx: usize,
+    },
+    /// BitNet attention SubLN, applied immediately before `o_proj`.
+    AttnSubNorm {
+        layer_idx: usize,
+    },
+    /// BitNet FFN SubLN, applied immediately before `down_proj`.
+    FfnSubNorm {
         layer_idx: usize,
     },
     Unknown(String),
@@ -1001,6 +1094,7 @@ pub fn map_weight_for_architecture(
         Architecture::Phi => PhiWeightMapper::map_weight(name, config),
         Architecture::Gemma => GemmaWeightMapper::map_weight(name, config),
         Architecture::Qwen2 | Architecture::Qwen3 => QwenWeightMapper::map_weight(name, config),
+        Architecture::BitNet => LlamaWeightMapper::map_weight(name, config),
         Architecture::Custom(_) => CustomWeightMapper::map_weight(name, config),
     }
 }
@@ -1045,6 +1139,10 @@ fn load_archive_weights(
     let mut lm_head_loaded = false;
 
     for name in archive.tensor_names() {
+        if name.ends_with(".weight_scale") {
+            stats.skipped.push(name.to_string());
+            continue;
+        }
         let target = map_weight_for_architecture(name, config);
         if matches!(target, WeightTarget::LmHead) {
             lm_head_loaded = true;
@@ -1287,6 +1385,30 @@ pub fn apply_weight_target(
             } else {
                 log::warn!(
                     "Post-FFN norm weight received but layer {} has no post_ffn_norm slot",
+                    layer_idx
+                );
+                return false;
+            }
+        }
+        WeightTarget::AttnSubNorm { layer_idx } => {
+            let l = layer_weight!(*layer_idx);
+            if let Some(sub) = &mut l.attention.attn_sub_norm {
+                sub.weight = tensor;
+            } else {
+                log::warn!(
+                    "Attn SubLN weight received but layer {} has no attn_sub_norm slot",
+                    layer_idx
+                );
+                return false;
+            }
+        }
+        WeightTarget::FfnSubNorm { layer_idx } => {
+            let l = layer_weight!(*layer_idx);
+            if let Some(sub) = &mut l.ffn_sub_norm {
+                sub.weight = tensor;
+            } else {
+                log::warn!(
+                    "FFN SubLN weight received but layer {} has no ffn_sub_norm slot",
                     layer_idx
                 );
                 return false;

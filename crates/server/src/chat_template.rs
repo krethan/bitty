@@ -15,6 +15,7 @@ pub enum ChatTemplateKind {
     ChatMl,
     Llama3,
     Gemma,
+    BitNet,
     Plain,
 }
 
@@ -25,9 +26,10 @@ impl ChatTemplateKind {
             "chatml" | "chat_ml" | "qwen" | "smollm" | "smollm2" => Ok(Self::ChatMl),
             "llama3" | "llama-3" | "llama" => Ok(Self::Llama3),
             "gemma" => Ok(Self::Gemma),
+            "bitnet" => Ok(Self::BitNet),
             "plain" | "none" => Ok(Self::Plain),
             other => Err(format!(
-                "unknown chat template '{other}' (expected auto|chatml|llama3|gemma|plain)"
+                "unknown chat template '{other}' (expected auto|chatml|llama3|gemma|bitnet|plain)"
             )),
         }
     }
@@ -38,6 +40,7 @@ impl ChatTemplateKind {
             Self::ChatMl => "chatml",
             Self::Llama3 => "llama3",
             Self::Gemma => "gemma",
+            Self::BitNet => "bitnet",
             Self::Plain => "plain",
         }
     }
@@ -56,10 +59,14 @@ impl ChatTemplateKind {
         if tokenizer_has(tokenizer, "<start_of_turn>") {
             return Self::Gemma;
         }
+        if matches!(architecture, Architecture::BitNet) {
+            return Self::BitNet;
+        }
         match architecture {
             Architecture::Qwen2 | Architecture::Qwen3 => Self::ChatMl,
             Architecture::Gemma => Self::Gemma,
             Architecture::Llama | Architecture::Mistral => Self::Llama3,
+            Architecture::BitNet => Self::BitNet,
             _ => Self::Plain,
         }
     }
@@ -77,6 +84,7 @@ pub fn format_chat(messages: &[ChatMessage], kind: ChatTemplateKind) -> String {
         ChatTemplateKind::ChatMl | ChatTemplateKind::Auto => format_chatml(messages),
         ChatTemplateKind::Llama3 => format_llama3(messages),
         ChatTemplateKind::Gemma => format_gemma(messages),
+        ChatTemplateKind::BitNet => format_bitnet(messages),
         ChatTemplateKind::Plain => format_plain(messages),
     }
 }
@@ -147,6 +155,27 @@ fn format_gemma(messages: &[ChatMessage]) -> String {
         out.push_str("<end_of_turn>\n");
     }
     out.push_str("<start_of_turn>model\n");
+    out
+}
+
+fn format_bitnet(messages: &[ChatMessage]) -> String {
+    // Matches microsoft/BitNet-b1.58-2B-4T tokenizer_config.json:
+    // `{Role}: {content}<|eot_id|>` then `Assistant: ` for generation.
+    let mut out = String::new();
+    for msg in messages {
+        let role = {
+            let mut chars = msg.role.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        };
+        out.push_str(&role);
+        out.push_str(": ");
+        out.push_str(msg.content.trim());
+        out.push_str("<|eot_id|>");
+    }
+    out.push_str("Assistant: ");
     out
 }
 

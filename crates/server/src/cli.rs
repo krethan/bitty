@@ -268,6 +268,16 @@ pub enum Commands {
         #[arg(short, long)]
         output: String,
     },
+    /// Convert a checkpoint to packed `.bittyq`. Already-ternary HuggingFace
+    /// BitNet and GGUF `TQ1_0`/`TQ2_0`/`I2_S` weights are preserved exactly.
+    Convert {
+        #[command(flatten)]
+        source: ModelSourceArgs,
+
+        /// Output packed checkpoint path (default extension `.bittyq`).
+        #[arg(short, long)]
+        output: String,
+    },
     /// Generate tokens from a packed checkpoint or a freshly quantized model.
     Generate {
         #[command(flatten)]
@@ -527,24 +537,20 @@ pub async fn run() -> anyhow::Result<()> {
                 .await?;
             log::info!("BitLLM server stopped");
         }
-        Commands::Quantize { source, output } => {
+        Commands::Quantize { source, output } | Commands::Convert { source, output } => {
+            let already_packed = source.model.as_deref().is_some_and(|p| {
+                bitllm_runtime::is_packed_quantized_checkpoint(std::path::Path::new(p))
+                    .unwrap_or(false)
+            });
             anyhow::ensure!(
-                source.quantize.is_some()
-                    || source
-                        .model
-                        .as_deref()
-                        .map(|p| {
-                            bitllm_runtime::is_packed_quantized_checkpoint(std::path::Path::new(p))
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false),
-                "quantize requires --quantize ternary|q4|binary (or an already packed --model)"
+                source.quantize.is_some() || already_packed || source.model.is_some() || source.gguf.is_some() || source.safetensors.is_some(),
+                "quantize/convert requires --quantize ternary|q4|binary, an already packed --model, or a BitNet/GGUF ternary checkpoint"
             );
             let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
             let mut loaded = load_model(&opts)?;
             anyhow::ensure!(
                 loaded.model.is_quantized(),
-                "quantize did not produce packed layers"
+                "quantize/convert did not produce packed layers (pass --quantize ternary|q4|binary for FP32 checkpoints)"
             );
             apply_embed_compression(&mut loaded.model, &opts)?;
             loaded
@@ -1049,6 +1055,12 @@ fn print_inspect(path: &str, config_json: Option<&str>) -> anyhow::Result<()> {
         cfg.post_attn_norm,
         cfg.post_ffn_norm,
         cfg.one_centered_norm
+    );
+    println!(
+        "bitnet: sub_ln={} activation={:?} native_ternary={}",
+        cfg.sub_ln,
+        cfg.activation,
+        loaded.model.is_quantized()
     );
     println!(
         "quantization: scheme={} embed_dtype={} lm_head_dtype={}",

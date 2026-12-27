@@ -3,7 +3,8 @@
 use anyhow::Context;
 use bitllm_runtime::model::Model;
 use bitllm_runtime::{
-    apply_deploy_quantization, is_gguf_file, is_packed_quantized_checkpoint,
+    apply_deploy_quantization, archive_has_hf_packed_bitnet, gguf_has_native_ternary, is_gguf_file,
+    is_packed_quantized_checkpoint, load_gguf_native_ternary, load_hf_bitnet_native,
     load_safetensors_archive_weights, EmbedDType, ModelConfig, QuantLoadSpec, SafeTensorsArchive,
 };
 use std::path::Path;
@@ -102,6 +103,15 @@ pub struct LoadedModel {
 
 fn finish_load(mut model: Model, opts: &ModelLoadOptions) -> anyhow::Result<Model> {
     let spec = opts.quant_spec()?;
+    if model.is_quantized() {
+        if spec.is_some() {
+            log::info!(
+                "Checkpoint already contains native ternary weights; skipping --quantize requantization"
+            );
+        }
+        apply_embed_compression(&mut model, opts)?;
+        return Ok(model);
+    }
     apply_deploy_quantization(
         &mut model,
         spec.as_ref(),
@@ -388,8 +398,14 @@ fn load_gguf_model(gguf_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<L
         model_config.hidden_size,
         model_config.num_heads
     );
-    let mut model = Model::new(model_config.clone());
-    load_gguf_weights(&mut model, &loader, opts.device, &model_config);
+    let model = if gguf_has_native_ternary(&loader) {
+        log::info!("Loading GGUF native ternary tensors (TQ1_0/TQ2_0/I2_S) without requantization");
+        load_gguf_native_ternary(&loader, &model_config).map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        let mut model = Model::new(model_config.clone());
+        load_gguf_weights(&mut model, &loader, opts.device, &model_config);
+        model
+    };
     let model = finish_load(model, opts)?;
     Ok(LoadedModel {
         model,
@@ -446,18 +462,24 @@ fn load_safetensors_model(st_path: &str, opts: &ModelLoadOptions) -> anyhow::Res
         }
     );
 
-    let mut model = Model::new(model_config.clone());
-    // Load FP32 first so latent restore and scheme-specific QuantConfig
-    // both see the original projections. Quantization happens in finish_load.
-    let stats = load_safetensors_archive_weights(&mut model, &archive, &model_config, None);
-    log::info!(
-        "Loaded {} tensors, skipped {}",
-        stats.loaded,
-        stats.skipped.len()
-    );
-    if !stats.skipped.is_empty() {
-        log::debug!("Skipped tensors: {:?}", stats.skipped);
-    }
+    let model = if archive_has_hf_packed_bitnet(&archive) {
+        log::info!("Loading HuggingFace BitNet packed U8 ternary weights without requantization");
+        load_hf_bitnet_native(&archive, &model_config).map_err(|e| anyhow::anyhow!(e))?
+    } else {
+        let mut model = Model::new(model_config.clone());
+        // Load FP32 first so latent restore and scheme-specific QuantConfig
+        // both see the original projections. Quantization happens in finish_load.
+        let stats = load_safetensors_archive_weights(&mut model, &archive, &model_config, None);
+        log::info!(
+            "Loaded {} tensors, skipped {}",
+            stats.loaded,
+            stats.skipped.len()
+        );
+        if !stats.skipped.is_empty() {
+            log::debug!("Skipped tensors: {:?}", stats.skipped);
+        }
+        model
+    };
     let model = finish_load(model, opts)?;
     let kind = if archive.is_sharded() {
         "safetensors-sharded"

@@ -6,12 +6,15 @@ pub mod config;
 pub mod continuous;
 pub mod embed_quant;
 pub mod gguf;
+pub mod gguf_ternary;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod hf_bitnet;
 pub mod kv_cache;
 pub mod layers;
 pub mod loader;
 pub mod model;
+pub mod native_ternary;
 pub mod prefix_cache;
 pub mod quant;
 pub mod record;
@@ -68,6 +71,10 @@ pub use loader::{
     SafeTensorsArchive, SafeTensorsLoader, ShardedSafeTensorsLoader, WeightMapper, WeightTarget,
 };
 pub use model::Model;
+pub use native_ternary::{
+    archive_has_hf_packed_bitnet, gguf_has_native_ternary, load_gguf_native_ternary,
+    load_hf_bitnet_fp32, load_hf_bitnet_native,
+};
 pub use prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheStats};
 pub use quant::{apply_deploy_quantization, QuantLoadSpec, LATENT_MAGIC};
 pub use sampler::{Sampler, SamplingStrategy};
