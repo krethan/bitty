@@ -229,6 +229,34 @@ pub struct CompressedMatrix {
 }
 
 impl CompressedMatrix {
+    /// Convert a BF16 `[rows, cols]` payload directly to F16, skipping the
+    /// FP32 expansion used by the generic SafeTensors loader.
+    pub fn from_bf16_bytes(data: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(data.len(), rows * cols * 2);
+        let f16 = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let bf = u16::from_le_bytes(*c);
+                f32_to_f16_bits(f32::from_bits((bf as u32) << 16))
+            })
+            .collect();
+        Self::from_f16_bits(f16, rows, cols)
+    }
+
+    /// Convert an IEEE F16 `[rows, cols]` payload, copying the bits as-is.
+    pub fn from_f16_bytes(data: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(data.len(), rows * cols * 2);
+        let f16 = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        Self::from_f16_bits(f16, rows, cols)
+    }
+
     /// Quantize an FP32 `[rows, cols]` table into F16 or Q8.
     pub fn from_f32(data: &[f32], rows: usize, cols: usize, dtype: EmbedDType) -> Self {
         assert_eq!(data.len(), rows * cols);

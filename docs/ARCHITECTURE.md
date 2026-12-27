@@ -120,7 +120,9 @@ Kernels operate on the packed bytes directly:
   when `dotprod` is present and `vmull_s8`+`vpaddlq_s16` otherwise.
   Dispatch: `AVX-512 VNNI → AVX-512BW → AVX2 → scalar` on x86_64 and
   `NEON dotprod → NEON → scalar` on aarch64. `BITTY_ACT_QUANT=fp32` keeps the
-  exact f32-activation kernels.
+  exact f32-activation kernels. Default `auto` is hybrid: INT8 integer SIMD
+  for single-token decode (`m = 1`) and FP32 panel kernels for prefill and
+  multi-token batches. `--act-quant auto|int8|fp32` overrides the env var.
 - **Ternary / binary scalar**: for each group of 4 ternary weights (one packed
   byte) a 256-entry LUT maps the raw byte to the partial dot product with the
   matching input quad. The int8-activation path uses the same LUT with i32

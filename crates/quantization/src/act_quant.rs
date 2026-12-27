@@ -10,10 +10,31 @@
 //! so the zero-point correction is a single subtract per output column.
 //!
 //! Environment:
-//! - `BITTY_ACT_QUANT=fp32|int8|auto` (default `auto`: honor the layer `a8`
-//!   flag, which itself defaults to int8).
+//! - `BITTY_ACT_QUANT=fp32|int8|auto` (default `auto`: hybrid dispatch —
+//!   INT8 integer SIMD for single-token decode, FP32 panel kernels for
+//!   prefill and multi-token batches).
+//! - `BITTY_ACT_QUANT_MAX_M` optional auto-mode token cutoff (default `1`).
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
+
+/// Auto mode uses INT8 kernels when the matmul row count `m` is at most this
+/// value. Measured on AVX-512 VNNI: INT8 wins single-token decode on
+/// `BitNet-b1.58-2B-4T`; FP32 panel kernels win prefill (`m ≥ 16`) and
+/// SmolLM2 batch-4.
+pub const AUTO_INT8_MAX_M: usize = 1;
+
+const MODE_UNSET: u8 = 255;
+const MODE_FP32: u8 = 0;
+const MODE_INT8: u8 = 1;
+const MODE_AUTO: u8 = 2;
+
+static MODE_OVERRIDE: AtomicU8 = AtomicU8::new(MODE_UNSET);
+
+thread_local! {
+    static MODE_TLS: Cell<Option<ActQuantMode>> = const { Cell::new(None) };
+}
 
 /// How activations are scaled before the integer kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +115,34 @@ impl ActQuantMode {
             Self::Auto => "auto",
         }
     }
+
+    /// Parse a CLI / env value (`fp32`, `int8`, or `auto`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "hybrid" => Ok(Self::Auto),
+            "fp32" | "f32" | "float" => Ok(Self::Fp32),
+            "int8" | "i8" | "a8" => Ok(Self::Int8),
+            other => Err(format!(
+                "unknown act-quant '{other}' (expected auto, int8, or fp32)"
+            )),
+        }
+    }
+
+    fn to_code(self) -> u8 {
+        match self {
+            Self::Fp32 => MODE_FP32,
+            Self::Int8 => MODE_INT8,
+            Self::Auto => MODE_AUTO,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            MODE_FP32 => Self::Fp32,
+            MODE_INT8 => Self::Int8,
+            _ => Self::Auto,
+        }
+    }
 }
 
 fn requested_act_quant_env() -> ActQuantMode {
@@ -102,13 +151,11 @@ fn requested_act_quant_env() -> ActQuantMode {
         let Ok(raw) = std::env::var("BITTY_ACT_QUANT") else {
             return ActQuantMode::Auto;
         };
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => ActQuantMode::Auto,
-            "fp32" | "f32" | "float" => ActQuantMode::Fp32,
-            "int8" | "i8" | "a8" => ActQuantMode::Int8,
-            other => {
+        match ActQuantMode::parse(&raw) {
+            Ok(mode) => mode,
+            Err(_) => {
                 log::warn!(
-                    "unknown BITTY_ACT_QUANT={other:?}; falling back to auto \
+                    "unknown BITTY_ACT_QUANT={raw:?}; falling back to auto \
                      (expected fp32|int8|auto)"
                 );
                 ActQuantMode::Auto
@@ -117,32 +164,81 @@ fn requested_act_quant_env() -> ActQuantMode {
     })
 }
 
+/// Override the process-wide activation mode (CLI `--act-quant`).
+///
+/// Takes precedence over `BITTY_ACT_QUANT`. Call once at startup before
+/// inference; later calls replace the previous override.
+pub fn set_act_quant_mode(mode: ActQuantMode) {
+    MODE_OVERRIDE.store(mode.to_code(), Ordering::Relaxed);
+}
+
 /// Selected activation quantization mode (`fp32`, `int8`, or `auto`).
 #[inline]
 pub fn act_quant_mode() -> ActQuantMode {
+    if let Some(mode) = MODE_TLS.with(|c| c.get()) {
+        return mode;
+    }
+    let over = MODE_OVERRIDE.load(Ordering::Relaxed);
+    if over != MODE_UNSET {
+        return ActQuantMode::from_code(over);
+    }
     requested_act_quant_env()
 }
 
-/// Name of the active activation path for a layer whose `a8` flag is `layer_a8`.
+/// Run `f` with a thread-local activation-mode override, then restore.
+pub fn with_act_quant_mode<R>(mode: ActQuantMode, f: impl FnOnce() -> R) -> R {
+    let prev = MODE_TLS.with(|c| c.replace(Some(mode)));
+    let out = f();
+    MODE_TLS.with(|c| c.set(prev));
+    out
+}
+
+/// Auto-mode INT8 cutoff: INT8 when `m <=` this value.
+pub fn auto_int8_max_m() -> usize {
+    static MAX_M: OnceLock<usize> = OnceLock::new();
+    *MAX_M.get_or_init(|| match std::env::var("BITTY_ACT_QUANT_MAX_M") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(AUTO_INT8_MAX_M)
+            .max(1),
+        Err(_) => AUTO_INT8_MAX_M,
+    })
+}
+
+/// Name of the configured activation mode (`auto`, `int8`, or `fp32`).
 #[inline]
 pub fn act_quant_name(layer_a8: bool) -> &'static str {
-    if use_int8_activations(layer_a8) {
-        "int8"
-    } else {
-        "fp32"
+    match act_quant_mode() {
+        ActQuantMode::Auto if layer_a8 => "auto",
+        ActQuantMode::Auto => "fp32",
+        ActQuantMode::Int8 => "int8",
+        ActQuantMode::Fp32 => "fp32",
     }
 }
 
-/// Whether the integer activation path should run.
-///
-/// `BITTY_ACT_QUANT=fp32` forces the exact f32 kernels. `int8` forces A8.
-/// `auto` (default) honors the layer flag, which defaults to int8.
+/// Whether the integer activation path should run for a single-token (`m = 1`)
+/// matmul. Prefer [`use_int8_activations_for`] at kernel dispatch sites.
 #[inline]
 pub fn use_int8_activations(layer_a8: bool) -> bool {
+    use_int8_activations_for(layer_a8, 1)
+}
+
+/// Whether the integer activation path should run for `m` activation rows.
+///
+/// `BITTY_ACT_QUANT=fp32` forces the exact f32 kernels. `int8` forces A8.
+/// `auto` (default) uses INT8 when `layer_a8` is set and `m` is at most
+/// [`auto_int8_max_m`] (single-token decode by default), and FP32 panel
+/// kernels otherwise.
+#[inline]
+pub fn use_int8_activations_for(layer_a8: bool, m: usize) -> bool {
+    if !layer_a8 && act_quant_mode() != ActQuantMode::Int8 {
+        return false;
+    }
     match act_quant_mode() {
         ActQuantMode::Fp32 => false,
         ActQuantMode::Int8 => true,
-        ActQuantMode::Auto => layer_a8,
+        ActQuantMode::Auto => layer_a8 && m <= auto_int8_max_m(),
     }
 }
 
@@ -676,5 +772,27 @@ mod tests {
         let q = quantize_activations(&row, 1, 4, 0, ActQuantGranularity::PerToken);
         assert_eq!(q.q[0], 127);
         assert_eq!(q.q[1], -127);
+    }
+
+    #[test]
+    fn hybrid_auto_dispatches_decode_to_int8_and_prefill_to_fp32() {
+        with_act_quant_mode(ActQuantMode::Auto, || {
+            assert!(use_int8_activations_for(true, 1));
+            assert!(!use_int8_activations_for(true, 2));
+            assert!(!use_int8_activations_for(true, 16));
+            assert!(!use_int8_activations_for(false, 1));
+        });
+        with_act_quant_mode(ActQuantMode::Int8, || {
+            assert!(use_int8_activations_for(true, 1));
+            assert!(use_int8_activations_for(true, 16));
+            assert!(use_int8_activations_for(false, 4));
+        });
+        with_act_quant_mode(ActQuantMode::Fp32, || {
+            assert!(!use_int8_activations_for(true, 1));
+            assert!(!use_int8_activations_for(true, 16));
+        });
+        assert_eq!(ActQuantMode::parse("hybrid").unwrap(), ActQuantMode::Auto);
+        assert_eq!(ActQuantMode::parse("fp32").unwrap(), ActQuantMode::Fp32);
+        assert_eq!(ActQuantMode::parse("int8").unwrap(), ActQuantMode::Int8);
     }
 }

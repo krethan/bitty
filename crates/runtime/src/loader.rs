@@ -476,6 +476,7 @@ impl ShardedSafeTensorsLoader {
 /// Single-file or sharded HuggingFace SafeTensors archive.
 pub enum SafeTensorsArchive<'a> {
     Single(SafeTensorsLoader),
+    SingleMmap(MmapSafeTensors),
     SingleRef(&'a SafeTensorsLoader),
     Sharded(ShardedSafeTensorsLoader),
 }
@@ -490,7 +491,7 @@ impl SafeTensorsArchive<'static> {
             }
             let single = path.join("model.safetensors");
             if single.exists() {
-                return Ok(Self::Single(SafeTensorsLoader::load(single)?));
+                return Ok(Self::SingleMmap(SafeTensorsLoader::load_mmap(single)?));
             }
             return Err(LoadError::InvalidFormat(format!(
                 "directory {} has neither model.safetensors nor model.safetensors.index.json",
@@ -504,7 +505,7 @@ impl SafeTensorsArchive<'static> {
         {
             return Ok(Self::Sharded(ShardedSafeTensorsLoader::load_index(path)?));
         }
-        Ok(Self::Single(SafeTensorsLoader::load(path)?))
+        Ok(Self::SingleMmap(SafeTensorsLoader::load_mmap(path)?))
     }
 }
 
@@ -512,6 +513,7 @@ impl<'a> SafeTensorsArchive<'a> {
     pub fn tensor_names(&self) -> Vec<&str> {
         match self {
             Self::Single(s) => s.tensor_names(),
+            Self::SingleMmap(s) => s.tensor_names(),
             Self::SingleRef(s) => s.tensor_names(),
             Self::Sharded(s) => s.tensor_names(),
         }
@@ -520,6 +522,7 @@ impl<'a> SafeTensorsArchive<'a> {
     pub fn load_tensor(&self, name: &str) -> Result<Tensor, LoadError> {
         match self {
             Self::Single(s) => s.load_tensor(name),
+            Self::SingleMmap(s) => s.load_tensor(name),
             Self::SingleRef(s) => s.load_tensor(name),
             Self::Sharded(s) => s.load_tensor(name),
         }
@@ -528,6 +531,7 @@ impl<'a> SafeTensorsArchive<'a> {
     pub fn tensor_info(&self, name: &str) -> Option<(&str, &[usize], [usize; 2])> {
         match self {
             Self::Single(s) => s.tensor_info(name),
+            Self::SingleMmap(s) => s.tensor_info(name),
             Self::SingleRef(s) => s.tensor_info(name),
             Self::Sharded(s) => s.tensor_info(name),
         }
@@ -536,6 +540,7 @@ impl<'a> SafeTensorsArchive<'a> {
     pub fn has_tensor(&self, name: &str) -> bool {
         match self {
             Self::Single(s) => s.has_tensor(name),
+            Self::SingleMmap(s) => s.has_tensor(name),
             Self::SingleRef(s) => s.has_tensor(name),
             Self::Sharded(s) => s.has_tensor(name),
         }
@@ -544,6 +549,7 @@ impl<'a> SafeTensorsArchive<'a> {
     pub fn load_raw(&self, name: &str) -> Result<Vec<u8>, LoadError> {
         match self {
             Self::Single(s) => s.load_raw(name),
+            Self::SingleMmap(s) => s.load_raw(name),
             Self::SingleRef(s) => s.load_raw(name),
             Self::Sharded(s) => s.load_raw(name),
         }
@@ -552,6 +558,7 @@ impl<'a> SafeTensorsArchive<'a> {
     pub fn metadata(&self) -> &HashMap<String, String> {
         match self {
             Self::Single(s) => s.metadata(),
+            Self::SingleMmap(s) => s.metadata(),
             Self::SingleRef(s) => s.metadata(),
             Self::Sharded(s) => s.metadata(),
         }

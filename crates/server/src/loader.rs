@@ -151,21 +151,46 @@ fn finish_load(mut model: Model, opts: &ModelLoadOptions) -> anyhow::Result<Mode
     Ok(model)
 }
 
+/// FP32 embedding tables at least this large are stored as F16 by default.
+pub const AUTO_COMPACT_EMBED_BYTES: usize = 32 * 1024 * 1024;
+
+fn embed_dtype_is_auto(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), None | Some("") | Some("auto"))
+}
+
 fn parse_embed_dtypes(opts: &ModelLoadOptions) -> anyhow::Result<(EmbedDType, EmbedDType)> {
     let embed = match opts.embed_dtype.as_deref() {
-        None | Some("") => EmbedDType::Fp32,
+        None | Some("") | Some("auto") => EmbedDType::Fp32,
         Some(s) => EmbedDType::parse(s).map_err(|e| anyhow::anyhow!(e))?,
     };
     let head = match opts.lm_head_dtype.as_deref() {
-        None | Some("") => embed,
+        None | Some("") | Some("auto") => embed,
         Some(s) => EmbedDType::parse(s).map_err(|e| anyhow::anyhow!(e))?,
     };
     Ok((embed, head))
 }
 
 /// Compress FP32 embeddings / `lm_head` after quantization or when rewriting a
-/// packed checkpoint. No-ops when both dtypes are FP32.
+/// packed checkpoint. `auto` (the default) stores tables of at least 32 MiB as
+/// F16 and leaves smaller tables in FP32. Explicit `fp32` keeps the exact path.
 pub fn apply_embed_compression(model: &mut Model, opts: &ModelLoadOptions) -> anyhow::Result<()> {
+    if embed_dtype_is_auto(opts.embed_dtype.as_deref())
+        && embed_dtype_is_auto(opts.lm_head_dtype.as_deref())
+    {
+        if model.is_quantized() {
+            model
+                .compact_large_embeddings(AUTO_COMPACT_EMBED_BYTES)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if model.embed_dtype() != EmbedDType::Fp32 {
+                log::info!(
+                    "Compacted token embeddings as {} and lm_head as {}",
+                    model.embed_dtype().as_str(),
+                    model.lm_head_dtype().as_str()
+                );
+            }
+        }
+        return Ok(());
+    }
     let (embed, head) = parse_embed_dtypes(opts)?;
     if embed == EmbedDType::Fp32 && head == EmbedDType::Fp32 {
         return Ok(());
@@ -335,6 +360,8 @@ fn load_packed_model(path: &str, opts: &ModelLoadOptions) -> anyhow::Result<Load
             .map(|l| l.attention.q_proj.a8)
             .unwrap_or(false)
     );
+    let mut model = model;
+    apply_embed_compression(&mut model, opts)?;
     Ok(LoadedModel {
         model,
         name: "bitllm-model".to_string(),

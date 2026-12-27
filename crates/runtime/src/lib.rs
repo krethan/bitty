@@ -47,7 +47,8 @@ impl GpuContext {
 pub use attention::{attention_avx2_enabled, KvCacheDType};
 pub use bitlinear::BitLinear;
 pub use bitllm_quantization::{
-    act_quant_mode, act_quant_name, simd_backend, simd_backend_name, QuantConfig, QuantScheme,
+    act_quant_mode, act_quant_name, set_act_quant_mode, simd_backend, simd_backend_name,
+    use_int8_activations_for, with_act_quant_mode, ActQuantMode, QuantConfig, QuantScheme,
     ScaleMode, SimdBackend,
 };
 pub use bittransformer::{BitAttention, BitTransformerLayer};

@@ -188,8 +188,7 @@ pub fn hf_packed_to_quantized(
     let packed_rows = packed_shape[0];
     let k = packed_shape[1];
     let n = packed_rows * HF_BITNET_VALUES_PER_BYTE;
-    let ternary = hf_unpack_ternary(packed, packed_rows, k)?;
-    let data = pack_native_ternary(&ternary, n, k);
+    let data = hf_packed_to_native(packed, packed_rows, k)?;
     Ok(QuantizedTensor {
         data: data.into(),
         shape: vec![n, k],
@@ -197,6 +196,44 @@ pub fn hf_packed_to_quantized(
         config: native_bitnet_quant_config(0),
         outliers: None,
     })
+}
+
+/// Remap HuggingFace `[out/4, in]` packed bytes directly into bitty's
+/// chunk-major native layout without materializing an `i8` unpack buffer.
+pub fn hf_packed_to_native(
+    packed: &[u8],
+    packed_rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>, String> {
+    let expected = packed_rows
+        .checked_mul(cols)
+        .ok_or_else(|| "packed BitNet shape overflow".to_string())?;
+    if packed.len() < expected {
+        return Err(format!(
+            "packed BitNet tensor truncated: got {} bytes, need {expected}",
+            packed.len()
+        ));
+    }
+    let n = packed_rows * HF_BITNET_VALUES_PER_BYTE;
+    let k_quads = cols.div_ceil(4);
+    let mut data = vec![0u8; n * k_quads];
+    for r in 0..packed_rows {
+        for c in 0..cols {
+            let vals = hf_unpack_byte(packed[r * cols + c]);
+            let q = c / 4;
+            let pos = c % 4;
+            for (i, &v) in vals.iter().enumerate() {
+                let j = r + i * packed_rows;
+                let byte_idx = q * n + j;
+                match v {
+                    0 => data[byte_idx] |= 1 << (2 * pos + 1),
+                    1 => data[byte_idx] |= 1 << (2 * pos),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(data)
 }
 
 /// Reconstruct an FP32 weight matrix from HuggingFace packed ternary + scale.

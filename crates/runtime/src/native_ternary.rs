@@ -4,10 +4,11 @@
 use crate::bitlinear::BitLinear;
 use crate::bittransformer::{BitAttention, BitTransformerLayer};
 use crate::config::ModelConfig;
+use crate::embed_quant::CompressedMatrix;
 use crate::gguf::{to_torch_layout, GgufLoader, GgufWeightMapper};
 use crate::gguf_ternary::{i2s_to_quantized, tq_to_quantized, GgmlTernaryKind};
 use crate::hf_bitnet::{hf_packed_to_f32, hf_packed_to_quantized, is_hf_packed_dtype};
-use crate::layers::{Linear, RmsNorm};
+use crate::layers::{Embedding, Linear, RmsNorm};
 use crate::loader::{
     apply_weight_target, map_weight_for_architecture, SafeTensorsArchive, WeightTarget,
 };
@@ -184,6 +185,12 @@ pub fn load_hf_bitnet_native(
             continue;
         }
 
+        if matches!(target, WeightTarget::Embedding)
+            && try_load_compact_embedding_hf(archive, name, dtype, shape, config, &mut model)?
+        {
+            continue;
+        }
+
         let tensor = archive.load_tensor(name).map_err(|e| e.to_string())?;
         assign_unquantized(&mut model, &mut layers, &target, tensor, config)?;
     }
@@ -287,6 +294,18 @@ pub fn load_gguf_native_ternary(
         }
         let tensor = loader.load_tensor(name).map_err(|e| e.to_string())?;
         let tensor = to_torch_layout(tensor);
+        if matches!(target, WeightTarget::Embedding)
+            && tensor.num_elements().saturating_mul(4) >= 32 * 1024 * 1024
+        {
+            let table = CompressedMatrix::from_f32(
+                tensor.as_f32_slice(),
+                config.vocab_size,
+                config.hidden_size,
+                crate::embed_quant::EmbedDType::F16,
+            );
+            model.embedding = Embedding::from_compressed(std::sync::Arc::new(table));
+            continue;
+        }
         assign_unquantized(&mut model, &mut layers, &target, tensor, config)?;
     }
 
@@ -301,6 +320,35 @@ pub fn load_gguf_native_ternary(
         model.tie_embeddings();
     }
     Ok(model)
+}
+
+fn try_load_compact_embedding_hf(
+    archive: &SafeTensorsArchive<'_>,
+    name: &str,
+    dtype: &str,
+    shape: &[usize],
+    config: &ModelConfig,
+    model: &mut Model,
+) -> Result<bool, String> {
+    if shape != [config.vocab_size, config.hidden_size] {
+        return Ok(false);
+    }
+    let elems = config.vocab_size.saturating_mul(config.hidden_size);
+    if elems.saturating_mul(4) < 32 * 1024 * 1024 {
+        return Ok(false);
+    }
+    let raw = archive.load_raw(name).map_err(|e| e.to_string())?;
+    let table = match dtype {
+        "BF16" | "bfloat16" | "BFloat16" => {
+            CompressedMatrix::from_bf16_bytes(&raw, config.vocab_size, config.hidden_size)
+        }
+        "F16" | "float16" | "Float16" | "half" => {
+            CompressedMatrix::from_f16_bytes(&raw, config.vocab_size, config.hidden_size)
+        }
+        _ => return Ok(false),
+    };
+    model.embedding = Embedding::from_compressed(std::sync::Arc::new(table));
+    Ok(true)
 }
 
 fn assign_bitlinear(

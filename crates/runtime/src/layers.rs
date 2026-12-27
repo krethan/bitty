@@ -52,13 +52,19 @@ impl Linear {
     }
 
     fn forward_cpu(&self, input: &Tensor) -> Tensor {
+        self.forward_with_weight(input, &self.weight)
+    }
+
+    /// FP32 projection against an arbitrary `[n, k]` weight table. Used when a
+    /// tied `lm_head` shares the token embedding matrix instead of cloning it.
+    pub fn forward_with_weight(&self, input: &Tensor, weight: &Tensor) -> Tensor {
         let m = input.shape()[0];
         let k = input.shape()[1];
-        let n = self.weight.shape()[0];
+        let n = weight.shape()[0];
         let mut result = Tensor::zeros(&[m, n], DType::F32);
         {
             let a = input.as_f32_slice();
-            let b = self.weight.as_f32_slice();
+            let b = weight.as_f32_slice();
             let out = result.as_f32_slice_mut();
             bitllm_tensor::simd::f32_matmul(a, b, out, m, k, n);
         }
