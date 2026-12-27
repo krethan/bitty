@@ -192,7 +192,15 @@ ternary|q4|binary`, `--quant-group-size`, `--quant-bitnet`,
 `--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`,
 `--kv-cache fp32|q8`, `--kv-q8`, `--embed-dtype fp32|f16|q8`,
 `--lm-head-dtype fp32|f16|q8`, `--no-mmap`, `--prefix-cache-mb`,
-`--no-prefix-cache`.
+`--no-prefix-cache`, `--max-batch-size`, `--chat-template auto|chatml|llama3|gemma|plain`,
+`--draft-model`, `--speculative-ngram`, `--speculative-tokens`.
+
+Continuous batching: `serve` admits queued requests into free KV slots up to
+`--max-batch-size` (default 8), prefills with the prefix cache, and steps
+every active sequence in one batched decode iteration. Finished, cancelled,
+or disconnected requests free their slots immediately. Speculative decoding
+runs when a drafter is configured and a single request is active; concurrent
+batches fall back to regular batched decode.
 
 Sampling: greedy, temperature, top-k, top-p.
 
@@ -236,10 +244,10 @@ is behind the runtime `gpu` feature.
 
 Axum HTTP server and `bitllm` CLI:
 
-- `POST /v1/chat/completions`
-- `POST /v1/completions`
+- `POST /v1/chat/completions` (JSON or SSE `stream: true`)
+- `POST /v1/completions` (JSON or SSE `stream: true`)
 - `GET /v1/models`
-- `GET /health`
+- `GET /health` (prefix-cache, continuous-batching, and speculative stats)
 
 ## Data Flow
 

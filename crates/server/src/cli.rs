@@ -1,10 +1,11 @@
 use clap::{Args, Parser, Subcommand};
 use std::sync::Arc;
 
+use crate::chat_template::ChatTemplateKind;
 use crate::loader::{apply_embed_compression, load_model, ModelLoadOptions};
 use crate::metrics::Metrics;
 use crate::server::{create_router, AppState};
-use crate::worker::{InferenceWorker, DEFAULT_QUEUE_CAPACITY};
+use crate::worker::{InferenceWorker, DEFAULT_MAX_BATCH_SIZE, DEFAULT_QUEUE_CAPACITY};
 use bitllm_runtime::{
     DrafterKind, Model, ModelConfig, Sampler, SpeculativeConfig, SpeculativeDecoder,
     DEFAULT_NGRAM_SIZE, DEFAULT_SPECULATIVE_TOKENS,
@@ -242,6 +243,14 @@ pub enum Commands {
         #[arg(long, default_value_t = 256)]
         prefix_cache_mb: usize,
 
+        /// Maximum concurrent decode sequences in the continuous batch.
+        #[arg(long, default_value_t = DEFAULT_MAX_BATCH_SIZE)]
+        max_batch_size: usize,
+
+        /// Chat prompt template: `auto`, `chatml`, `llama3`, `gemma`, or `plain`.
+        #[arg(long, default_value = "auto")]
+        chat_template: String,
+
         #[command(flatten)]
         speculative: SpeculativeArgs,
     },
@@ -313,11 +322,14 @@ pub async fn run() -> anyhow::Result<()> {
             queue_depth,
             no_prefix_cache,
             prefix_cache_mb,
+            max_batch_size,
+            chat_template,
             speculative,
         } => {
             let device = resolve_device(gpu);
             let opts = source.to_load_options(device);
             let loaded = load_model(&opts)?;
+            let architecture = loaded.model.config.architecture.clone();
             let model_name_resolved = model_name.unwrap_or(loaded.name);
             let source_label = loaded.source;
             let spec = speculative.resolve()?;
@@ -340,6 +352,10 @@ pub async fn run() -> anyhow::Result<()> {
             };
 
             let tok = load_tokenizer(tokenizer.as_deref())?;
+            let template = ChatTemplateKind::parse(&chat_template)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .resolve(&tok, &architecture);
+            log::info!("Chat template: {}", template.as_str());
 
             let metrics = Arc::new(Metrics::new());
             let prefix = if no_prefix_cache {
@@ -349,18 +365,24 @@ pub async fn run() -> anyhow::Result<()> {
                     prefix_cache_mb.max(1),
                 ))
             };
+            let tokenizer = Arc::new(tok);
+            let eos = tokenizer.config().eos_token;
             let state = Arc::new(AppState {
-                worker: InferenceWorker::with_capacity_prefix_and_speculative(
+                worker: InferenceWorker::with_options(
                     loaded.model,
                     Arc::clone(&metrics),
                     queue_depth,
+                    max_batch_size,
                     prefix,
                     spec_worker,
+                    Arc::clone(&tokenizer),
                 ),
-                tokenizer: Arc::new(tok),
+                tokenizer,
                 metrics,
                 model_name: Arc::new(tokio::sync::RwLock::new(model_name_resolved)),
                 model_source: Arc::new(tokio::sync::RwLock::new(source_label)),
+                chat_template: template,
+                eos_token: eos,
             });
 
             let router = create_router(state);

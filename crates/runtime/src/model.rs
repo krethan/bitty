@@ -1071,7 +1071,7 @@ impl Model {
         self.prefill_slot_with_prefix_cache(tokens, 0, gpu_ctx.as_ref())
     }
 
-    fn prefill_slot_with_prefix_cache(
+    pub(crate) fn prefill_slot_with_prefix_cache(
         &mut self,
         tokens: &[u32],
         slot: usize,

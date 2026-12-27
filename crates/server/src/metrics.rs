@@ -153,6 +153,21 @@ impl Metrics {
         })
     }
 
+    /// Snapshot of continuous-batching stats for `/health`.
+    pub fn continuous_batching_health(
+        &self,
+        scheduler: &crate::worker::SchedulerMetrics,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "active_batch_size": scheduler.active_batch_size.load(Ordering::Relaxed),
+            "queue_depth": scheduler.queue_depth.load(Ordering::Relaxed),
+            "max_batch_size": scheduler.max_batch_size.load(Ordering::Relaxed),
+            "requests_served": scheduler.requests_served.load(Ordering::Relaxed),
+            "tokens_generated": scheduler.tokens_generated.load(Ordering::Relaxed),
+            "tokens_per_sec": scheduler.tokens_per_sec(),
+        })
+    }
+
     /// Snapshot of prefix-cache stats for `/health`.
     pub fn prefix_cache_health(&self) -> serde_json::Value {
         serde_json::json!({
