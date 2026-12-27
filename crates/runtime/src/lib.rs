@@ -48,9 +48,9 @@ pub use bitllm_quantization::{
 };
 pub use bittransformer::{BitAttention, BitTransformerLayer};
 pub use checkpoint::{
-    is_gguf_file, is_packed_quantized_checkpoint, load_packed_mmap, PackedCheckpointHeader,
-    PACKED_EXTENSION, PACKED_MAGIC, PACKED_PAYLOAD_ALIGN, PACKED_VERSION, PACKED_VERSION_V2,
-    PACKED_VERSION_V3,
+    is_gguf_file, is_packed_quantized_checkpoint, load_packed_mmap, peek_packed_header,
+    PackedCheckpointHeader, PACKED_EXTENSION, PACKED_MAGIC, PACKED_PAYLOAD_ALIGN, PACKED_VERSION,
+    PACKED_VERSION_V2, PACKED_VERSION_V3,
 };
 pub use config::{Activation, Architecture, ModelConfig, NormType};
 pub use continuous::{
@@ -61,9 +61,10 @@ pub use embed_quant::{
 };
 pub use kv_cache::{KvCache, KvPrefixSnapshot};
 pub use loader::{
-    apply_weight_target, load_safetensors_weights, map_weight_for_architecture, CustomWeightMapper,
-    GemmaWeightMapper, Gpt2WeightMapper, LlamaWeightMapper, LoadingStats, MistralWeightMapper,
-    PhiWeightMapper, QwenWeightMapper, SafeTensorsLoader, WeightMapper, WeightTarget,
+    apply_weight_target, load_safetensors_archive_weights, load_safetensors_weights,
+    map_weight_for_architecture, CustomWeightMapper, GemmaWeightMapper, Gpt2WeightMapper,
+    LlamaWeightMapper, LoadingStats, MistralWeightMapper, PhiWeightMapper, QwenWeightMapper,
+    SafeTensorsArchive, SafeTensorsLoader, ShardedSafeTensorsLoader, WeightMapper, WeightTarget,
 };
 pub use model::Model;
 pub use prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheStats};

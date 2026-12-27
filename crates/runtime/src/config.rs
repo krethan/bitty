@@ -222,6 +222,17 @@ pub struct ModelConfig {
     /// is `query_pre_attn_scalar**-0.5` instead of the default `head_dim**-0.5`.
     #[serde(default)]
     pub query_pre_attn_scalar: Option<f32>,
+    /// Gemma / Gemma-2 embedding multiplier (`sqrt(hidden_size)`). `None` = 1.0.
+    #[serde(default)]
+    pub embed_scale: Option<f32>,
+    /// Gemma-2 post-attention RMSNorm applied to the attention output before
+    /// the residual add.
+    #[serde(default)]
+    pub post_attn_norm: bool,
+    /// When true, even layers use [`Self::sliding_window`] and odd layers
+    /// attend globally (Gemma-2). When false, every layer uses the window.
+    #[serde(default)]
+    pub sliding_window_alternating: bool,
 }
 
 fn default_true() -> bool {
@@ -232,9 +243,38 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RopeScaling {
     /// Scaling type: "linear", "dynamic", or "llama3" (LLaMA-3 specific).
+    /// HuggingFace also emits `rope_type`; accept both spellings.
+    #[serde(alias = "rope_type")]
     pub r#type: String,
     /// Scaling factor (e.g., 2.0 for 2x context extension).
     pub factor: f32,
+    /// Llama-3 low-frequency factor (default 1.0 when type is llama3).
+    #[serde(default)]
+    pub low_freq_factor: Option<f32>,
+    /// Llama-3 high-frequency factor (default 4.0 when type is llama3).
+    #[serde(default)]
+    pub high_freq_factor: Option<f32>,
+    /// Llama-3 original trained context length (default 8192 when type is llama3).
+    #[serde(default)]
+    pub original_max_position_embeddings: Option<usize>,
+}
+
+impl RopeScaling {
+    pub fn is_llama3(&self) -> bool {
+        self.r#type.eq_ignore_ascii_case("llama3")
+    }
+
+    pub fn llama3_low_freq_factor(&self) -> f32 {
+        self.low_freq_factor.unwrap_or(1.0)
+    }
+
+    pub fn llama3_high_freq_factor(&self) -> f32 {
+        self.high_freq_factor.unwrap_or(4.0)
+    }
+
+    pub fn llama3_original_max_position_embeddings(&self) -> usize {
+        self.original_max_position_embeddings.unwrap_or(8192)
+    }
 }
 
 impl ModelConfig {
@@ -259,6 +299,43 @@ impl ModelConfig {
     /// Final logit soft-cap `cap`, or `0.0` to disable it.
     pub fn final_logit_softcap(&self) -> f32 {
         self.final_logit_softcap.unwrap_or(0.0)
+    }
+
+    /// Token-embedding multiplier. Gemma / Gemma-2 use `sqrt(hidden_size)`.
+    pub fn embed_scale_value(&self) -> f32 {
+        self.embed_scale.unwrap_or(1.0)
+    }
+
+    /// Sliding-window size for `layer_idx`. Gemma-2 alternates: even layers
+    /// use the configured window, odd layers attend globally.
+    pub fn layer_sliding_window(&self, layer_idx: usize) -> Option<usize> {
+        let window = self.sliding_window?;
+        if self.sliding_window_alternating && layer_idx % 2 == 1 {
+            None
+        } else {
+            Some(window)
+        }
+    }
+
+    /// Human-readable architecture label, distinguishing Gemma-2 from Gemma-1.
+    pub fn architecture_label(&self) -> String {
+        if matches!(self.architecture, Architecture::Gemma)
+            && (self.post_attn_norm || self.post_ffn_norm)
+        {
+            "Gemma2".to_string()
+        } else {
+            self.architecture.to_string()
+        }
+    }
+
+    /// Chat-template family used by `bitllm generate` / `serve`.
+    pub fn chat_template_kind(&self) -> &'static str {
+        match &self.architecture {
+            Architecture::Qwen2 | Architecture::Qwen3 => "chatml",
+            Architecture::Gemma => "gemma",
+            Architecture::Llama | Architecture::Mistral => "llama3",
+            _ => "plain",
+        }
     }
 
     pub fn num_kv_heads(&self) -> usize {
@@ -324,6 +401,9 @@ impl ModelConfig {
             attn_logit_softcap: None,
             final_logit_softcap: None,
             query_pre_attn_scalar: None,
+            embed_scale: None,
+            post_attn_norm: false,
+            sliding_window_alternating: false,
         }
     }
 
@@ -354,6 +434,9 @@ impl ModelConfig {
             attn_logit_softcap: None,
             final_logit_softcap: None,
             query_pre_attn_scalar: None,
+            embed_scale: None,
+            post_attn_norm: false,
+            sliding_window_alternating: false,
         }
     }
 
@@ -397,18 +480,35 @@ impl ModelConfig {
         let tie_word_embeddings = get_bool("tie_word_embeddings").unwrap_or(false);
         let sub_ln = get_bool("sub_ln").unwrap_or(false);
 
-        // Parse rope_scaling as an object with "type" and "factor" fields
+        // Parse rope_scaling. HuggingFace Llama 3 uses `rope_type`; older
+        // configs use `type`. Llama-3 also carries frequency-band factors.
         let rope_scaling = v.get("rope_scaling").and_then(|rs| {
             if rs.is_object() {
                 let rtype = rs
-                    .get("type")
+                    .get("rope_type")
+                    .or_else(|| rs.get("type"))
                     .and_then(|t| t.as_str())
                     .unwrap_or("linear")
                     .to_string();
                 let factor = rs.get("factor").and_then(|f| f.as_f64()).unwrap_or(1.0) as f32;
+                let low_freq_factor = rs
+                    .get("low_freq_factor")
+                    .and_then(|f| f.as_f64())
+                    .map(|n| n as f32);
+                let high_freq_factor = rs
+                    .get("high_freq_factor")
+                    .and_then(|f| f.as_f64())
+                    .map(|n| n as f32);
+                let original_max_position_embeddings = rs
+                    .get("original_max_position_embeddings")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
                 Some(RopeScaling {
                     r#type: rtype,
                     factor,
+                    low_freq_factor,
+                    high_freq_factor,
+                    original_max_position_embeddings,
                 })
             } else {
                 None
@@ -460,7 +560,7 @@ impl ModelConfig {
         let qk_norm = v
             .get("qk_norm")
             .and_then(|q| q.as_bool())
-            .unwrap_or(matches!(architecture, Architecture::Gemma));
+            .unwrap_or(matches!(architecture, Architecture::Gemma) && !is_gemma2);
         let sliding_window = get_u64("sliding_window").map(Some).unwrap_or(None);
         let head_dim = get_u64("head_dim").map(Some).unwrap_or(None);
 
@@ -475,6 +575,13 @@ impl ModelConfig {
         let attn_logit_softcap = get_f32("attn_logit_softcapping");
         let final_logit_softcap = get_f32("final_logit_softcapping");
         let query_pre_attn_scalar = get_f32("query_pre_attn_scalar");
+        let embed_scale = if matches!(architecture, Architecture::Gemma) {
+            Some((hidden_size as f32).sqrt())
+        } else {
+            None
+        };
+        let post_attn_norm = is_gemma2;
+        let sliding_window_alternating = is_gemma2 && sliding_window.is_some();
 
         Ok(Self {
             vocab_size,
@@ -502,6 +609,9 @@ impl ModelConfig {
             attn_logit_softcap,
             final_logit_softcap,
             query_pre_attn_scalar,
+            embed_scale,
+            post_attn_norm,
+            sliding_window_alternating,
         })
     }
 }
@@ -791,5 +901,48 @@ mod tests {
         assert_eq!(config.final_logit_softcap(), 30.0);
         assert_eq!(config.sliding_window, Some(4096));
         assert_eq!(config.activation, Activation::GeluGated);
+        assert!(config.post_attn_norm, "gemma2 uses post-attention RMSNorm");
+        assert!(
+            config.sliding_window_alternating,
+            "gemma2 alternates sliding/global layers"
+        );
+        assert!(!config.qk_norm, "Gemma-2 does not use QK-norm");
+        let scale = config.embed_scale.expect("gemma2 scales embeddings");
+        assert!((scale - (3584.0f32).sqrt()).abs() < 1e-5);
+        assert_eq!(config.layer_sliding_window(0), Some(4096));
+        assert_eq!(config.layer_sliding_window(1), None);
+    }
+
+    #[test]
+    fn test_llama3_rope_scaling_parsing() {
+        let json = r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "vocab_size": 128256,
+            "hidden_size": 4096,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 14336,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 131072,
+            "rope_theta": 500000.0,
+            "rope_scaling": {
+                "rope_type": "llama3",
+                "factor": 8.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192
+            }
+        }"#;
+
+        let config = ModelConfig::from_huggingface_json(json).unwrap();
+        assert_eq!(config.rope_theta, 500000.0);
+        assert_eq!(config.num_kv_heads(), 8);
+        let rs = config.rope_scaling.expect("llama3 rope_scaling");
+        assert!(rs.is_llama3());
+        assert_eq!(rs.factor, 8.0);
+        assert_eq!(rs.llama3_low_freq_factor(), 1.0);
+        assert_eq!(rs.llama3_high_freq_factor(), 4.0);
+        assert_eq!(rs.llama3_original_max_position_embeddings(), 8192);
     }
 }

@@ -159,6 +159,9 @@ pub(crate) fn synthetic_config() -> bitllm_runtime::ModelConfig {
         attn_logit_softcap: None,
         final_logit_softcap: None,
         query_pre_attn_scalar: None,
+        embed_scale: None,
+        post_attn_norm: false,
+        sliding_window_alternating: false,
     }
 }
 

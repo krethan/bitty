@@ -280,6 +280,14 @@ pub enum Commands {
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
 
+        /// Chat template: `auto` (default), `llama3`, `chatml`, `gemma`, or `plain`.
+        #[arg(long, default_value = "auto")]
+        chat_template: String,
+
+        /// Encode `--prompt` verbatim without wrapping it in a chat template.
+        #[arg(long)]
+        raw_prompt: bool,
+
         /// Disable KV-cache prefix reuse.
         #[arg(long)]
         no_prefix_cache: bool,
@@ -290,6 +298,21 @@ pub enum Commands {
 
         #[command(flatten)]
         speculative: SpeculativeArgs,
+    },
+    /// Print detected format, architecture, and memory footprint.
+    Inspect {
+        /// Packed checkpoint, GGUF, SafeTensors file, sharded index, or HF directory.
+        model: String,
+
+        #[arg(long)]
+        config_json: Option<String>,
+    },
+    /// Alias for [`Commands::Inspect`].
+    Info {
+        model: String,
+
+        #[arg(long)]
+        config_json: Option<String>,
     },
     Bench {
         #[arg(short, long, default_value = "tiny")]
@@ -420,12 +443,37 @@ pub async fn run() -> anyhow::Result<()> {
                 .save_quantized(std::path::Path::new(&output))
                 .map_err(|e| anyhow::anyhow!("failed to write {output}: {e}"))?;
             let nbytes = std::fs::metadata(&output)?.len();
+            let fp32_bytes = estimate_fp32_weight_bytes(&loaded.model);
+            let ratio = if nbytes > 0 {
+                fp32_bytes as f64 / nbytes as f64
+            } else {
+                0.0
+            };
             println!(
                 "Wrote packed quantized checkpoint {} ({:.2} MiB, source {})",
                 output,
                 nbytes as f64 / (1024.0 * 1024.0),
                 loaded.source
             );
+            println!(
+                "architecture={} scheme={} embed={} lm_head={} compression={:.2}x vs FP32 weights ({:.2} MiB -> {:.2} MiB)",
+                loaded.model.config.architecture_label(),
+                loaded
+                    .model
+                    .bit_layers
+                    .as_ref()
+                    .and_then(|l| l.first())
+                    .map(|l| format!("{:?}", l.attention.q_proj.weight_q.config.scheme))
+                    .unwrap_or_else(|| "unknown".into()),
+                loaded.model.embed_dtype().as_str(),
+                loaded.model.lm_head_dtype().as_str(),
+                ratio,
+                fp32_bytes as f64 / (1024.0 * 1024.0),
+                nbytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Commands::Inspect { model, config_json } | Commands::Info { model, config_json } => {
+            print_inspect(&model, config_json.as_deref())?;
         }
         Commands::Generate {
             source,
@@ -433,6 +481,8 @@ pub async fn run() -> anyhow::Result<()> {
             prompt,
             max_tokens,
             temperature,
+            chat_template,
+            raw_prompt,
             no_prefix_cache,
             prefix_cache_mb,
             speculative,
@@ -457,6 +507,29 @@ pub async fn run() -> anyhow::Result<()> {
                 Sampler::temperature(temperature)
             } else {
                 Sampler::greedy()
+            };
+            let kind = if raw_prompt {
+                ChatTemplateKind::Plain
+            } else {
+                ChatTemplateKind::parse(&chat_template)
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .resolve(&tok, &model.config.architecture)
+            };
+            let prompt: Vec<String> = if raw_prompt || kind == ChatTemplateKind::Plain {
+                prompt
+            } else {
+                prompt
+                    .iter()
+                    .map(|p| {
+                        crate::chat_template::format_chat(
+                            &[crate::api::ChatMessage {
+                                role: "user".to_string(),
+                                content: p.clone(),
+                            }],
+                            kind,
+                        )
+                    })
+                    .collect()
             };
             let encoded: Vec<Vec<u32>> = prompt.iter().map(|p| tok.encode(p)).collect();
             anyhow::ensure!(
@@ -603,6 +676,211 @@ async fn shutdown_signal() {
         _ = ctrl_c => log::info!("SIGINT received, draining in-flight requests"),
         _ = terminate => log::info!("SIGTERM received, draining in-flight requests"),
     }
+}
+
+fn estimate_fp32_weight_bytes(model: &Model) -> u64 {
+    let cfg = &model.config;
+    let hidden = cfg.hidden_size as u64;
+    let vocab = cfg.vocab_size as u64;
+    let kv = (cfg.num_kv_heads() * cfg.head_dim()) as u64;
+    let q = (cfg.num_heads * cfg.head_dim()) as u64;
+    let ff = cfg.intermediate_size as u64;
+    let layers = cfg.num_layers as u64;
+    let mut elems = vocab * hidden; // embeddings
+    if !cfg.tie_word_embeddings {
+        elems += vocab * hidden;
+    }
+    elems += hidden; // final norm
+    elems += layers
+        * (q * hidden
+            + kv * hidden
+            + kv * hidden
+            + hidden * q
+            + ff * hidden
+            + ff * hidden
+            + hidden * ff);
+    elems += layers * hidden * 2; // attn + ffn norms
+    if cfg.post_attn_norm {
+        elems += layers * hidden;
+    }
+    if cfg.post_ffn_norm {
+        elems += layers * hidden;
+    }
+    elems * 4
+}
+
+fn kv_footprint_bytes(cfg: &bitllm_runtime::ModelConfig, q8: bool) -> u64 {
+    let elems = (cfg.num_layers * 2 * cfg.num_kv_heads() * cfg.max_seq_len * cfg.head_dim()) as u64;
+    if q8 {
+        // Q8_0-style: 1 byte payload + 4-byte scale per 32-dim block.
+        let blocks = elems.div_ceil(32);
+        elems + blocks * 4
+    } else {
+        elems * 4
+    }
+}
+
+fn detect_format_label(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        if p.join("model.safetensors.index.json").exists() {
+            return "sharded SafeTensors".into();
+        }
+        if p.join("model.safetensors").exists() {
+            return "SafeTensors".into();
+        }
+        if p.join("model.bittyq").exists() {
+            return packed_format_label(&p.join("model.bittyq"));
+        }
+        return "directory".into();
+    }
+    if bitllm_runtime::is_packed_quantized_checkpoint(p).unwrap_or(false) {
+        return packed_format_label(p);
+    }
+    if bitllm_runtime::is_gguf_file(p).unwrap_or(false) || path.ends_with(".gguf") {
+        return "GGUF".into();
+    }
+    if path.ends_with("index.json") {
+        return "sharded SafeTensors".into();
+    }
+    "SafeTensors".into()
+}
+
+fn packed_format_label(path: &std::path::Path) -> String {
+    match bitllm_runtime::peek_packed_header(path) {
+        Ok((version, _)) => format!(".bittyq v{version}"),
+        Err(_) => ".bittyq".into(),
+    }
+}
+
+fn print_inspect(path: &str, config_json: Option<&str>) -> anyhow::Result<()> {
+    let format = detect_format_label(path);
+    let opts = ModelLoadOptions {
+        model: Some(path.to_string()),
+        config_json: config_json.map(|s| s.to_string()),
+        mmap: true,
+        ..Default::default()
+    };
+    let loaded = load_model(&opts)?;
+    let cfg = &loaded.model.config;
+    let scheme = loaded
+        .model
+        .bit_layers
+        .as_ref()
+        .and_then(|l| l.first())
+        .map(|l| format!("{:?}", l.attention.q_proj.weight_q.config.scheme))
+        .unwrap_or_else(|| "fp32".into());
+    let file_bytes = std::fs::metadata(path)
+        .map(|m| m.len())
+        .or_else(|_| {
+            let p = std::path::Path::new(path);
+            if p.is_dir() {
+                dir_size(p)
+            } else {
+                Ok(0)
+            }
+        })
+        .unwrap_or(0);
+
+    println!("path: {path}");
+    println!("format: {format}");
+    println!("architecture: {}", cfg.architecture_label());
+    println!(
+        "dims: layers={} hidden={} heads={} kv_heads={} head_dim={} vocab={} context={} ff={}",
+        cfg.num_layers,
+        cfg.hidden_size,
+        cfg.num_heads,
+        cfg.num_kv_heads(),
+        cfg.head_dim(),
+        cfg.vocab_size,
+        cfg.max_seq_len,
+        cfg.intermediate_size
+    );
+    println!(
+        "rope: theta={} scaling={}",
+        cfg.rope_theta,
+        cfg.rope_scaling
+            .as_ref()
+            .map(|rs| format!("{} factor={}", rs.r#type, rs.factor))
+            .unwrap_or_else(|| "none".into())
+    );
+    if let Some(rs) = cfg.rope_scaling.as_ref() {
+        if rs.is_llama3() {
+            println!(
+                "rope.llama3: low_freq_factor={} high_freq_factor={} original_max_position_embeddings={}",
+                rs.llama3_low_freq_factor(),
+                rs.llama3_high_freq_factor(),
+                rs.llama3_original_max_position_embeddings()
+            );
+        }
+    }
+    println!(
+        "features: gqa={} tied_embeddings={} qkv_bias={} qk_norm={} sliding_window={:?} alternating_swa={} softcap_attn={} softcap_final={} query_pre_attn_scalar={:?} embed_scale={:?} post_attn_norm={} post_ffn_norm={} one_centered_norm={}",
+        cfg.num_kv_heads() != cfg.num_heads,
+        cfg.tie_word_embeddings,
+        loaded
+            .model
+            .layers
+            .first()
+            .map(|l| l.attention.q_proj.bias.is_some())
+            .or_else(|| {
+                loaded
+                    .model
+                    .bit_layers
+                    .as_ref()
+                    .and_then(|l| l.first())
+                    .map(|l| l.attention.q_proj.bias.is_some())
+            })
+            .unwrap_or(false),
+        cfg.qk_norm,
+        cfg.sliding_window,
+        cfg.sliding_window_alternating,
+        cfg.attn_logit_softcap(),
+        cfg.final_logit_softcap(),
+        cfg.query_pre_attn_scalar,
+        cfg.embed_scale,
+        cfg.post_attn_norm,
+        cfg.post_ffn_norm,
+        cfg.one_centered_norm
+    );
+    println!(
+        "quantization: scheme={} embed_dtype={} lm_head_dtype={}",
+        scheme,
+        loaded.model.embed_dtype().as_str(),
+        loaded.model.lm_head_dtype().as_str()
+    );
+    println!(
+        "chat_template: {}",
+        ChatTemplateKind::Auto
+            .resolve(
+                &bitllm_tokenizer::BpeTokenizer::from_vocab_and_merges(
+                    std::collections::HashMap::new(),
+                    vec![],
+                ),
+                &cfg.architecture,
+            )
+            .as_str()
+    );
+    println!(
+        "memory: file={:.2} MiB fp32_weights≈{:.2} MiB kv_fp32≈{:.2} MiB kv_q8≈{:.2} MiB",
+        file_bytes as f64 / (1024.0 * 1024.0),
+        estimate_fp32_weight_bytes(&loaded.model) as f64 / (1024.0 * 1024.0),
+        kv_footprint_bytes(cfg, false) as f64 / (1024.0 * 1024.0),
+        kv_footprint_bytes(cfg, true) as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+fn dir_size(dir: &std::path::Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            total += meta.len();
+        }
+    }
+    Ok(total)
 }
 
 fn create_byte_tokenizer() -> bitllm_tokenizer::BpeTokenizer {

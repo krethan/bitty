@@ -356,6 +356,9 @@ impl Model {
                 n += bitlinear_bytes(&layer.ffn_down);
                 n += norm_bytes(&layer.attn_norm);
                 n += norm_bytes(&layer.ffn_norm);
+                if let Some(ref p) = layer.post_attn_norm {
+                    n += norm_bytes(p);
+                }
                 if let Some(ref p) = layer.post_ffn_norm {
                     n += norm_bytes(p);
                 }
@@ -383,6 +386,9 @@ impl Model {
                 n += linear_bytes(&layer.ffn_down);
                 n += norm_bytes(&layer.attn_norm);
                 n += norm_bytes(&layer.ffn_norm);
+                if let Some(ref p) = layer.post_attn_norm {
+                    n += norm_bytes(p);
+                }
                 if let Some(ref p) = layer.post_ffn_norm {
                     n += norm_bytes(p);
                 }

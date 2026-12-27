@@ -19,6 +19,9 @@ pub struct TransformerLayer {
     pub ffn_gate: Linear,
     pub ffn_down: Linear,
     pub ffn_norm: RmsNorm,
+    /// Gemma-2 post-attention RMSNorm, applied to the attention output before
+    /// the residual add.
+    pub post_attn_norm: Option<RmsNorm>,
     /// Gemma-2 post-feedforward RMSNorm, applied to the MLP output before the
     /// residual add.
     pub post_ffn_norm: Option<RmsNorm>,
@@ -51,6 +54,7 @@ impl TransformerLayer {
         let attn_out = self.attention.forward_gpu_with_rope_cache(
             &normed, cache, layer_idx, slot, position, gpu, rope_cache,
         );
+        let attn_out = self.post_attn(attn_out, gpu);
 
         #[cfg(feature = "gpu")]
         if let Some(ctx) = gpu {
@@ -95,6 +99,14 @@ impl TransformerLayer {
         h
     }
 
+    /// Apply the Gemma-2 post-attention norm (if present) to the attention output.
+    fn post_attn(&self, attn_out: Tensor, gpu: Option<&GpuContext>) -> Tensor {
+        match &self.post_attn_norm {
+            Some(n) => n.forward_gpu(&attn_out, gpu),
+            None => attn_out,
+        }
+    }
+
     /// Apply the Gemma-2 post-feedforward norm (if present) to the MLP output.
     fn post_ffn(&self, ffn_out: Tensor, gpu: Option<&GpuContext>) -> Tensor {
         match &self.post_ffn_norm {
@@ -118,6 +130,7 @@ impl TransformerLayer {
         let attn_out = self
             .attention
             .forward_batch_gpu(&normed, cache, layer_idx, positions, gpu, rope_cache);
+        let attn_out = self.post_attn(attn_out, gpu);
 
         let mut h = input.clone();
         h.add_assign(&attn_out).unwrap();
@@ -151,6 +164,7 @@ impl TransformerLayer {
         let attn_out = self
             .attention
             .forward_batch_slots_gpu(&normed, cache, layer_idx, slots, positions, gpu, rope_cache);
+        let attn_out = self.post_attn(attn_out, gpu);
 
         let mut h = input.clone();
         h.add_assign(&attn_out).unwrap();
@@ -186,6 +200,7 @@ impl TransformerLayer {
         let attn_out = self
             .attention
             .forward_record(&normed, cache, layer_idx, position, rope_cache, recorder);
+        let attn_out = self.post_attn(attn_out, None);
 
         let mut h = input.clone();
         h.add_assign(&attn_out).unwrap();
@@ -327,13 +342,7 @@ impl Model {
         ));
 
         let rope_cache = if config.use_rope {
-            let scaling_factor = config.rope_scaling.as_ref().map_or(1.0, |rs| rs.factor);
-            Some(RoPECache::with_scaling(
-                config.max_seq_len,
-                config.head_dim(),
-                config.rope_theta,
-                scaling_factor,
-            ))
+            Some(RoPECache::from_config(&config))
         } else {
             None
         };
@@ -382,6 +391,7 @@ impl Model {
                     ffn_gate: clone_linear(&l.ffn_gate),
                     ffn_down: clone_linear(&l.ffn_down),
                     ffn_norm: clone_norm(&l.ffn_norm),
+                    post_attn_norm: l.post_attn_norm.as_ref().map(clone_norm),
                     post_ffn_norm: l.post_ffn_norm.as_ref().map(clone_norm),
                     config: cfg,
                 }
@@ -620,6 +630,17 @@ impl Model {
         }
     }
 
+    /// Gemma / Gemma-2 multiply token embeddings by `sqrt(hidden_size)`.
+    fn scale_embeddings_inplace(&self, hidden: &mut Tensor) {
+        let scale = self.config.embed_scale_value();
+        if (scale - 1.0).abs() < 1e-12 {
+            return;
+        }
+        for x in hidden.as_f32_slice_mut() {
+            *x *= scale;
+        }
+    }
+
     /// Add learned position embeddings (GPT-2/Phi `wpe`) in place, for a
     /// contiguous sequence of rows starting at absolute `pos`. No-op for
     /// RoPE-based models (`pos_embedding` is `None`).
@@ -745,6 +766,7 @@ impl Model {
         }
 
         let mut hidden = self.embedding.forward(token_ids);
+        self.scale_embeddings_inplace(&mut hidden);
         self.add_position_embedding_inplace(&mut hidden, pos);
         for (i, layer) in self.layers.iter().enumerate() {
             hidden = layer.forward_record(
@@ -775,6 +797,7 @@ impl Model {
         }
 
         let mut hidden = self.embedding.forward(token_ids);
+        self.scale_embeddings_inplace(&mut hidden);
         self.add_position_embedding_inplace(&mut hidden, pos);
 
         if let Some(ref mut cache) = self.cache {
@@ -848,6 +871,7 @@ impl Model {
         assert_eq!(next_tokens.len(), slots.len());
         assert_eq!(next_tokens.len(), positions.len());
         let mut hidden = self.embedding.forward(next_tokens);
+        self.scale_embeddings_inplace(&mut hidden);
         self.add_position_embedding_batch_inplace(&mut hidden, positions);
 
         if let Some(ref mut cache) = self.cache {
@@ -1281,6 +1305,11 @@ fn create_dummy_layer(config: &ModelConfig) -> TransformerLayer {
         ffn_gate: Linear::new(Tensor::zeros(&[config.ff_dim(), hidden], DType::F32), None),
         ffn_down: Linear::new(Tensor::zeros(&[hidden, config.ff_dim()], DType::F32), None),
         ffn_norm: make_norm(config),
+        post_attn_norm: if config.post_attn_norm {
+            Some(make_norm(config))
+        } else {
+            None
+        },
         post_ffn_norm: if config.post_ffn_norm {
             Some(make_norm(config))
         } else {

@@ -337,6 +337,152 @@ impl MmapSafeTensors {
     }
 }
 
+/// HuggingFace sharded SafeTensors (`model.safetensors.index.json` + shards).
+pub struct ShardedSafeTensorsLoader {
+    shards: Vec<SafeTensorsLoader>,
+    weight_map: HashMap<String, usize>,
+    metadata: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SafeTensorsIndex {
+    #[serde(default)]
+    metadata: HashMap<String, serde_json::Value>,
+    weight_map: HashMap<String, String>,
+}
+
+impl ShardedSafeTensorsLoader {
+    pub fn load_index<P: AsRef<Path>>(index_path: P) -> Result<Self, LoadError> {
+        let index_path = index_path.as_ref();
+        let dir = index_path.parent().unwrap_or_else(|| Path::new("."));
+        let json = std::fs::read_to_string(index_path)?;
+        let index: SafeTensorsIndex = serde_json::from_str(&json)?;
+
+        let mut shard_files: Vec<String> = index.weight_map.values().cloned().collect();
+        shard_files.sort();
+        shard_files.dedup();
+
+        let mut shards = Vec::with_capacity(shard_files.len());
+        let mut file_to_idx = HashMap::new();
+        for (i, file) in shard_files.iter().enumerate() {
+            let path = dir.join(file);
+            shards.push(SafeTensorsLoader::load(&path)?);
+            file_to_idx.insert(file.clone(), i);
+        }
+
+        let mut weight_map = HashMap::new();
+        for (name, file) in index.weight_map {
+            let idx = *file_to_idx.get(&file).ok_or_else(|| {
+                LoadError::InvalidFormat(format!("index references missing shard {file}"))
+            })?;
+            weight_map.insert(name, idx);
+        }
+
+        let mut metadata = HashMap::new();
+        for (k, v) in index.metadata {
+            if let Some(s) = v.as_str() {
+                metadata.insert(k, s.to_string());
+            } else {
+                metadata.insert(k, v.to_string());
+            }
+        }
+
+        Ok(Self {
+            shards,
+            weight_map,
+            metadata,
+        })
+    }
+
+    pub fn tensor_names(&self) -> Vec<&str> {
+        self.weight_map.keys().map(|s| s.as_str()).collect()
+    }
+
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.weight_map.contains_key(name)
+    }
+
+    pub fn load_tensor(&self, name: &str) -> Result<Tensor, LoadError> {
+        let idx = *self.weight_map.get(name).ok_or_else(|| {
+            LoadError::InvalidFormat(format!("Tensor '{}' not found in sharded index", name))
+        })?;
+        self.shards[idx].load_tensor(name)
+    }
+
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+}
+
+/// Single-file or sharded HuggingFace SafeTensors archive.
+pub enum SafeTensorsArchive<'a> {
+    Single(SafeTensorsLoader),
+    SingleRef(&'a SafeTensorsLoader),
+    Sharded(ShardedSafeTensorsLoader),
+}
+
+impl SafeTensorsArchive<'static> {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, LoadError> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            let index = path.join("model.safetensors.index.json");
+            if index.exists() {
+                return Ok(Self::Sharded(ShardedSafeTensorsLoader::load_index(index)?));
+            }
+            let single = path.join("model.safetensors");
+            if single.exists() {
+                return Ok(Self::Single(SafeTensorsLoader::load(single)?));
+            }
+            return Err(LoadError::InvalidFormat(format!(
+                "directory {} has neither model.safetensors nor model.safetensors.index.json",
+                path.display()
+            )));
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("index.json"))
+        {
+            return Ok(Self::Sharded(ShardedSafeTensorsLoader::load_index(path)?));
+        }
+        Ok(Self::Single(SafeTensorsLoader::load(path)?))
+    }
+}
+
+impl<'a> SafeTensorsArchive<'a> {
+    pub fn tensor_names(&self) -> Vec<&str> {
+        match self {
+            Self::Single(s) => s.tensor_names(),
+            Self::SingleRef(s) => s.tensor_names(),
+            Self::Sharded(s) => s.tensor_names(),
+        }
+    }
+
+    pub fn load_tensor(&self, name: &str) -> Result<Tensor, LoadError> {
+        match self {
+            Self::Single(s) => s.load_tensor(name),
+            Self::SingleRef(s) => s.load_tensor(name),
+            Self::Sharded(s) => s.load_tensor(name),
+        }
+    }
+
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        match self {
+            Self::Single(s) => s.metadata(),
+            Self::SingleRef(s) => s.metadata(),
+            Self::Sharded(s) => s.metadata(),
+        }
+    }
+
+    pub fn is_sharded(&self) -> bool {
+        matches!(self, Self::Sharded(_))
+    }
+}
+
 pub struct LlamaWeightMapper;
 
 impl LlamaWeightMapper {
@@ -434,6 +580,14 @@ impl LlamaWeightMapper {
         }
 
         WeightTarget::Unknown(name.to_string())
+    }
+
+    pub(crate) fn parse_layer_index_pub(name: &str) -> Option<usize> {
+        Self::parse_layer_index(name)
+    }
+
+    pub(crate) fn strip_layer_prefix_pub(name: &str) -> String {
+        Self::strip_layer_prefix(name)
     }
 
     /// Extract the layer index from a tensor name.
@@ -549,6 +703,10 @@ pub enum WeightTarget {
         layer_idx: usize,
     },
     FfnNormBias {
+        layer_idx: usize,
+    },
+    /// Gemma-2 post-attention RMSNorm weight.
+    PostAttnNorm {
         layer_idx: usize,
     },
     /// Gemma-2 post-feedforward RMSNorm weight.
@@ -777,11 +935,32 @@ impl WeightMapper for QwenWeightMapper {
     }
 }
 
-/// Gemma weight mapper. Gemma uses the LLaMA layout plus per-head Q/K norms.
+/// Gemma weight mapper. Gemma-1 uses the LLaMA layout plus per-head Q/K norms.
+/// Gemma-2 remaps `post_attention_layernorm` to the post-attention slot and
+/// `pre_feedforward_layernorm` to the pre-FFN slot.
 pub struct GemmaWeightMapper;
 
 impl WeightMapper for GemmaWeightMapper {
     fn map_weight(name: &str, config: &crate::config::ModelConfig) -> WeightTarget {
+        if config.post_attn_norm {
+            if let Some(layer_idx) = LlamaWeightMapper::parse_layer_index_pub(name) {
+                let weight_name = LlamaWeightMapper::strip_layer_prefix_pub(name);
+                match weight_name.as_str() {
+                    "post_attention_layernorm.weight" | "post_attention_norm.weight" => {
+                        return WeightTarget::PostAttnNorm { layer_idx };
+                    }
+                    "pre_feedforward_layernorm.weight" | "ffn_norm.weight" => {
+                        return WeightTarget::FfnNorm { layer_idx };
+                    }
+                    "post_feedforward_layernorm.weight"
+                    | "post_ffw_norm.weight"
+                    | "ffn_post_norm.weight" => {
+                        return WeightTarget::PostFfnNorm { layer_idx };
+                    }
+                    _ => {}
+                }
+            }
+        }
         LlamaWeightMapper::map_weight(name, config)
     }
 }
@@ -838,15 +1017,39 @@ pub fn load_safetensors_weights(
     config: &crate::config::ModelConfig,
     quantize: Option<&str>,
 ) -> LoadingStats {
+    load_archive_weights(
+        model,
+        &SafeTensorsArchive::SingleRef(loader),
+        config,
+        quantize,
+    )
+}
+
+/// Load weights from a single-file or sharded SafeTensors archive.
+pub fn load_safetensors_archive_weights(
+    model: &mut crate::model::Model,
+    archive: &SafeTensorsArchive<'_>,
+    config: &crate::config::ModelConfig,
+    quantize: Option<&str>,
+) -> LoadingStats {
+    load_archive_weights(model, archive, config, quantize)
+}
+
+fn load_archive_weights(
+    model: &mut crate::model::Model,
+    archive: &SafeTensorsArchive<'_>,
+    config: &crate::config::ModelConfig,
+    quantize: Option<&str>,
+) -> LoadingStats {
     let mut stats = LoadingStats::default();
     let mut lm_head_loaded = false;
 
-    for name in loader.tensor_names() {
+    for name in archive.tensor_names() {
         let target = map_weight_for_architecture(name, config);
         if matches!(target, WeightTarget::LmHead) {
             lm_head_loaded = true;
         }
-        let tensor = match loader.load_tensor(name) {
+        let tensor = match archive.load_tensor(name) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("Failed to load tensor '{}': {}", name, e);
@@ -1064,6 +1267,18 @@ pub fn apply_weight_target(
         WeightTarget::FfnNormBias { layer_idx } => {
             let l = layer_weight!(*layer_idx);
             l.ffn_norm.bias = Some(tensor);
+        }
+        WeightTarget::PostAttnNorm { layer_idx } => {
+            let l = layer_weight!(*layer_idx);
+            if let Some(post) = &mut l.post_attn_norm {
+                post.weight = tensor;
+            } else {
+                log::warn!(
+                    "Post-attention norm weight received but layer {} has no post_attn_norm slot",
+                    layer_idx
+                );
+                return false;
+            }
         }
         WeightTarget::PostFfnNorm { layer_idx } => {
             let l = layer_weight!(*layer_idx);

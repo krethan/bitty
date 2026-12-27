@@ -34,13 +34,51 @@ impl RoPECache {
         theta: f32,
         scaling_factor: f32,
     ) -> Self {
+        Self::from_parts(max_seq_len, head_dim, theta, scaling_factor, None)
+    }
+
+    /// Build a RoPE table from a model config, honoring linear/dynamic
+    /// position scaling and Llama-3 frequency-band scaling.
+    pub fn from_config(config: &crate::config::ModelConfig) -> Self {
+        let scaling_factor =
+            config.rope_scaling.as_ref().map_or(
+                1.0,
+                |rs| {
+                    if rs.is_llama3() {
+                        1.0
+                    } else {
+                        rs.factor
+                    }
+                },
+            );
+        Self::from_parts(
+            config.max_seq_len,
+            config.head_dim(),
+            config.rope_theta,
+            scaling_factor,
+            config.rope_scaling.as_ref(),
+        )
+    }
+
+    fn from_parts(
+        max_seq_len: usize,
+        head_dim: usize,
+        theta: f32,
+        scaling_factor: f32,
+        rope_scaling: Option<&crate::config::RopeScaling>,
+    ) -> Self {
         let half = head_dim / 2;
         let mut cos = vec![0.0f32; max_seq_len * half];
         let mut sin = vec![0.0f32; max_seq_len * half];
+        let llama3 = rope_scaling.filter(|rs| rs.is_llama3());
         for pos in 0..max_seq_len {
             for i in 0..half {
-                let freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
-                // Apply scaling: for linear scaling, divide position by factor
+                let mut freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
+                if let Some(rs) = llama3 {
+                    freq = llama3_scaled_freq(freq, rs);
+                }
+                // Linear/dynamic scaling divides the position by `factor`.
+                // Llama-3 leaves positions unscaled and remaps frequencies.
                 let scaled_pos = pos as f32 / scaling_factor;
                 let angle = scaled_pos * freq;
                 cos[pos * half + i] = angle.cos();
@@ -55,6 +93,26 @@ impl RoPECache {
             theta,
             scaling_factor,
         }
+    }
+}
+
+/// Llama-3 RoPE frequency remap (HuggingFace `_compute_llama3_parameters`).
+fn llama3_scaled_freq(freq: f32, rs: &crate::config::RopeScaling) -> f32 {
+    let factor = rs.factor.max(1e-6);
+    let low_freq_factor = rs.llama3_low_freq_factor();
+    let high_freq_factor = rs.llama3_high_freq_factor();
+    let orig = rs.llama3_original_max_position_embeddings() as f32;
+    let wavelen = 2.0 * std::f32::consts::PI / freq;
+    let low_freq_wavelen = orig / low_freq_factor.max(1e-6);
+    let high_freq_wavelen = orig / high_freq_factor.max(1e-6);
+    if wavelen < high_freq_wavelen {
+        freq
+    } else if wavelen > low_freq_wavelen {
+        freq / factor
+    } else {
+        let denom = (high_freq_factor - low_freq_factor).max(1e-6);
+        let smooth = (orig / wavelen - low_freq_factor) / denom;
+        (1.0 - smooth) * freq / factor + smooth * freq
     }
 }
 
@@ -207,7 +265,7 @@ impl Attention {
         }
 
         let max_seq_len = self.config.max_seq_len;
-        let window = self.config.sliding_window;
+        let window = self.config.layer_sliding_window(layer_idx);
         let mut scores_buf = self.scores.borrow_mut();
         let mut acc_buf = self.acc.borrow_mut();
         if scores_buf.len() < max_seq_len {
@@ -350,7 +408,7 @@ impl Attention {
             None => k_reshaped.shape()[1],
         };
 
-        let window = self.config.sliding_window;
+        let window = self.config.layer_sliding_window(layer_idx);
         let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
 
         // Ensure scratch buffers are large enough

@@ -143,7 +143,7 @@ impl Attention {
             kv_seq_len = k_reshaped.shape()[1];
         }
 
-        let window = self.config.sliding_window;
+        let window = self.config.layer_sliding_window(layer_idx);
         let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
 
         let output = crate::attention::scaled_dot_product_attention_owned(
@@ -286,6 +286,9 @@ mod tests {
             attn_logit_softcap: None,
             final_logit_softcap: None,
             query_pre_attn_scalar: None,
+            embed_scale: None,
+            post_attn_norm: false,
+            sliding_window_alternating: false,
         }
     }
 

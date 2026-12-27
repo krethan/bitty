@@ -4,7 +4,7 @@ use anyhow::Context;
 use bitllm_runtime::model::Model;
 use bitllm_runtime::{
     apply_deploy_quantization, is_gguf_file, is_packed_quantized_checkpoint,
-    load_safetensors_weights, EmbedDType, ModelConfig, QuantLoadSpec,
+    load_safetensors_archive_weights, EmbedDType, ModelConfig, QuantLoadSpec, SafeTensorsArchive,
 };
 use std::path::Path;
 
@@ -195,6 +195,9 @@ enum WeightSource {
 
 fn classify_weight_file(path: &str) -> anyhow::Result<WeightSource> {
     let p = Path::new(path);
+    if p.is_dir() {
+        return classify_model_dir(p);
+    }
     if is_packed_quantized_checkpoint(p)
         .with_context(|| format!("Failed to read model file {path}"))?
     {
@@ -206,6 +209,42 @@ fn classify_weight_file(path: &str) -> anyhow::Result<WeightSource> {
         return Ok(WeightSource::Gguf(path.to_string()));
     }
     Ok(WeightSource::SafeTensors(path.to_string()))
+}
+
+fn classify_model_dir(dir: &Path) -> anyhow::Result<WeightSource> {
+    let packed = dir.join("model.bittyq");
+    if packed.exists() {
+        return Ok(WeightSource::Packed(packed.display().to_string()));
+    }
+    if let Some(gguf) = first_with_ext(dir, "gguf")? {
+        return Ok(WeightSource::Gguf(gguf));
+    }
+    if dir.join("model.safetensors.index.json").exists()
+        || dir.join("model.safetensors").exists()
+        || first_with_ext(dir, "safetensors")?.is_some()
+    {
+        return Ok(WeightSource::SafeTensors(dir.display().to_string()));
+    }
+    if let Some(bittyq) = first_with_ext(dir, "bittyq")? {
+        return Ok(WeightSource::Packed(bittyq));
+    }
+    anyhow::bail!(
+        "directory {} has no SafeTensors, GGUF, or .bittyq weights",
+        dir.display()
+    )
+}
+
+fn first_with_ext(dir: &Path, ext: &str) -> anyhow::Result<Option<String>> {
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            matches.push(path);
+        }
+    }
+    matches.sort();
+    Ok(matches.first().map(|p| p.display().to_string()))
 }
 
 fn resolve_weight_source(opts: &ModelLoadOptions) -> anyhow::Result<WeightSource> {
@@ -348,50 +387,58 @@ fn load_gguf_model(gguf_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<L
     })
 }
 
-fn load_safetensors_model(st_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
-    log::info!("Loading SafeTensors model from {}", st_path);
-    let loader = bitllm_runtime::SafeTensorsLoader::load(st_path)
-        .with_context(|| format!("Failed to load SafeTensors {}", st_path))?;
-
-    let model_config = if let Some(cj_path) = &opts.config_json {
+fn resolve_config_json(st_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<ModelConfig> {
+    if let Some(cj_path) = &opts.config_json {
         let json = std::fs::read_to_string(cj_path)
             .with_context(|| format!("Failed to read {}", cj_path))?;
-        ModelConfig::from_huggingface_json(&json)
-            .map_err(|e| anyhow::anyhow!("Failed to parse config {}: {}", cj_path, e))?
+        return ModelConfig::from_huggingface_json(&json)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config {}: {}", cj_path, e));
+    }
+    let path = Path::new(st_path);
+    let config_path = if path.is_dir() {
+        path.join("config.json")
     } else {
-        let config_path = std::path::Path::new(st_path)
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("config.json");
-        if config_path.exists() {
-            let json = std::fs::read_to_string(&config_path)
-                .with_context(|| format!("Failed to read {}", config_path.display()))?;
-            ModelConfig::from_huggingface_json(&json).map_err(|e| {
-                anyhow::anyhow!("Failed to parse config {}: {}", config_path.display(), e)
-            })?
-        } else {
-            log::warn!("No config.json found, using tiny_test defaults");
-            ModelConfig::tiny_test()
-        }
+        path.parent().unwrap_or(Path::new(".")).join("config.json")
     };
+    if config_path.exists() {
+        let json = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("Failed to read {}", config_path.display()))?;
+        ModelConfig::from_huggingface_json(&json)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config {}: {}", config_path.display(), e))
+    } else {
+        log::warn!("No config.json found, using tiny_test defaults");
+        Ok(ModelConfig::tiny_test())
+    }
+}
 
-    let name = loader
+fn load_safetensors_model(st_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    log::info!("Loading SafeTensors model from {}", st_path);
+    let archive = SafeTensorsArchive::open(st_path)
+        .with_context(|| format!("Failed to load SafeTensors {}", st_path))?;
+    let model_config = resolve_config_json(st_path, opts)?;
+
+    let name = archive
         .metadata()
         .get("model_name")
         .cloned()
         .unwrap_or_else(|| "bitllm-model".to_string());
 
     log::info!(
-        "SafeTensors config: {} layers, {} hidden, {} heads",
+        "SafeTensors config: {} layers, {} hidden, {} heads ({})",
         model_config.num_layers,
         model_config.hidden_size,
-        model_config.num_heads
+        model_config.num_heads,
+        if archive.is_sharded() {
+            "sharded"
+        } else {
+            "single-file"
+        }
     );
 
     let mut model = Model::new(model_config.clone());
     // Load FP32 first so latent restore and scheme-specific QuantConfig
     // both see the original projections. Quantization happens in finish_load.
-    let stats = load_safetensors_weights(&mut model, &loader, &model_config, None);
+    let stats = load_safetensors_archive_weights(&mut model, &archive, &model_config, None);
     log::info!(
         "Loaded {} tensors, skipped {}",
         stats.loaded,
@@ -401,10 +448,15 @@ fn load_safetensors_model(st_path: &str, opts: &ModelLoadOptions) -> anyhow::Res
         log::debug!("Skipped tensors: {:?}", stats.skipped);
     }
     let model = finish_load(model, opts)?;
+    let kind = if archive.is_sharded() {
+        "safetensors-sharded"
+    } else {
+        "safetensors"
+    };
     Ok(LoadedModel {
         model,
         name,
-        source: format!("safetensors:{}", st_path),
+        source: format!("{kind}:{st_path}"),
     })
 }
 
