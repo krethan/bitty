@@ -421,12 +421,12 @@ mod tests {
         assert_eq!(native, ternary);
         let dequant = dequant_tq2_0(&raw, 512).unwrap();
         let rebuilt = bitllm_quantization::ternary_dequantize(&qt);
-        for i in 0..512 {
+        for (i, &ggml) in dequant.iter().enumerate().take(512) {
             assert!(
-                (rebuilt.get_flat_f32(i) - dequant[i]).abs() < 1e-4,
+                (rebuilt.get_flat_f32(i) - ggml).abs() < 1e-4,
                 "idx {i}: native {} vs ggml {}",
                 rebuilt.get_flat_f32(i),
-                dequant[i]
+                ggml
             );
         }
     }
@@ -461,7 +461,7 @@ mod tests {
         for _ in 0..5 {
             q = q.wrapping_mul(3).wrapping_add(2);
         }
-        q = (((q as u16) * 256 + 242) / 243) as u8;
+        q = ((q as u16) * 256).div_ceil(243) as u8;
         let mut block = [0u8; TQ1_0_BLOCK_BYTES];
         block[0] = q;
         block[52] = 0x00;
