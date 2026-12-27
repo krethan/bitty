@@ -5,7 +5,7 @@ use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
     binary_quantize, binary_quantize_per_neuron, fused_binary_matmul, fused_q4_int8_matmul,
     fused_q4_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
-    quantize_per_neuron_with_threshold_and_scale, quantize_q4_grouped,
+    quantize_per_neuron_with_threshold_and_scale, quantize_q4_grouped_with_threshold,
     quantize_ternary_with_config,
 };
 use bitllm_tensor::{DType, Tensor};
@@ -33,7 +33,9 @@ impl BitLinear {
     pub fn quantize(weight: &Tensor, config: &QuantConfig) -> Self {
         let weight_q = match config.scheme {
             QuantScheme::Binary => binary_quantize(weight),
-            QuantScheme::Q4 => quantize_q4_grouped(weight, config.group_size),
+            QuantScheme::Q4 => {
+                quantize_q4_grouped_with_threshold(weight, config.group_size, config.zero_threshold)
+            }
             QuantScheme::Ternary => quantize_ternary_with_config(weight, config),
         };
         let n = weight_q.shape[0];
@@ -70,7 +72,11 @@ impl BitLinear {
     pub fn from_linear_with_config(linear: &Linear, config: &QuantConfig) -> Self {
         let weight_q = match config.scheme {
             QuantScheme::Binary => binary_quantize(&linear.weight),
-            QuantScheme::Q4 => quantize_q4_grouped(&linear.weight, config.group_size),
+            QuantScheme::Q4 => quantize_q4_grouped_with_threshold(
+                &linear.weight,
+                config.group_size,
+                config.zero_threshold,
+            ),
             QuantScheme::Ternary => quantize_ternary_with_config(&linear.weight, config),
         };
         let n = weight_q.shape[0];
@@ -98,7 +104,11 @@ impl BitLinear {
             QuantScheme::Binary => binary_quantize_per_neuron(&linear.weight),
             // Q4 uses per-group scales (per-neuron not implemented for Q4);
             // fall back to grouped so kernels stay consistent.
-            QuantScheme::Q4 => quantize_q4_grouped(&linear.weight, config.group_size),
+            QuantScheme::Q4 => quantize_q4_grouped_with_threshold(
+                &linear.weight,
+                config.group_size,
+                config.zero_threshold,
+            ),
             QuantScheme::Ternary => quantize_per_neuron_with_threshold_and_scale(
                 &linear.weight,
                 config.outlier_frac,
@@ -322,6 +332,33 @@ mod tests {
         assert_eq!(recon.get_flat_f32(6), 0.0);
         assert!(recon.get_flat_f32(0) > 0.0);
         assert!(recon.get_flat_f32(3) < 0.0);
+    }
+
+    #[test]
+    fn q4_zero_threshold_propagates_through_bitlinear_paths() {
+        let data = [7.0f32, 1.49, 1.5, 0.0, -7.0, -1.49, -1.5, 0.0];
+        let w = Tensor::from_slice(&data, &[2, 4]);
+        let lin = crate::layers::Linear::from_f32(&data, &[2, 4]);
+        let cfg = QuantConfig::q4_grouped_with_threshold(4, 1.5).without_a8();
+        let paths = [
+            BitLinear::quantize(&w, &cfg),
+            BitLinear::from_linear_with_config(&lin, &cfg),
+            BitLinear::from_linear_per_neuron(&lin, &cfg),
+        ];
+
+        for bl in paths {
+            assert_eq!(bl.weight_q.config.zero_threshold, 1.5);
+            let recon = bitllm_quantization::q4_dequantize(&bl.weight_q);
+            assert_eq!(recon.get_flat_f32(1), 0.0);
+            assert_eq!(recon.get_flat_f32(2), 2.0);
+            assert_eq!(recon.get_flat_f32(5), 0.0);
+            assert_eq!(recon.get_flat_f32(6), -2.0);
+
+            let x = Tensor::from_slice(&[1.0f32, 1.0, 1.0, 1.0], &[1, 4]);
+            let out = bl.forward(&x);
+            assert!((out.as_f32_slice()[0] - 9.0).abs() < 1e-4);
+            assert!((out.as_f32_slice()[1] + 9.0).abs() < 1e-4);
+        }
     }
 
     #[test]

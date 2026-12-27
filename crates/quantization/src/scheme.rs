@@ -205,7 +205,13 @@ impl QuantConfig {
     }
 
     /// 4-bit with a custom zero-state threshold.
+    /// Weights with |w| < zero_threshold × (absmax / 7) are snapped to zero.
+    /// `zero_threshold` must be finite and >= 0.
     pub fn q4_grouped_with_threshold(group_size: usize, zero_threshold: f32) -> Self {
+        assert!(
+            zero_threshold.is_finite() && zero_threshold >= 0.0,
+            "q4 zero_threshold must be finite and >= 0 (got {zero_threshold})"
+        );
         Self {
             scheme: QuantScheme::Q4,
             outlier_frac: 0.0,
