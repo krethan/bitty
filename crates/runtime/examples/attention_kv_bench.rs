@@ -206,7 +206,7 @@ fn print_attn_table() {
     println!("\n=== Attention decode microbench (us/step, m=1) ===");
     println!(
         "{:<10} {:>6} {:>12} {:>12} {:>12} {:>12}",
-        "shape", "ctx", "fp32_scalar", "fp32_avx2", "q8_scalar", "q8_avx2"
+        "shape", "ctx", "fp32_scalar", "fp32_simd", "q8_scalar", "q8_simd"
     );
     let shapes = [
         ("smollm2", 9usize, 3usize, 64usize),
@@ -322,14 +322,7 @@ fn print_e2e() {
 }
 
 fn main() {
-    println!(
-        "attention kernels: {}",
-        if bitllm_runtime::attention_avx2_enabled() {
-            "AVX2+FMA"
-        } else {
-            "scalar"
-        }
-    );
+    println!("attention kernels: {}", bitllm_runtime::simd_backend_name());
     print_memory_table();
     print_attn_table();
     print_e2e();

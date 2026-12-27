@@ -11,6 +11,8 @@ microbenchmark. They are not estimates.
 cargo test --workspace
 
 # Decode / prefill quantized matmul microbenchmark
+# Compare backends with BITTY_SIMD_BACKEND=scalar|avx2|avx512|neon
+# BITTY_FORCE_SCALAR=1 still forces the scalar path.
 cargo run --release -p bitllm-quantization --example decode_matmul_bench
 cargo run --release -p bitllm-quantization --example prefill_matmul_bench
 
@@ -335,6 +337,44 @@ Warm TTFT restores the shared prefix and prefills only the 32-token suffix.
 Parity tests in `crates/runtime/tests/batched_prefix.rs` check batched decode
 against independent single-sequence decode (`<= 1e-4`) and prefix-cache
 prefill against uncached full prefill (`0.0` FP32 KV, `<= 1e-5` Q8 KV).
+
+## AVX-512 vs AVX2 vs scalar (this VM)
+
+This VM is an Intel Xeon with AVX-512 (`avx512f`/`bw`/`vl`/`dq`). Release
+runs of the existing microbenchmarks, selected with
+`BITTY_SIMD_BACKEND=scalar|avx2|avx512`. Times are milliseconds per
+iteration unless noted. Numbers move between runs on this 4-thread host.
+
+### Decode matmul (`m = 1`)
+
+| Kernel | Shape | Scalar | AVX2 | AVX-512 |
+|---|---|---:|---:|---:|
+| ternary f32 grouped | 1×2048×2048 | 0.516 | 0.256 | 0.235 |
+| Q4 f32 grouped | 1×2048×2048 | 1.128 | 0.355 | 0.328 |
+| ternary f32 grouped | 1×4096×4096 | 1.498 | 1.039 | 1.183 |
+| Q4 f32 grouped | 1×4096×4096 | 3.443 | 1.466 | 1.106 |
+
+### Prefill matmul (`m > 1`)
+
+| Kernel | Shape | Scalar | AVX2 | AVX-512 |
+|---|---|---:|---:|---:|
+| ternary f32 grouped | 32×2048×2048 | 8.704 | 4.440 | 2.739 |
+| Q4 f32 grouped | 32×2048×2048 | 18.129 | 4.457 | 3.430 |
+| ternary f32 grouped | 64×2048×2048 | 15.554 | 9.570 | 6.804 |
+| Q4 f32 grouped | 64×2048×2048 | 42.323 | 10.888 | 5.214 |
+
+### Batched decode (`batched_prefix_bench`, SmolLM2 shape, decode=8)
+
+| Backend | B=1 agg tok/s | B=8 agg tok/s |
+|---|---:|---:|
+| scalar | 17.85 | 25.65 |
+| AVX2 | 42.31 | 91.61 |
+| AVX-512 | 42.58 | 92.62 |
+
+Attention decode microbench (`attention_kv_bench`) is noisy on this 4-core
+VM at long context; the matmul and batched-decode tables above are the
+stable comparison. aarch64 NEON was compile-checked and the quantization /
+runtime parity tests were run under `qemu-aarch64-static`.
 
 ## Weight memory (raw packing, activations remain FP32)
 

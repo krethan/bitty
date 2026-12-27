@@ -1,7 +1,7 @@
 pub mod q4;
 pub mod qmatmul;
 pub mod scheme;
-pub(crate) mod simd;
+pub mod simd;
 pub mod storage;
 pub mod ternary;
 
@@ -12,6 +12,7 @@ pub use qmatmul::{
     quantize_binary,
 };
 pub use scheme::{OutlierMap, QuantConfig, QuantScheme, QuantizedTensor, ScaleMode};
+pub use simd::{available_simd_backends, simd_backend, simd_backend_name, SimdBackend};
 pub use storage::{ByteStorage, F32Storage, I8Storage, MappedRegion, U16Storage};
 pub use ternary::{
     binary_dequantize, binary_quantize, binary_quantize_per_neuron, quantize_grouped_with_outliers,

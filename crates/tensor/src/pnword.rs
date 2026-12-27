@@ -1,3 +1,4 @@
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 #[repr(C, align(32))]
@@ -110,37 +111,51 @@ impl PNActivation256 {
 
     #[inline]
     pub fn xor(&self, other: &Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             unsafe { self.xor_avx2(other) }
         } else {
-            let mut result_trits = [0u64; 4];
-            for (i, r) in result_trits.iter_mut().enumerate() {
-                *r = self.trits[i] ^ other.trits[i];
-            }
-            Self {
-                trits: result_trits,
-                active_mask: self.active_mask ^ other.active_mask,
-                zero_run: 0,
-                flags: self.flags,
-            }
+            self.xor_scalar(other)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.xor_scalar(other)
+    }
+
+    fn xor_scalar(&self, other: &Self) -> Self {
+        let mut result_trits = [0u64; 4];
+        for (i, r) in result_trits.iter_mut().enumerate() {
+            *r = self.trits[i] ^ other.trits[i];
+        }
+        Self {
+            trits: result_trits,
+            active_mask: self.active_mask ^ other.active_mask,
+            zero_run: 0,
+            flags: self.flags,
         }
     }
 
     #[inline]
     pub fn and(&self, other: &Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             unsafe { self.and_avx2(other) }
         } else {
-            let mut result_trits = [0u64; 4];
-            for (i, r) in result_trits.iter_mut().enumerate() {
-                *r = self.trits[i] & other.trits[i];
-            }
-            Self {
-                trits: result_trits,
-                active_mask: self.active_mask & other.active_mask,
-                zero_run: 0,
-                flags: self.flags,
-            }
+            self.and_scalar(other)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.and_scalar(other)
+    }
+
+    fn and_scalar(&self, other: &Self) -> Self {
+        let mut result_trits = [0u64; 4];
+        for (i, r) in result_trits.iter_mut().enumerate() {
+            *r = self.trits[i] & other.trits[i];
+        }
+        Self {
+            trits: result_trits,
+            active_mask: self.active_mask & other.active_mask,
+            zero_run: 0,
+            flags: self.flags,
         }
     }
 
@@ -149,6 +164,7 @@ impl PNActivation256 {
         self.active_mask.count_ones()
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn xor_avx2(&self, other: &Self) -> Self {
@@ -169,6 +185,7 @@ impl PNActivation256 {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn and_avx2(&self, other: &Self) -> Self {
@@ -213,38 +230,53 @@ impl PNWeight256 {
 
     #[inline]
     pub fn xor(&self, other: &Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             unsafe { self.xor_avx2(other) }
         } else {
-            let mut result_trits = [0u64; 4];
-            for (i, r) in result_trits.iter_mut().enumerate() {
-                *r = self.trits[i] ^ other.trits[i];
-            }
-            Self {
-                trits: result_trits,
-                scale: self.scale,
-                flags: self.flags,
-            }
+            self.xor_scalar(other)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.xor_scalar(other)
+    }
+
+    fn xor_scalar(&self, other: &Self) -> Self {
+        let mut result_trits = [0u64; 4];
+        for (i, r) in result_trits.iter_mut().enumerate() {
+            *r = self.trits[i] ^ other.trits[i];
+        }
+        Self {
+            trits: result_trits,
+            scale: self.scale,
+            flags: self.flags,
         }
     }
 
     #[inline]
     pub fn and(&self, other: &Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             unsafe { self.and_avx2(other) }
         } else {
-            let mut result_trits = [0u64; 4];
-            for (i, r) in result_trits.iter_mut().enumerate() {
-                *r = self.trits[i] & other.trits[i];
-            }
-            Self {
-                trits: result_trits,
-                scale: self.scale,
-                flags: self.flags,
-            }
+            self.and_scalar(other)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.and_scalar(other)
+    }
+
+    fn and_scalar(&self, other: &Self) -> Self {
+        let mut result_trits = [0u64; 4];
+        for (i, r) in result_trits.iter_mut().enumerate() {
+            *r = self.trits[i] & other.trits[i];
+        }
+        Self {
+            trits: result_trits,
+            scale: self.scale,
+            flags: self.flags,
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn xor_avx2(&self, other: &Self) -> Self {
@@ -264,6 +296,7 @@ impl PNWeight256 {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn and_avx2(&self, other: &Self) -> Self {
@@ -323,39 +356,53 @@ impl PNActivation512 {
 
     #[inline]
     pub fn xor(&self, other: &Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             unsafe { self.xor_avx512(other) }
         } else {
-            let mut result_trits = [0u64; 8];
-            for (i, r) in result_trits.iter_mut().enumerate() {
-                *r = self.trits[i] ^ other.trits[i];
-            }
-            Self {
-                trits: result_trits,
-                active_mask_low: self.active_mask_low ^ other.active_mask_low,
-                active_mask_high: self.active_mask_high ^ other.active_mask_high,
-                zero_run: 0,
-                flags: self.flags,
-            }
+            self.xor_scalar(other)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.xor_scalar(other)
+    }
+
+    fn xor_scalar(&self, other: &Self) -> Self {
+        let mut result_trits = [0u64; 8];
+        for (i, r) in result_trits.iter_mut().enumerate() {
+            *r = self.trits[i] ^ other.trits[i];
+        }
+        Self {
+            trits: result_trits,
+            active_mask_low: self.active_mask_low ^ other.active_mask_low,
+            active_mask_high: self.active_mask_high ^ other.active_mask_high,
+            zero_run: 0,
+            flags: self.flags,
         }
     }
 
     #[inline]
     pub fn and(&self, other: &Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             unsafe { self.and_avx512(other) }
         } else {
-            let mut result_trits = [0u64; 8];
-            for (i, r) in result_trits.iter_mut().enumerate() {
-                *r = self.trits[i] & other.trits[i];
-            }
-            Self {
-                trits: result_trits,
-                active_mask_low: self.active_mask_low & other.active_mask_low,
-                active_mask_high: self.active_mask_high & other.active_mask_high,
-                zero_run: 0,
-                flags: self.flags,
-            }
+            self.and_scalar(other)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.and_scalar(other)
+    }
+
+    fn and_scalar(&self, other: &Self) -> Self {
+        let mut result_trits = [0u64; 8];
+        for (i, r) in result_trits.iter_mut().enumerate() {
+            *r = self.trits[i] & other.trits[i];
+        }
+        Self {
+            trits: result_trits,
+            active_mask_low: self.active_mask_low & other.active_mask_low,
+            active_mask_high: self.active_mask_high & other.active_mask_high,
+            zero_run: 0,
+            flags: self.flags,
         }
     }
 
@@ -364,6 +411,7 @@ impl PNActivation512 {
         self.active_mask_low.count_ones() + self.active_mask_high.count_ones()
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
     #[inline]
     unsafe fn xor_avx512(&self, other: &Self) -> Self {
@@ -385,6 +433,7 @@ impl PNActivation512 {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
     #[inline]
     unsafe fn and_avx512(&self, other: &Self) -> Self {

@@ -7,14 +7,14 @@ BitLLM dramatically reduces memory requirements for running large language model
 ## Features
 
 - **2-bit packed ternary quantization**: Weights encoded as sign + zero bits (2 bits/weight, 16× raw compression vs FP32), approaching the theoretical 1.58-bit ternary representation
-- **Fused packed-ternary matrix multiplication**: AVX2/FMA SIMD kernels (scalar LUT fallback) operating directly on 2-bit packed data
+- **Fused packed-ternary matrix multiplication**: AVX-512, AVX2/FMA, and ARM NEON SIMD kernels (scalar LUT fallback) operating directly on 2-bit packed data
 - **INT8 activation quantization (W1A8)**: Per-token absmax activation scaling for integer accumulation
 - **Grouped quantization**: Per-group scales to handle tensors with heterogeneous magnitude bands
 - **Outlier channel correction**: Top-fraction weights kept exact in FP32 and corrected at matmul time
 - **Transformer inference**: Full LLaMA/GPT-2 architecture support with KV-cache
   (FP32 default, optional Q8 via `--kv-cache q8`), batched multi-sequence
   decode, prefix-cache reuse (`--prefix-cache-mb` / `--no-prefix-cache`),
-  and AVX2 attention kernels
+  and AVX-512 / AVX2 / NEON attention kernels
 - **OpenAI-compatible API server**: Drop-in replacement for `/v1/chat/completions`
 - **Tensor parallelism**: Multi-device model partitioning
 - **BPE tokenizer**: Built-in tokenization with special token support
@@ -35,6 +35,11 @@ cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 
 # Run tests
 cargo test --workspace
+
+# SIMD backend selection (default `auto`):
+#   BITTY_SIMD_BACKEND=auto|scalar|avx2|avx512|neon
+#   BITTY_FORCE_SCALAR=1   # forces scalar; takes precedence
+# Unsupported overrides fall back to auto.
 
 # Run the slow QAT suite (full 200-step end-to-end training, ~60s)
 cargo test -p bitllm-train -- --ignored
