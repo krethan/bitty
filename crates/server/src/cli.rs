@@ -5,7 +5,10 @@ use crate::loader::{apply_embed_compression, load_model, ModelLoadOptions};
 use crate::metrics::Metrics;
 use crate::server::{create_router, AppState};
 use crate::worker::{InferenceWorker, DEFAULT_QUEUE_CAPACITY};
-use bitllm_runtime::{Model, ModelConfig, Sampler};
+use bitllm_runtime::{
+    DrafterKind, Model, ModelConfig, Sampler, SpeculativeConfig, SpeculativeDecoder,
+    DEFAULT_NGRAM_SIZE, DEFAULT_SPECULATIVE_TOKENS,
+};
 
 #[derive(Parser)]
 #[command(
@@ -122,6 +125,88 @@ impl ModelSourceArgs {
     }
 }
 
+/// Speculative decoding flags shared by `generate` and `serve`.
+#[derive(Args, Clone, Default)]
+pub struct SpeculativeArgs {
+    /// Smaller/faster target-vocab-compatible draft checkpoint (`.bittyq`,
+    /// GGUF, or SafeTensors). Mutually exclusive with `--speculative-ngram`.
+    #[arg(long)]
+    pub draft_model: Option<String>,
+
+    /// Enable the zero-extra-model prompt-lookup / n-gram drafter.
+    #[arg(long)]
+    pub speculative_ngram: bool,
+
+    /// N-gram size for `--speculative-ngram` (default 3).
+    #[arg(long)]
+    pub speculative_ngram_size: Option<usize>,
+
+    /// Draft tokens proposed per verification step (default 4 when a drafter
+    /// is enabled).
+    #[arg(long)]
+    pub speculative_tokens: Option<usize>,
+}
+
+impl SpeculativeArgs {
+    fn resolve(&self) -> anyhow::Result<Option<ResolvedSpeculative>> {
+        if self.draft_model.is_some() && self.speculative_ngram {
+            anyhow::bail!("pass only one of --draft-model or --speculative-ngram");
+        }
+        if self.speculative_ngram_size.is_some() && !self.speculative_ngram {
+            anyhow::bail!("--speculative-ngram-size requires --speculative-ngram");
+        }
+        let enabled = self.draft_model.is_some() || self.speculative_ngram;
+        if !enabled {
+            if self.speculative_tokens.is_some() {
+                anyhow::bail!("--speculative-tokens requires --draft-model or --speculative-ngram");
+            }
+            return Ok(None);
+        }
+        let k = self
+            .speculative_tokens
+            .unwrap_or(DEFAULT_SPECULATIVE_TOKENS)
+            .max(1);
+        if self.speculative_ngram {
+            let n = self
+                .speculative_ngram_size
+                .unwrap_or(DEFAULT_NGRAM_SIZE)
+                .max(1);
+            Ok(Some(ResolvedSpeculative {
+                draft_path: None,
+                config: SpeculativeConfig::ngram(k, n),
+            }))
+        } else {
+            Ok(Some(ResolvedSpeculative {
+                draft_path: self.draft_model.clone(),
+                config: SpeculativeConfig::draft_model(k),
+            }))
+        }
+    }
+}
+
+struct ResolvedSpeculative {
+    draft_path: Option<String>,
+    config: SpeculativeConfig,
+}
+
+fn load_draft_model(
+    path: &str,
+    source: &ModelSourceArgs,
+    target_vocab: usize,
+) -> anyhow::Result<Model> {
+    let mut opts = source.to_load_options(bitllm_tensor::Device::Cpu);
+    opts.model = Some(path.to_string());
+    opts.gguf = None;
+    opts.safetensors = None;
+    let loaded = load_model(&opts)?;
+    anyhow::ensure!(
+        loaded.model.config.vocab_size == target_vocab,
+        "draft model vocab_size {} != target vocab_size {target_vocab}",
+        loaded.model.config.vocab_size
+    );
+    Ok(loaded.model)
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
@@ -156,6 +241,9 @@ pub enum Commands {
         /// `--no-prefix-cache`.
         #[arg(long, default_value_t = 256)]
         prefix_cache_mb: usize,
+
+        #[command(flatten)]
+        speculative: SpeculativeArgs,
     },
     /// Quantize an FP32/BF16 checkpoint and write a packed `BITTYQNT1` file.
     Quantize {
@@ -190,6 +278,9 @@ pub enum Commands {
         /// Prefix-cache memory budget in MiB (default 256).
         #[arg(long, default_value_t = 256)]
         prefix_cache_mb: usize,
+
+        #[command(flatten)]
+        speculative: SpeculativeArgs,
     },
     Bench {
         #[arg(short, long, default_value = "tiny")]
@@ -222,12 +313,31 @@ pub async fn run() -> anyhow::Result<()> {
             queue_depth,
             no_prefix_cache,
             prefix_cache_mb,
+            speculative,
         } => {
             let device = resolve_device(gpu);
             let opts = source.to_load_options(device);
             let loaded = load_model(&opts)?;
             let model_name_resolved = model_name.unwrap_or(loaded.name);
             let source_label = loaded.source;
+            let spec = speculative.resolve()?;
+            let spec_worker = if let Some(resolved) = spec {
+                let draft = if let Some(path) = resolved.draft_path.as_deref() {
+                    Some(load_draft_model(
+                        path,
+                        &source,
+                        loaded.model.config.vocab_size,
+                    )?)
+                } else {
+                    None
+                };
+                Some(crate::worker::SpeculativeWorkerConfig {
+                    draft,
+                    config: resolved.config,
+                })
+            } else {
+                None
+            };
 
             let tok = load_tokenizer(tokenizer.as_deref())?;
 
@@ -240,11 +350,12 @@ pub async fn run() -> anyhow::Result<()> {
                 ))
             };
             let state = Arc::new(AppState {
-                worker: InferenceWorker::with_capacity_and_prefix_cache(
+                worker: InferenceWorker::with_capacity_prefix_and_speculative(
                     loaded.model,
                     Arc::clone(&metrics),
                     queue_depth,
                     prefix,
+                    spec_worker,
                 ),
                 tokenizer: Arc::new(tok),
                 metrics,
@@ -302,6 +413,7 @@ pub async fn run() -> anyhow::Result<()> {
             temperature,
             no_prefix_cache,
             prefix_cache_mb,
+            speculative,
         } => {
             let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
             let loaded = load_model(&opts)?;
@@ -311,6 +423,13 @@ pub async fn run() -> anyhow::Result<()> {
                     prefix_cache_mb.max(1),
                 ));
             }
+            let spec = speculative.resolve()?;
+            let mut draft = if let Some(path) = spec.as_ref().and_then(|s| s.draft_path.as_deref())
+            {
+                Some(load_draft_model(path, &source, model.config.vocab_size)?)
+            } else {
+                None
+            };
             let tok = load_tokenizer(tokenizer.as_deref())?;
             let sampler = if temperature > 0.0 {
                 Sampler::temperature(temperature)
@@ -323,7 +442,31 @@ pub async fn run() -> anyhow::Result<()> {
                 "prompt encoded to an empty token sequence"
             );
             if encoded.len() == 1 {
-                let generated = model.generate(&encoded[0], max_tokens, &sampler);
+                let generated = if let Some(resolved) = spec.as_ref() {
+                    let draft_ref = match resolved.config.drafter {
+                        DrafterKind::DraftModel => draft.as_mut(),
+                        DrafterKind::Ngram { .. } => None,
+                    };
+                    let mut decoder = SpeculativeDecoder::with_sampler(
+                        &mut model,
+                        draft_ref,
+                        resolved.config.clone(),
+                        sampler.clone(),
+                    );
+                    let tokens = decoder.generate(&encoded[0], max_tokens, None);
+                    let stats = decoder.stats();
+                    eprintln!(
+                        "speculative: proposed={} accepted={} acceptance_rate={:.3} mean_accepted_per_step={:.2} steps={}",
+                        stats.proposed,
+                        stats.accepted,
+                        stats.acceptance_rate(),
+                        stats.mean_accepted_per_step(),
+                        stats.verification_steps
+                    );
+                    tokens
+                } else {
+                    model.generate(&encoded[0], max_tokens, &sampler)
+                };
                 let text = tok.decode(&generated).unwrap_or_else(|_| {
                     generated
                         .iter()
@@ -332,6 +475,8 @@ pub async fn run() -> anyhow::Result<()> {
                         .join(" ")
                 });
                 println!("{text}");
+            } else if spec.is_some() {
+                anyhow::bail!("speculative decoding currently supports a single --prompt");
             } else {
                 let refs: Vec<&[u32]> = encoded.iter().map(|t| t.as_slice()).collect();
                 let outputs = model.generate_batch(&refs, max_tokens, &sampler, None);

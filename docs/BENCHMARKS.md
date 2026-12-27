@@ -29,6 +29,9 @@ cargo run --release -p bitllm-runtime --example packed_checkpoint_bench -- --all
 # Batched quantized decode throughput and prefix-cache TTFT
 cargo run --release -p bitllm-runtime --example batched_prefix_bench -- --all-shapes
 
+# Speculative decode vs standard autoregressive decode
+cargo run --release -p bitllm-runtime --example speculative_decode_bench
+
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 
@@ -337,6 +340,26 @@ Warm TTFT restores the shared prefix and prefills only the 32-token suffix.
 Parity tests in `crates/runtime/tests/batched_prefix.rs` check batched decode
 against independent single-sequence decode (`<= 1e-4`) and prefix-cache
 prefill against uncached full prefill (`0.0` FP32 KV, `<= 1e-5` Q8 KV).
+
+## Speculative decode (`speculative_decode_bench`, this VM)
+
+Synthetic ternary GQA target (`hidden=128`, 4 layers, vocab 512), prefill 16,
+decode 48, `K=4`, AVX-512 kernels. Greedy speculative output matched standard
+decode in every mode.
+
+| Mode | tok/s | acceptance | tokens/step | speedup vs AR |
+|---|---:|---:|---:|---:|
+| autoregressive | 1368.4 | — | 1.00 | 1.00× |
+| draft-model (2-layer, uncorrelated) | 365.8 | 0.000 | 0.00 | 0.27× |
+| identical same-size draft | 845.9 | 1.000 | 3.90 | 0.62× |
+| n-gram (`n=3`) | 1267.7 | 0.543 | 1.67 | 1.03× |
+
+A cheaper drafter is required for draft-model speedup: the uncorrelated 2-layer
+draft rejects immediately, and an identical same-size draft pays a full extra
+forward per proposed token. N-gram lookup has no extra model and sped up this
+repeating prompt. Parity tests in `crates/runtime/tests/speculative_decode.rs`
+check greedy identity, KV rollback, Leviathan residual sampling, prefix-cache
+composition, and mmap `.bittyq` draft/target loads.
 
 ## AVX-512 vs AVX2 vs scalar (this VM)
 

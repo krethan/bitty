@@ -66,3 +66,8 @@ pub use model::Model;
 pub use prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheStats};
 pub use quant::{apply_deploy_quantization, QuantLoadSpec, LATENT_MAGIC};
 pub use sampler::{Sampler, SamplingStrategy};
+pub use speculative::{
+    ngram_propose, residual_distribution, speculative_generate_greedy, stochastic_accept,
+    DrafterKind, SpeculativeConfig, SpeculativeDecoder, SpeculativeStats, DEFAULT_NGRAM_SIZE,
+    DEFAULT_SPECULATIVE_TOKENS,
+};

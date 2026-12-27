@@ -157,6 +157,14 @@ HuggingFace JSON or GGUF:
   by token prefix. Prefill restores the longest match of length `L < n`
   and computes only the suffix. Enabled by default on `serve`/`generate`;
   disable with `--no-prefix-cache` or size with `--prefix-cache-mb`.
+- Speculative decoding: `--draft-model` loads a vocab-compatible drafter
+  (packed `.bittyq` mmap, GGUF, or SafeTensors); `--speculative-ngram`
+  proposes continuations from trailing n-gram matches. The target verifies
+  `K` draft tokens in one multi-token forward over the live KV cache.
+  Greedy acceptance matches standard target decode; stochastic decoding
+  uses Leviathan rejection sampling. Rejected tokens are discarded with
+  O(1) KV `truncate` on both FP32 and Q8 caches. Prefix restore runs
+  before the speculative loop.
 
 `Model::quantize_with_config` (alias of `quantize_ternary_with_config`) replaces
 each FP32 `TransformerLayer` with a `BitTransformerLayer` whose seven

@@ -35,13 +35,74 @@ impl Sampler {
     }
 
     pub fn sample(&self, logits: &[f32]) -> u32 {
+        self.sample_with_rng(logits, &mut rand::thread_rng())
+    }
+
+    /// Sample using an explicit RNG (speculative decoding / tests).
+    pub fn sample_with_rng<R: Rng>(&self, logits: &[f32], rng: &mut R) -> u32 {
         match &self.strategy {
             SamplingStrategy::Greedy => greedy_sample(logits),
-            SamplingStrategy::Temperature { temperature } => temp_sample(logits, *temperature),
-            SamplingStrategy::TopK { k, temperature } => top_k_sample(logits, *k, *temperature),
-            SamplingStrategy::TopP { p, temperature } => top_p_sample(logits, *p, *temperature),
+            SamplingStrategy::Temperature { temperature } if *temperature <= 0.0 => {
+                greedy_sample(logits)
+            }
+            _ => {
+                let probs = self.distribution(logits);
+                sample_from_probs_with_rng(&probs, rng)
+            }
         }
     }
+
+    pub fn strategy(&self) -> &SamplingStrategy {
+        &self.strategy
+    }
+
+    /// True when this sampler always returns the logit argmax.
+    pub fn is_greedy(&self) -> bool {
+        match &self.strategy {
+            SamplingStrategy::Greedy => true,
+            SamplingStrategy::Temperature { temperature }
+            | SamplingStrategy::TopK { temperature, .. }
+            | SamplingStrategy::TopP { temperature, .. } => *temperature <= 0.0,
+        }
+    }
+
+    /// Next-token distribution used by [`Self::sample`]. Greedy is one-hot at
+    /// the argmax; temperature / top-k / top-p match the truncated softmax
+    /// those samplers draw from.
+    pub fn distribution(&self, logits: &[f32]) -> Vec<f32> {
+        match &self.strategy {
+            SamplingStrategy::Greedy => one_hot(logits),
+            SamplingStrategy::Temperature { temperature } => {
+                if *temperature <= 0.0 {
+                    one_hot(logits)
+                } else {
+                    softmax(logits, *temperature)
+                }
+            }
+            SamplingStrategy::TopK { k, temperature } => {
+                if *temperature <= 0.0 {
+                    one_hot(logits)
+                } else {
+                    top_k_distribution(logits, *k, *temperature)
+                }
+            }
+            SamplingStrategy::TopP { p, temperature } => {
+                if *temperature <= 0.0 {
+                    one_hot(logits)
+                } else {
+                    top_p_distribution(logits, *p, *temperature)
+                }
+            }
+        }
+    }
+}
+
+fn one_hot(logits: &[f32]) -> Vec<f32> {
+    let mut probs = vec![0.0f32; logits.len()];
+    if !probs.is_empty() {
+        probs[greedy_sample(logits) as usize] = 1.0;
+    }
+    probs
 }
 
 fn greedy_sample(logits: &[f32]) -> u32 {
@@ -49,19 +110,11 @@ fn greedy_sample(logits: &[f32]) -> u32 {
     logits.iter().position(|&v| v == max_val).unwrap_or(0) as u32
 }
 
-fn temp_sample(logits: &[f32], temperature: f32) -> u32 {
-    if temperature <= 0.0 {
-        return greedy_sample(logits);
-    }
-
-    let probs = softmax(logits, temperature);
-    sample_from_probs(&probs)
-}
-
-fn top_k_sample(logits: &[f32], k: usize, temperature: f32) -> u32 {
+fn top_k_distribution(logits: &[f32], k: usize, temperature: f32) -> Vec<f32> {
+    let mut probs = vec![0.0f32; logits.len()];
     let k = k.min(logits.len());
-    if k == 0 {
-        return 0;
+    if k == 0 || logits.is_empty() {
+        return probs;
     }
     let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
     indexed.select_nth_unstable_by(k - 1, |a, b| {
@@ -74,29 +127,23 @@ fn top_k_sample(logits: &[f32], k: usize, temperature: f32) -> u32 {
         .map(|&(_, v)| v)
         .fold(f32::NEG_INFINITY, f32::max);
     let inv_temp = 1.0 / temperature;
-    let mut probs: Vec<f32> = indexed
+    let mass: Vec<f32> = indexed
         .iter()
         .map(|&(_, v)| ((v - max_val) * inv_temp).exp())
         .collect();
-    let sum: f32 = probs.iter().sum();
-    let inv_sum = 1.0 / sum;
-    for p in probs.iter_mut() {
-        *p *= inv_sum;
+    let sum: f32 = mass.iter().sum();
+    let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    for (i, p) in mass.iter().enumerate() {
+        probs[indexed[i].0] = *p * inv_sum;
     }
-
-    let mut rng = rand::thread_rng();
-    let r: f32 = rng.gen();
-    let mut cumsum = 0.0;
-    for (i, &p) in probs.iter().enumerate() {
-        cumsum += p;
-        if r <= cumsum {
-            return indexed[i].0 as u32;
-        }
-    }
-    indexed.last().unwrap().0 as u32
+    probs
 }
 
-fn top_p_sample(logits: &[f32], p: f32, temperature: f32) -> u32 {
+fn top_p_distribution(logits: &[f32], p: f32, temperature: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; logits.len()];
+    if logits.is_empty() {
+        return out;
+    }
     let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
     indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -110,9 +157,9 @@ fn top_p_sample(logits: &[f32], p: f32, temperature: f32) -> u32 {
         probs[i] = prob;
         sum += prob;
     }
-    let inv_sum = 1.0 / sum;
-    for p in probs.iter_mut() {
-        *p *= inv_sum;
+    let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    for p_i in probs.iter_mut() {
+        *p_i *= inv_sum;
     }
 
     let mut cumsum = 0.0;
@@ -126,21 +173,11 @@ fn top_p_sample(logits: &[f32], p: f32, temperature: f32) -> u32 {
     }
 
     let sum2: f32 = probs[..cutoff].iter().sum();
-    let inv_sum2 = 1.0 / sum2;
-    for p in probs[..cutoff].iter_mut() {
-        *p *= inv_sum2;
+    let inv_sum2 = if sum2 > 0.0 { 1.0 / sum2 } else { 0.0 };
+    for i in 0..cutoff {
+        out[indexed[i].0] = probs[i] * inv_sum2;
     }
-
-    let mut rng = rand::thread_rng();
-    let r: f32 = rng.gen();
-    let mut cumsum = 0.0;
-    for (i, &prob) in probs[..cutoff].iter().enumerate() {
-        cumsum += prob;
-        if r <= cumsum {
-            return indexed[i].0 as u32;
-        }
-    }
-    indexed[cutoff - 1].0 as u32
+    out
 }
 
 pub fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
@@ -157,8 +194,10 @@ pub fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     probs
 }
 
-fn sample_from_probs(probs: &[f32]) -> u32 {
-    let mut rng = rand::thread_rng();
+pub fn sample_from_probs_with_rng<R: Rng>(probs: &[f32], rng: &mut R) -> u32 {
+    if probs.is_empty() {
+        return 0;
+    }
     let r: f32 = rng.gen();
     let mut cumsum = 0.0;
     for (i, &p) in probs.iter().enumerate() {
@@ -207,5 +246,26 @@ mod tests {
             probs_cold[2] > probs_hot[2],
             "colder temperature should concentrate more on argmax"
         );
+    }
+
+    #[test]
+    fn greedy_distribution_is_one_hot() {
+        let logits = vec![0.1, 2.0, 0.5];
+        let probs = Sampler::greedy().distribution(&logits);
+        assert_eq!(probs, vec![0.0, 1.0, 0.0]);
+        assert!(Sampler::greedy().is_greedy());
+        assert!(Sampler::temperature(0.0).is_greedy());
+        assert!(!Sampler::temperature(0.8).is_greedy());
+    }
+
+    #[test]
+    fn top_k_distribution_zeros_tail() {
+        let logits = vec![0.1, 3.0, 2.0, 0.0];
+        let probs = Sampler::top_k(2, 1.0).distribution(&logits);
+        assert_eq!(probs[0], 0.0);
+        assert_eq!(probs[3], 0.0);
+        assert!(probs[1] > 0.0 && probs[2] > 0.0);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
     }
 }
