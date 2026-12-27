@@ -95,18 +95,56 @@ fn packed_outlier_weight(
 }
 
 /// Per-token absmax int8 scales: `(act_scale, inv_scale)` with
-/// `act_scale = max(|x|) / 127`.
+/// `act_scale = max(|x|) / 127`. Zero rows use `(1, 1)`.
 #[inline]
 fn token_int8_scales(row: &[f32]) -> (f32, f32) {
-    let mut max_abs = 0.0f32;
-    for &v in row {
-        let a = v.abs();
-        if a > max_abs {
-            max_abs = a;
+    crate::act_quant::symmetric_i8_scales(crate::act_quant::absmax(row))
+}
+
+/// Quantize every activation row once and reuse the packed `i8` values
+/// across all output columns (and across `B` tokens in batched decode).
+fn quantize_matmul_acts(
+    input: &[f32],
+    m: usize,
+    k: usize,
+    weight: &QuantizedTensor,
+) -> crate::act_quant::QuantizedActs {
+    crate::act_quant::quantize_activations(
+        input,
+        m,
+        k,
+        weight.config.group_size,
+        crate::act_quant::ActQuantGranularity::PerToken,
+    )
+}
+
+/// Q4 scalar A8 uses `inv = 127 / absmax` (not `1 / (absmax/127)`). Match that
+/// so SIMD and scalar stay bit-identical.
+fn quantize_matmul_acts_q4(
+    input: &[f32],
+    m: usize,
+    k: usize,
+    weight: &QuantizedTensor,
+) -> crate::act_quant::QuantizedActs {
+    let mut acts = quantize_matmul_acts(input, m, k, weight);
+    for i in 0..m {
+        let row = &input[i * k..i * k + k];
+        let max_abs = crate::act_quant::absmax(row);
+        let inv = if max_abs == 0.0 { 1.0 } else { 127.0 / max_abs };
+        let scale = if inv == 0.0 { 1.0 } else { 1.0 / inv };
+        acts.inv_scales[i] = inv;
+        acts.scales[i] = scale;
+        crate::act_quant::quantize_row(row, &mut acts.q[i * k..i * k + k], inv);
+        let gs = weight.config.group_size;
+        let num_groups = acts.num_groups;
+        for g in 0..num_groups {
+            let t0 = if gs == 0 { 0 } else { g * gs };
+            let t1 = if gs == 0 { k } else { ((g + 1) * gs).min(k) };
+            acts.group_sums[i * num_groups + g] =
+                crate::act_quant::sum_i8(&acts.q[i * k + t0..i * k + t1]);
         }
     }
-    let act_scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
-    (act_scale, 1.0 / act_scale)
+    acts
 }
 
 /// Apply int8 outlier correction independently for each input row.
@@ -930,7 +968,7 @@ pub fn fused_ternary_int8_matmul(
     n: usize,
 ) {
     if simd::simd_kernels_enabled() {
-        fused_ternary_int8_matmul_avx2(input, weight, out, m, k, n);
+        fused_ternary_int8_matmul_simd(input, weight, out, m, k, n);
         return;
     }
 
@@ -953,9 +991,9 @@ pub fn fused_ternary_int8_matmul(
     }
 }
 
-/// AVX2 ternary A8 path: quantize each activation row once, then SIMD-accumulate
-/// over output-column chunks.
-fn fused_ternary_int8_matmul_avx2(
+/// SIMD ternary A8 path: quantize each activation row once, then integer
+/// SIMD-accumulate over output-column chunks.
+fn fused_ternary_int8_matmul_simd(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -963,18 +1001,9 @@ fn fused_ternary_int8_matmul_avx2(
     k: usize,
     n: usize,
 ) {
+    let acts = quantize_matmul_acts(input, m, k, weight);
     if m > 1 {
-        let mut act_scales = Vec::with_capacity(m);
-        let mut xq = vec![0i32; m * k];
-        for i in 0..m {
-            let in_row = &input[i * k..i * k + k];
-            let (act_scale, inv_scale) = token_int8_scales(in_row);
-            act_scales.push(act_scale);
-            for t in 0..k {
-                xq[i * k + t] = (in_row[t] * inv_scale).round().clamp(-127.0, 127.0) as i32;
-            }
-        }
-        let handled = simd::ternary_i8_gemm(&xq, &act_scales, weight, out, m, k, n);
+        let handled = simd::ternary_i8_gemm(&acts.q, &acts.scales, weight, out, m, k, n);
         debug_assert!(handled);
         apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
         return;
@@ -983,12 +1012,8 @@ fn fused_ternary_int8_matmul_avx2(
     if parallel_over_output_cols(m, n) {
         let chunk = output_col_chunk_len_simd(n);
         for i in 0..m {
-            let in_row = &input[i * k..i * k + k];
-            let (act_scale, inv_scale) = token_int8_scales(in_row);
-            let mut xq = vec![0i32; k];
-            for t in 0..k {
-                xq[t] = (in_row[t] * inv_scale).round().clamp(-127.0, 127.0) as i32;
-            }
+            let xq = acts.row(i);
+            let act_scale = acts.scale(i, 0);
             let out_row = &mut out[i * n..i * n + n];
             out_row
                 .par_chunks_mut(chunk)
@@ -997,21 +1022,18 @@ fn fused_ternary_int8_matmul_avx2(
                     let j0 = ci * chunk;
                     let j1 = j0 + out_chunk.len();
                     let handled =
-                        simd::ternary_i8_cols(&xq, act_scale, weight, out_chunk, j0, j1, k, n);
+                        simd::ternary_i8_cols(xq, act_scale, weight, out_chunk, j0, j1, k, n);
                     debug_assert!(handled);
                 });
         }
     } else {
-        input
+        acts.q
             .par_chunks(k)
             .zip(out.par_chunks_mut(n))
-            .for_each(|(in_row, out_row)| {
-                let (act_scale, inv_scale) = token_int8_scales(in_row);
-                let mut xq = vec![0i32; k];
-                for t in 0..k {
-                    xq[t] = (in_row[t] * inv_scale).round().clamp(-127.0, 127.0) as i32;
-                }
-                let handled = simd::ternary_i8_cols(&xq, act_scale, weight, out_row, 0, n, k, n);
+            .enumerate()
+            .for_each(|(i, (xq, out_row))| {
+                let handled =
+                    simd::ternary_i8_cols(xq, acts.scale(i, 0), weight, out_row, 0, n, k, n);
                 debug_assert!(handled);
             });
     }
@@ -2187,7 +2209,7 @@ pub fn fused_q4_int8_matmul(
     assert_eq!(weight.config.scheme, QuantScheme::Q4);
 
     if simd::simd_kernels_enabled() {
-        fused_q4_int8_matmul_avx2(input, weight, out, m, k, n);
+        fused_q4_int8_matmul_simd(input, weight, out, m, k, n);
         return;
     }
 
@@ -2281,9 +2303,9 @@ pub fn fused_q4_int8_matmul(
     }
 }
 
-/// AVX2 Q4 A8 path. Matches the scalar kernel's `127 / absmax` activation
-/// scale convention so integer dots dequantized with `scale / act_inv`.
-fn fused_q4_int8_matmul_avx2(
+/// SIMD Q4 A8 path. Integer dots are dequantized with `w_scale * act_scale`
+/// where `act_scale = max(|x|) / 127`.
+fn fused_q4_int8_matmul_simd(
     input: &[f32],
     weight: &QuantizedTensor,
     out: &mut [f32],
@@ -2291,31 +2313,16 @@ fn fused_q4_int8_matmul_avx2(
     k: usize,
     n: usize,
 ) {
-    let mut act_scales = Vec::with_capacity(m);
-    let mut input_q = Vec::with_capacity(m * k);
-    for i in 0..m {
-        let row = &input[i * k..i * k + k];
-        let mut absmax = 0.0f32;
-        for &v in row {
-            if v.abs() > absmax {
-                absmax = v.abs();
-            }
-        }
-        let act_scale = if absmax == 0.0 { 1.0 } else { 127.0 / absmax };
-        act_scales.push(act_scale);
-        for &v in row {
-            input_q.push((v * act_scale).round().clamp(-127.0, 127.0) as i32);
-        }
-    }
+    let acts = quantize_matmul_acts_q4(input, m, k, weight);
 
     if m > 1 {
-        let handled = simd::q4_i8_gemm(&input_q, &act_scales, weight, out, m, k, n);
+        let handled = simd::q4_i8_gemm(&acts.q, &acts.inv_scales, weight, out, m, k, n);
         debug_assert!(handled);
     } else if parallel_over_output_cols(m, n) {
         let chunk = output_col_chunk_len_simd(n);
         for i in 0..m {
-            let xq = &input_q[i * k..i * k + k];
-            let act_scale = act_scales[i];
+            let xq = acts.row(i);
+            let act_inv = acts.inv_scale(i, 0);
             let out_row = &mut out[i * n..i * n + n];
             out_row
                 .par_chunks_mut(chunk)
@@ -2323,17 +2330,18 @@ fn fused_q4_int8_matmul_avx2(
                 .for_each(|(ci, out_chunk)| {
                     let j0 = ci * chunk;
                     let j1 = j0 + out_chunk.len();
-                    let handled = simd::q4_i8_cols(xq, act_scale, weight, out_chunk, j0, j1, k, n);
+                    let handled = simd::q4_i8_cols(xq, act_inv, weight, out_chunk, j0, j1, k, n);
                     debug_assert!(handled);
                 });
         }
     } else {
-        input_q
+        acts.q
             .par_chunks(k)
             .zip(out.par_chunks_mut(n))
             .enumerate()
             .for_each(|(i, (xq, out_row))| {
-                let handled = simd::q4_i8_cols(xq, act_scales[i], weight, out_row, 0, n, k, n);
+                let handled =
+                    simd::q4_i8_cols(xq, acts.inv_scale(i, 0), weight, out_row, 0, n, k, n);
                 debug_assert!(handled);
             });
     }
@@ -2342,12 +2350,8 @@ fn fused_q4_int8_matmul_avx2(
         for i in 0..m {
             let in_row = &input[i * k..i * k + k];
             let out_row = &mut out[i * n..i * n + n];
-            let inv_scale = act_scales[i];
-            let act_scale = if inv_scale == 0.0 {
-                1.0
-            } else {
-                1.0 / inv_scale
-            };
+            let act_scale = acts.scale(i, 0);
+            let inv_scale = acts.inv_scale(i, 0);
             apply_outlier_correction(
                 out_row,
                 in_row,

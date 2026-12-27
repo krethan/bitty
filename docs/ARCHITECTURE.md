@@ -105,14 +105,22 @@ is computed **excluding** those outliers.
 
 Kernels operate on the packed bytes directly:
 
-- **Ternary / Q4 AVX2**: on x86_64 with AVX2+FMA, decode SIMD-scans consecutive
-  output columns. `vpshufb` unpacks packed bytes (ternary 2-bit fields or Q4
-  nibbles) into `{-1,0,+1}` / `[-7,7]` lanes, then FMA (f32) or i32 MAC (A8)
-  accumulates against a broadcast activation. Prefill (`m > 1`) unpacks each
-  8-column weight panel once and reuses it across up to 8 activation rows,
-  keeping the panel accumulators in registers for the `k` range. Runtime
-  detection (`is_x86_feature_detected!("avx2")` and `fma`) falls back to the
-  scalar kernels. `BITTY_FORCE_SCALAR=1` keeps the scalar path.
+- **Ternary / Q4 f32 SIMD**: AVX-512, AVX2+FMA, and NEON decode SIMD-scan
+  consecutive output columns. `vpshufb` / `vqtbl1q` unpack packed bytes into
+  `{-1,0,+1}` / `[-7,7]` lanes, then FMA accumulates against a broadcast
+  activation. Prefill (`m > 1`) unpacks each weight panel once and reuses it
+  across up to 8 activation rows.
+- **Ternary / Q4 INT8 SIMD**: activations are absmax-quantized once per token
+  to `i8 ∈ [-127,127]` (zero-safe scale) and reused across every output row.
+  x86 INT8 dots use unsigned-shifted weights (`ternary w+1 ∈ {0,1,2}`,
+  `Q4 w+8 ∈ [1,15]`) with signed activations:
+  `Σ w·a = Σ w_u8·a − zp·Σ a`. AVX-512 VNNI emits `vpdpbusd`; AVX-512BW and
+  AVX2 emit `vpmaddubsw`+`vpmaddwd`. Pair sums are bounded by `508` (ternary)
+  and `3810` (Q4), so `i16` saturation cannot occur. NEON uses signed `sdot`
+  when `dotprod` is present and `vmull_s8`+`vpaddlq_s16` otherwise.
+  Dispatch: `AVX-512 VNNI → AVX-512BW → AVX2 → scalar` on x86_64 and
+  `NEON dotprod → NEON → scalar` on aarch64. `BITTY_ACT_QUANT=fp32` keeps the
+  exact f32-activation kernels.
 - **Ternary / binary scalar**: for each group of 4 ternary weights (one packed
   byte) a 256-entry LUT maps the raw byte to the partial dot product with the
   matching input quad. The int8-activation path uses the same LUT with i32

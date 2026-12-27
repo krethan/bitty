@@ -1057,6 +1057,11 @@ fn print_inspect(path: &str, config_json: Option<&str>) -> anyhow::Result<()> {
         loaded.model.lm_head_dtype().as_str()
     );
     println!(
+        "kernels: simd={} act_quant={}",
+        bitllm_runtime::simd_backend_name(),
+        bitllm_runtime::act_quant_name(true)
+    );
+    println!(
         "chat_template: {}",
         ChatTemplateKind::Auto
             .resolve(

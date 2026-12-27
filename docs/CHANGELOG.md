@@ -15,6 +15,11 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **Dynamic INT8 activation quantization + integer SIMD dots**: per-token
+  absmax INT8 (`[-127,127]`, zero-safe) with AVX-512 / AVX2 / NEON helpers,
+  reused across every output row. Ternary (`I2_S`) and Q4 integer kernels:
+  AVX-512 VNNI `vpdpbusd`, AVX-512BW / AVX2 `vpmaddubsw`, NEON `sdot` and
+  baseline `vmull_s8`. `BITTY_ACT_QUANT=fp32|int8` selects the activation path.
 - **`bitllm pull` / `list` / standardized `bench`**: download HuggingFace Hub
   repos (single SafeTensors, sharded indexes, or `--file` GGUF) into
   `$BITTY_CACHE_DIR` or `~/.cache/bitty/models/<org>--<repo>`, with `--revision`,

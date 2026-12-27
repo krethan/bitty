@@ -5,6 +5,7 @@
 //! FMA/MAC against a broadcast activation.
 
 #![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
 #![cfg(target_arch = "aarch64")]
 
 use super::{neon_enabled, q4_from_nibble, tern_from_2bit, ternary_scale_mode, ScaleMode};
@@ -665,4 +666,4 @@ unsafe fn q4_i8_pair_16(row: *const u8, acc: *mut i32, x0: i32, x1: i32) {
 
 mod gemm;
 
-pub(crate) use gemm::{q4_f32_gemm, q4_i8_gemm, ternary_f32_gemm, ternary_i8_gemm};
+pub(crate) use gemm::{q4_f32_gemm, ternary_f32_gemm};

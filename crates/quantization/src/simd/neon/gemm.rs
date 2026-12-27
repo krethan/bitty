@@ -5,6 +5,7 @@
 //! registers for the whole `k` (or group) range.
 
 #![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
 #![cfg(target_arch = "aarch64")]
 
 use super::{q4_lut, tern_lut, unpack_q4_hi_16, unpack_q4_lo_16, unpack_ternary_16};

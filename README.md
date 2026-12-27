@@ -47,8 +47,9 @@ cargo run --release --bin bitllm -- bench --model tiny --iters 3
 cargo test --workspace
 
 # SIMD backend selection (default `auto`):
-#   BITTY_SIMD_BACKEND=auto|scalar|avx2|avx512|neon
+#   BITTY_SIMD_BACKEND=auto|scalar|avx2|avx512|avx512vnni|avx512bw|neon|neon-dotprod
 #   BITTY_FORCE_SCALAR=1   # forces scalar; takes precedence
+#   BITTY_ACT_QUANT=fp32|int8|auto   # default auto (int8 when the layer a8 flag is on)
 # Unsupported overrides fall back to auto.
 
 # Run the slow QAT suite (full 200-step end-to-end training, ~60s)

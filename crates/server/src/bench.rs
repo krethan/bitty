@@ -2,7 +2,9 @@
 
 use crate::hub::resolve_model_arg;
 use crate::loader::{load_model, ModelLoadOptions};
-use bitllm_runtime::{simd_backend_name, KvCacheDType, Model, ModelConfig, PrefixCacheConfig};
+use bitllm_runtime::{
+    act_quant_name, simd_backend_name, KvCacheDType, Model, ModelConfig, PrefixCacheConfig,
+};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Instant;
@@ -75,6 +77,7 @@ pub struct ModelSummary {
     pub file_size_bytes: u64,
     pub mmap: bool,
     pub simd_backend: String,
+    pub act_quant: String,
     pub threads: usize,
     pub kv_cache: String,
     pub layers: usize,
@@ -265,6 +268,7 @@ fn summarize_loaded(
         file_size_bytes,
         mmap,
         simd_backend: simd_backend_name().to_string(),
+        act_quant: act_quant_name(true).to_string(),
         threads: rayon::current_num_threads(),
         kv_cache: "fp32".into(),
         layers: model.config.num_layers,
@@ -479,6 +483,7 @@ pub fn format_table(report: &BenchReport) -> String {
         if m.mmap { "yes" } else { "no" }
     ));
     out.push_str(&format!("  simd:           {}\n", m.simd_backend));
+    out.push_str(&format!("  act-quant:      {}\n", m.act_quant));
     out.push_str(&format!("  threads:        {}\n", m.threads));
     out.push_str(&format!("  kv-cache:       {}\n", m.kv_cache));
     out.push_str(&format!(
@@ -536,6 +541,7 @@ pub fn format_markdown(report: &BenchReport) -> String {
     ));
     out.push_str(&format!("| mmap | {} |\n", m.mmap));
     out.push_str(&format!("| simd | {} |\n", m.simd_backend));
+    out.push_str(&format!("| act-quant | {} |\n", m.act_quant));
     out.push_str(&format!("| threads | {} |\n", m.threads));
     out.push_str(&format!("| load | {:.2} ms |\n", report.load_ms));
     out.push_str(&format!(
