@@ -1,14 +1,19 @@
 use clap::{Args, Parser, Subcommand};
 use std::sync::Arc;
 
+use crate::bench::{parse_batch_sizes, run_bench, BenchOptions};
 use crate::chat_template::ChatTemplateKind;
+use crate::hub::{
+    find_tokenizer, list_cached_models, pull_model, resolve_endpoint, resolve_model_arg,
+    resolve_token, PullOptions,
+};
 use crate::loader::{apply_embed_compression, load_model, ModelLoadOptions};
 use crate::metrics::Metrics;
 use crate::server::{create_router, AppState};
 use crate::worker::{InferenceWorker, DEFAULT_MAX_BATCH_SIZE, DEFAULT_QUEUE_CAPACITY};
 use bitllm_runtime::{
-    DrafterKind, Model, ModelConfig, Sampler, SpeculativeConfig, SpeculativeDecoder,
-    DEFAULT_NGRAM_SIZE, DEFAULT_SPECULATIVE_TOKENS,
+    DrafterKind, Model, Sampler, SpeculativeConfig, SpeculativeDecoder, DEFAULT_NGRAM_SIZE,
+    DEFAULT_SPECULATIVE_TOKENS,
 };
 
 #[derive(Parser)]
@@ -314,12 +319,76 @@ pub enum Commands {
         #[arg(long)]
         config_json: Option<String>,
     },
+    /// Download a HuggingFace Hub repo into the local cache.
+    Pull {
+        /// Hub repo id, e.g. `HuggingFaceTB/SmolLM2-135M-Instruct`.
+        repo_id: String,
+
+        /// Branch, tag, or commit SHA.
+        #[arg(long, default_value = "main")]
+        revision: String,
+
+        /// HuggingFace access token (or `HF_TOKEN`).
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Hub endpoint (or `HF_ENDPOINT`). Default `https://huggingface.co`.
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Destination directory (default: cache dir for this repo).
+        #[arg(long)]
+        output: Option<String>,
+
+        /// Specific weight file, typically a `.gguf` name.
+        #[arg(long)]
+        file: Option<String>,
+
+        /// Re-download even when a local file already matches remote size.
+        #[arg(long)]
+        force: bool,
+
+        /// After download, quantize to a packed `.bittyq` checkpoint.
+        #[arg(long)]
+        quantize: Option<String>,
+
+        /// Per-group scale block along the reduction dim (default 64).
+        #[arg(long)]
+        quant_group_size: Option<usize>,
+
+        /// Token embedding dtype written into the packed checkpoint.
+        #[arg(long, default_value = "fp32")]
+        embed_dtype: String,
+
+        /// Untied `lm_head` dtype. Defaults to `--embed-dtype`.
+        #[arg(long)]
+        lm_head_dtype: Option<String>,
+
+        /// Packed checkpoint output path (default: `<cache>/model.bittyq`).
+        #[arg(long)]
+        bittyq_output: Option<String>,
+    },
+    /// List locally cached Hub models.
+    List,
+    /// Alias for [`Commands::List`].
+    Models,
+    /// Standardized prefill / decode / batched / prefix-cache benchmark.
     Bench {
+        /// Path, cached `org/repo` id, or builtin `tiny` / `small`.
         #[arg(short, long, default_value = "tiny")]
         model: String,
 
-        #[arg(short, long, default_value = "10")]
-        iterations: usize,
+        /// Prompt / prefill length in tokens.
+        #[arg(long, default_value_t = 128)]
+        prompt_len: usize,
+
+        /// Autoregressive decode length in tokens.
+        #[arg(long, default_value_t = 64)]
+        decode_len: usize,
+
+        /// Comma-separated decode batch sizes.
+        #[arg(long, default_value = "1,4")]
+        batch_sizes: String,
 
         /// KV-cache storage: `fp32` (default) or `q8`.
         #[arg(long, default_value = "fp32")]
@@ -328,6 +397,46 @@ pub enum Commands {
         /// Shorthand for `--kv-cache q8`.
         #[arg(long)]
         kv_q8: bool,
+
+        /// Eagerly read packed `.bittyq` files instead of mmap.
+        #[arg(long)]
+        no_mmap: bool,
+
+        /// Quantize SafeTensors / GGUF / builtin models on load.
+        #[arg(long)]
+        quantize: Option<String>,
+
+        /// Per-group scale block when `--quantize` is set.
+        #[arg(long)]
+        quant_group_size: Option<usize>,
+
+        /// Shared prefix length for a warm TTFT / speedup measurement.
+        #[arg(long)]
+        prefix_len: Option<usize>,
+
+        /// Untimed warmup iterations.
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+
+        /// Timed iterations (mean).
+        #[arg(long, default_value_t = 3)]
+        iters: usize,
+
+        /// Alias for `--iters` (kept for `bench --iterations N`).
+        #[arg(short, long)]
+        iterations: Option<usize>,
+
+        /// Rayon worker threads.
+        #[arg(long)]
+        threads: Option<usize>,
+
+        /// Machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+
+        /// Markdown table report.
+        #[arg(long)]
+        markdown: bool,
     },
 }
 
@@ -374,7 +483,7 @@ pub async fn run() -> anyhow::Result<()> {
                 None
             };
 
-            let tok = load_tokenizer(tokenizer.as_deref())?;
+            let tok = load_tokenizer(tokenizer.as_deref(), source.model.as_deref())?;
             let template = ChatTemplateKind::parse(&chat_template)
                 .map_err(|e| anyhow::anyhow!(e))?
                 .resolve(&tok, &architecture);
@@ -473,7 +582,99 @@ pub async fn run() -> anyhow::Result<()> {
             );
         }
         Commands::Inspect { model, config_json } | Commands::Info { model, config_json } => {
-            print_inspect(&model, config_json.as_deref())?;
+            print_inspect(&resolve_model_arg(&model), config_json.as_deref())?;
+        }
+        Commands::Pull {
+            repo_id,
+            revision,
+            token,
+            endpoint,
+            output,
+            file,
+            force,
+            quantize,
+            quant_group_size,
+            embed_dtype,
+            lm_head_dtype,
+            bittyq_output,
+        } => {
+            let result = pull_model(&PullOptions {
+                repo_id: repo_id.clone(),
+                revision,
+                token: resolve_token(token.as_deref()),
+                endpoint: resolve_endpoint(endpoint.as_deref()),
+                output: output.map(std::path::PathBuf::from),
+                file,
+                force,
+            })?;
+            println!(
+                "Pulled {}@{} -> {}",
+                result.repo_id,
+                result.revision,
+                result.cache_dir.display()
+            );
+            println!("weights: {}", result.weights.display());
+            if let Some(scheme) = quantize {
+                let out = bittyq_output
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| result.cache_dir.join("model.bittyq"));
+                let source = ModelSourceArgs {
+                    model: Some(result.weights.display().to_string()),
+                    config: "tiny".into(),
+                    gguf: None,
+                    safetensors: None,
+                    config_json: None,
+                    quantize: Some(scheme),
+                    quant_group_size,
+                    no_quant_a8: false,
+                    quant_bitnet: false,
+                    quant_zero_threshold: None,
+                    quant_outlier_frac: None,
+                    latent: None,
+                    kv_cache: "fp32".into(),
+                    kv_q8: false,
+                    embed_dtype,
+                    lm_head_dtype,
+                    no_mmap: false,
+                };
+                let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
+                let mut loaded = load_model(&opts)?;
+                anyhow::ensure!(
+                    loaded.model.is_quantized(),
+                    "quantize did not produce packed layers"
+                );
+                apply_embed_compression(&mut loaded.model, &opts)?;
+                loaded
+                    .model
+                    .save_quantized(&out)
+                    .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", out.display()))?;
+                let nbytes = std::fs::metadata(&out)?.len();
+                println!(
+                    "Wrote packed quantized checkpoint {} ({:.2} MiB)",
+                    out.display(),
+                    nbytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        Commands::List | Commands::Models => {
+            let models = list_cached_models()?;
+            if models.is_empty() {
+                println!(
+                    "No cached models in {}",
+                    crate::hub::default_cache_root().display()
+                );
+            } else {
+                println!("{:<40} {:<22} {:>10}  path", "id", "format", "size");
+                for m in models {
+                    println!(
+                        "{:<40} {:<22} {:>8.2} MiB  {}",
+                        m.id,
+                        m.format,
+                        m.bytes as f64 / (1024.0 * 1024.0),
+                        m.path.display()
+                    );
+                }
+            }
         }
         Commands::Generate {
             source,
@@ -502,7 +703,7 @@ pub async fn run() -> anyhow::Result<()> {
             } else {
                 None
             };
-            let tok = load_tokenizer(tokenizer.as_deref())?;
+            let tok = load_tokenizer(tokenizer.as_deref(), source.model.as_deref())?;
             let sampler = if temperature > 0.0 {
                 Sampler::temperature(temperature)
             } else {
@@ -589,34 +790,38 @@ pub async fn run() -> anyhow::Result<()> {
         }
         Commands::Bench {
             model,
-            iterations,
+            prompt_len,
+            decode_len,
+            batch_sizes,
             kv_cache,
             kv_q8,
+            no_mmap,
+            quantize,
+            quant_group_size,
+            prefix_len,
+            warmup,
+            iters,
+            iterations,
+            threads,
+            json,
+            markdown,
         } => {
-            println!(
-                "Running benchmark: model={}, iterations={}",
-                model, iterations
-            );
-            let config = match model.as_str() {
-                "small" => ModelConfig::llama_small(),
-                _ => ModelConfig::tiny_test(),
-            };
-
-            let mut m = Model::new(config);
-            let dtype = bitllm_runtime::KvCacheDType::parse(if kv_q8 { "q8" } else { &kv_cache })
-                .map_err(|e| anyhow::anyhow!(e))?;
-            m.set_kv_cache_dtype(dtype);
-            let sampler = bitllm_runtime::Sampler::greedy();
-            let tokens = vec![0u32; 8];
-
-            let start = std::time::Instant::now();
-            for _ in 0..iterations {
-                let _ = m.generate(&tokens, 32, &sampler);
-            }
-            let elapsed = start.elapsed();
-
-            println!("Completed {} iterations in {:.2?}", iterations, elapsed);
-            println!("Average: {:.2?} per iteration", elapsed / iterations as u32);
+            run_bench(&BenchOptions {
+                model,
+                prompt_len,
+                decode_len,
+                batch_sizes: parse_batch_sizes(&batch_sizes)?,
+                kv_cache: if kv_q8 { "q8".into() } else { kv_cache },
+                mmap: !no_mmap,
+                quantize,
+                quant_group_size,
+                prefix_len,
+                warmup,
+                iters: iterations.unwrap_or(iters),
+                threads,
+                json,
+                markdown,
+            })?;
         }
     }
 
@@ -640,17 +845,22 @@ fn resolve_device(gpu: i32) -> bitllm_tensor::Device {
     }
 }
 
-fn load_tokenizer(path: Option<&str>) -> anyhow::Result<bitllm_tokenizer::BpeTokenizer> {
-    match path {
-        Some(path) => {
-            log::info!("Loading tokenizer from {}", path);
-            Ok(bitllm_tokenizer::BpeTokenizer::load(path)?)
-        }
-        None => {
-            log::info!("No tokenizer specified, using byte-level fallback");
-            Ok(create_byte_tokenizer())
+fn load_tokenizer(
+    path: Option<&str>,
+    model: Option<&str>,
+) -> anyhow::Result<bitllm_tokenizer::BpeTokenizer> {
+    if let Some(path) = path {
+        log::info!("Loading tokenizer from {}", path);
+        return Ok(bitllm_tokenizer::BpeTokenizer::load(path)?);
+    }
+    if let Some(model) = model {
+        if let Some(tok) = find_tokenizer(model) {
+            log::info!("Loading tokenizer from {}", tok.display());
+            return Ok(bitllm_tokenizer::BpeTokenizer::load(&tok)?);
         }
     }
+    log::info!("No tokenizer specified, using byte-level fallback");
+    Ok(create_byte_tokenizer())
 }
 
 /// Wait for SIGINT or SIGTERM, then let in-flight requests drain.
@@ -723,14 +933,14 @@ fn kv_footprint_bytes(cfg: &bitllm_runtime::ModelConfig, q8: bool) -> u64 {
 fn detect_format_label(path: &str) -> String {
     let p = std::path::Path::new(path);
     if p.is_dir() {
+        if p.join("model.bittyq").exists() {
+            return packed_format_label(&p.join("model.bittyq"));
+        }
         if p.join("model.safetensors.index.json").exists() {
             return "sharded SafeTensors".into();
         }
         if p.join("model.safetensors").exists() {
             return "SafeTensors".into();
-        }
-        if p.join("model.bittyq").exists() {
-            return packed_format_label(&p.join("model.bittyq"));
         }
         return "directory".into();
     }
@@ -770,17 +980,14 @@ fn print_inspect(path: &str, config_json: Option<&str>) -> anyhow::Result<()> {
         .and_then(|l| l.first())
         .map(|l| format!("{:?}", l.attention.q_proj.weight_q.config.scheme))
         .unwrap_or_else(|| "fp32".into());
-    let file_bytes = std::fs::metadata(path)
-        .map(|m| m.len())
-        .or_else(|_| {
-            let p = std::path::Path::new(path);
-            if p.is_dir() {
-                dir_size(p)
-            } else {
-                Ok(0)
-            }
-        })
-        .unwrap_or(0);
+    let file_bytes = {
+        let p = std::path::Path::new(path);
+        if p.is_dir() {
+            dir_size(p).unwrap_or(0)
+        } else {
+            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        }
+    };
 
     println!("path: {path}");
     println!("format: {format}");

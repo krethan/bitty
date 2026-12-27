@@ -32,6 +32,8 @@ bitllm-tokenizer = { path = "../tokenizer" }
 bitllm-tensor = { path = "../tensor" }
 bitllm-rocm = { path = "../rocm" }
 rayon.workspace = true
+# Blocking HTTPS client for `bitllm pull`. ureq + rustls avoids OpenSSL.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [features]
 default = []

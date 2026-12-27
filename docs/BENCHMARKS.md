@@ -35,8 +35,10 @@ cargo run --release -p bitllm-runtime --example speculative_decode_bench
 # Continuous batching vs sequential serving (tok/s, TTFT, ITL)
 cargo run --release -p bitllm-runtime --example continuous_batching_bench
 
-# Built-in CLI bench (tiny randomly-initialized model)
-cargo run --release --bin bitllm -- bench --model tiny --iterations 100
+# Built-in CLI bench (tiny randomly-initialized model, or a real checkpoint)
+cargo run --release --bin bitllm -- bench --model tiny --iters 3
+cargo run --release --bin bitllm -- bench --model HuggingFaceTB/SmolLM2-135M-Instruct \
+  --quantize ternary --prompt-len 128 --decode-len 64 --batch-sizes 1,4
 
 # Full synthetic harness
 cargo run --release -p bitllm-benchmarks
