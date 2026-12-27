@@ -340,6 +340,57 @@ fn sub_ln_quantized_decode_matches_prefill() {
 }
 
 #[test]
+fn simd_backends_match_scalar_e2e_decode() {
+    let tokens = [1u32, 7, 3, 9, 2, 4];
+    for backend in bitllm_quantization::available_simd_backends() {
+        if backend == bitllm_quantization::SimdBackend::Scalar {
+            continue;
+        }
+        bitllm_quantization::simd::with_simd_backend(backend, || {
+            let mut tern = quantized_model(llama_cfg(), &QuantConfig::ternary_grouped(8));
+            let simd_logits = {
+                tern.clear_cache();
+                tern.forward(&tokens)
+            };
+            let scalar_logits = bitllm_runtime::attention::with_scalar_attention(|| {
+                bitllm_quantization::simd::with_scalar_kernels(|| {
+                    bitllm_runtime::embed_quant::with_scalar_embed(|| {
+                        tern.clear_cache();
+                        tern.forward(&tokens)
+                    })
+                })
+            });
+            let diff = max_abs_diff(simd_logits.as_f32_slice(), scalar_logits.as_f32_slice());
+            assert!(
+                diff < 2e-4,
+                "{} ternary e2e vs scalar max abs diff {diff}",
+                backend.as_str()
+            );
+
+            let mut q4 = quantized_model(gemma_cfg(), &QuantConfig::q4_grouped(8));
+            let simd_q4 = {
+                q4.clear_cache();
+                q4.forward(&tokens)
+            };
+            let scalar_q4 = bitllm_runtime::attention::with_scalar_attention(|| {
+                bitllm_quantization::simd::with_scalar_kernels(|| {
+                    bitllm_runtime::embed_quant::with_scalar_embed(|| {
+                        q4.clear_cache();
+                        q4.forward(&tokens)
+                    })
+                })
+            });
+            let diff = max_abs_diff(simd_q4.as_f32_slice(), scalar_q4.as_f32_slice());
+            assert!(
+                diff < 3e-4,
+                "{} q4/gemma e2e vs scalar max abs diff {diff}",
+                backend.as_str()
+            );
+        });
+    }
+}
+
+#[test]
 fn latent_checkpoint_survives_q4_deploy() {
     let mut teacher = Model::new(llama_cfg());
     randomize_model(&mut teacher);

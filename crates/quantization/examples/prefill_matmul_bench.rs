@@ -44,16 +44,8 @@ fn main() {
         (64, 2048, 2048),
     ];
     let threads = rayon::current_num_threads();
-    let scalar = std::env::var_os("BITTY_FORCE_SCALAR").is_some();
     println!("rayon threads: {threads}");
-    println!(
-        "kernels: {}",
-        if scalar {
-            "scalar (BITTY_FORCE_SCALAR)"
-        } else {
-            "AVX2 when available"
-        }
-    );
+    println!("kernels: {}", bitllm_quantization::simd_backend_name());
     println!(
         "{:<28} {:>6} {:>6} {:>6} {:>12}",
         "kernel", "m", "k", "n", "ms/iter"

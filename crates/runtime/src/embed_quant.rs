@@ -5,7 +5,7 @@
 //! `i8` payloads with one `f32` scale per 32-dim block, matching the Q8
 //! KV-cache). Runtime keeps those buffers compressed: lookup dequantizes only
 //! the requested token row, and `lm_head` projection dots FP32 hidden states
-//! against compressed rows with AVX2+FMA when available.
+//! against compressed rows with AVX-512, AVX2+FMA, or NEON when available.
 
 use crate::kv_cache::{dequantize_q8_row, q8_n_blocks, quantize_q8_row, Q8_BLOCK};
 use bitllm_quantization::{F32Storage, I8Storage, U16Storage};
@@ -17,6 +17,12 @@ use std::sync::Arc;
 #[cfg(target_arch = "x86_64")]
 #[path = "embed_quant_avx2.rs"]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+#[path = "embed_quant_avx512.rs"]
+mod avx512;
+#[cfg(target_arch = "aarch64")]
+#[path = "embed_quant_neon.rs"]
+mod neon;
 
 /// Work (multiply-adds) below which `lm_head` stays single-threaded.
 const PAR_HEAD_WORK: usize = 32_768;
@@ -67,25 +73,12 @@ pub fn set_force_scalar(force: bool) {
 /// True when this CPU can run the AVX2+FMA embedding kernels.
 #[inline]
 pub fn cpu_has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    bitllm_quantization::simd::cpu_has_avx2_fma()
 }
 
+#[cfg(target_arch = "x86_64")]
 fn cpu_has_f16c() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        is_x86_feature_detected!("f16c")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    is_x86_feature_detected!("f16c")
 }
 
 fn force_scalar_env() -> bool {
@@ -93,18 +86,37 @@ fn force_scalar_env() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("BITTY_FORCE_SCALAR").is_some())
 }
 
+fn embed_backend() -> bitllm_quantization::SimdBackend {
+    if FORCE_SCALAR.with(|c| c.get()) || force_scalar_env() {
+        return bitllm_quantization::SimdBackend::Scalar;
+    }
+    bitllm_quantization::simd_backend()
+}
+
+/// Name of the active embedding / `lm_head` SIMD backend.
+#[inline]
+pub fn embed_simd_backend_name() -> &'static str {
+    embed_backend().as_str()
+}
+
 /// True when the AVX2 embedding / `lm_head` kernels should run.
 ///
 /// Set `BITTY_FORCE_SCALAR=1` to keep the scalar path.
 #[inline]
 pub fn embed_avx2_enabled() -> bool {
-    if FORCE_SCALAR.with(|c| c.get()) {
-        return false;
-    }
-    if force_scalar_env() {
-        return false;
-    }
-    cpu_has_avx2_fma()
+    embed_backend() == bitllm_quantization::SimdBackend::Avx2
+}
+
+/// True when the AVX-512 embedding / `lm_head` kernels should run.
+#[inline]
+pub fn embed_avx512_enabled() -> bool {
+    embed_backend() == bitllm_quantization::SimdBackend::Avx512
+}
+
+/// True when the NEON embedding / `lm_head` kernels should run.
+#[inline]
+pub fn embed_neon_enabled() -> bool {
+    embed_backend() == bitllm_quantization::SimdBackend::Neon
 }
 
 /// Run `f` with scalar embedding kernels on this thread, then restore the flag.
@@ -374,8 +386,17 @@ pub type SharedCompressed = Arc<CompressedMatrix>;
 fn f16_dot_row(x: &[f32], w: &[u16]) -> f32 {
     debug_assert_eq!(x.len(), w.len());
     #[cfg(target_arch = "x86_64")]
-    if embed_avx2_enabled() {
-        return unsafe { avx2::f16_dot(x.as_ptr(), w.as_ptr(), x.len(), cpu_has_f16c()) };
+    {
+        if embed_avx512_enabled() {
+            return unsafe { avx512::f16_dot(x.as_ptr(), w.as_ptr(), x.len(), cpu_has_f16c()) };
+        }
+        if embed_avx2_enabled() {
+            return unsafe { avx2::f16_dot(x.as_ptr(), w.as_ptr(), x.len(), cpu_has_f16c()) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if embed_neon_enabled() {
+        return unsafe { neon::f16_dot(x.as_ptr(), w.as_ptr(), x.len()) };
     }
     x.iter()
         .zip(w.iter())
@@ -389,8 +410,21 @@ fn q8_dot_row(x: &[f32], q: &[i8], scales: &[f32]) -> f32 {
     let n_blocks = q8_n_blocks(x.len());
     debug_assert_eq!(scales.len(), n_blocks);
     #[cfg(target_arch = "x86_64")]
-    if embed_avx2_enabled() {
-        return unsafe { avx2::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks) };
+    {
+        if embed_avx512_enabled() {
+            return unsafe {
+                avx512::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks)
+            };
+        }
+        if embed_avx2_enabled() {
+            return unsafe {
+                avx2::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if embed_neon_enabled() {
+        return unsafe { neon::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks) };
     }
     q8_dot_row_scalar(x, q, scales, n_blocks)
 }
@@ -576,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn avx2_matches_scalar_f16_and_q8_odd_dims() {
+    fn simd_matches_scalar_f16_and_q8_odd_dims() {
         let m_vals = [1usize, 3];
         let n = 17usize;
         let k = 37usize;
@@ -587,27 +621,32 @@ mod tests {
             .map(|i| ((i * 7) % 31) as f32 / 31.0 - 0.4)
             .collect();
 
-        for dtype in [EmbedDType::F16, EmbedDType::Q8] {
-            let mat = CompressedMatrix::from_f32(&weight, n, k, dtype);
-            let deq = mat.to_f32_vec();
-            for &m in &m_vals {
-                let h = &hidden[..m * k];
-                let mut avx = vec![0f32; m * n];
-                compressed_lm_head(h, m, k, &mat, None, &mut avx);
-                let mut scalar = vec![0f32; m * n];
-                with_scalar_embed(|| compressed_lm_head(h, m, k, &mat, None, &mut scalar));
-                let diff = max_abs(&avx, &scalar);
-                assert!(
-                    diff <= 1e-4,
-                    "{dtype:?} AVX2 vs scalar m={m} max abs {diff}"
-                );
-                let refer = reference_logits(h, m, k, &deq, n);
-                let acc = max_abs(&scalar, &refer);
-                assert!(
-                    acc <= 1e-4,
-                    "{dtype:?} scalar vs dequant reference m={m} max abs {acc}"
-                );
-            }
+        for backend in bitllm_quantization::available_simd_backends() {
+            bitllm_quantization::simd::with_simd_backend(backend, || {
+                for dtype in [EmbedDType::F16, EmbedDType::Q8] {
+                    let mat = CompressedMatrix::from_f32(&weight, n, k, dtype);
+                    let deq = mat.to_f32_vec();
+                    for &m in &m_vals {
+                        let h = &hidden[..m * k];
+                        let mut simd = vec![0f32; m * n];
+                        compressed_lm_head(h, m, k, &mat, None, &mut simd);
+                        let mut scalar = vec![0f32; m * n];
+                        with_scalar_embed(|| compressed_lm_head(h, m, k, &mat, None, &mut scalar));
+                        let diff = max_abs(&simd, &scalar);
+                        assert!(
+                            diff <= 1e-4,
+                            "{dtype:?} {} vs scalar m={m} max abs {diff}",
+                            embed_simd_backend_name()
+                        );
+                        let refer = reference_logits(h, m, k, &deq, n);
+                        let acc = max_abs(&scalar, &refer);
+                        assert!(
+                            acc <= 1e-4,
+                            "{dtype:?} scalar vs dequant reference m={m} max abs {acc}"
+                        );
+                    }
+                }
+            });
         }
     }
 }

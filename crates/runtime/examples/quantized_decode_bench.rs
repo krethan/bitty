@@ -327,11 +327,7 @@ fn run_one(args: &Args) {
         args.warmup,
         rayon::current_num_threads()
     );
-    if std::env::var_os("BITTY_FORCE_SCALAR").is_some() {
-        println!("quant kernels: scalar (BITTY_FORCE_SCALAR)");
-    } else {
-        println!("quant kernels: AVX2 when available");
-    }
+    println!("quant kernels: {}", bitllm_runtime::simd_backend_name());
     if args.gguf.is_none() && args.safetensors.is_none() {
         println!("weights: synthetic representative transformer (no external checkpoint)");
     }

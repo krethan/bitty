@@ -15,6 +15,12 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **AVX-512 and ARM NEON quantized kernels**: ternary/Q4 decode and
+  multi-token prefill, FP32/Q8 attention SDPA, and F16/Q8 `lm_head` now
+  dispatch `AVX-512 → AVX2+FMA → scalar` on x86_64 and `NEON → scalar` on
+  aarch64. `BITTY_SIMD_BACKEND=auto|scalar|avx2|avx512|neon` selects a
+  backend (`BITTY_FORCE_SCALAR=1` still forces scalar). Unsupported
+  overrides fall back to auto.
 - **Batched quantized decode**: `Model::forward_batch_decode_slots` runs
   `B` concurrent sequences (heterogeneous lengths and cache slots) as one
   `[B, k] × [k, n]` matmul so AVX2 `MR=8` ternary/Q4 GEMM unpacks each

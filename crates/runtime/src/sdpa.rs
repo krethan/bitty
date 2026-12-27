@@ -1,10 +1,10 @@
 //! Scaled dot-product attention kernels (decode and causal prefill).
 //!
-//! Hot loops dispatch to AVX2+FMA when the CPU supports it. Scalar fallbacks
-//! stay available, and `BITTY_FORCE_SCALAR=1` keeps the scalar path on the
-//! same binary. Softmax is the existing numerically stable max-subtracted
-//! form and reuses `fast_exp256` (with the overflow clamp) through
-//! [`bitllm_tensor::simd`].
+//! Hot loops dispatch to AVX-512, AVX2+FMA, or NEON when the CPU supports
+//! them. Scalar fallbacks stay available, and `BITTY_FORCE_SCALAR=1` keeps
+//! the scalar path on the same binary. Softmax is the existing numerically
+//! stable max-subtracted form and reuses `fast_exp256` (with the overflow
+//! clamp) through [`bitllm_tensor::simd`].
 
 use crate::kv_cache::{fp32_batched_bare_view, fp32_view_from_tensors, KvCache, Q8_BLOCK};
 use bitllm_tensor::simd;
@@ -14,6 +14,12 @@ use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
 #[path = "sdpa_avx2.rs"]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+#[path = "sdpa_avx512.rs"]
+mod avx512;
+#[cfg(target_arch = "aarch64")]
+#[path = "sdpa_neon.rs"]
+mod neon;
 
 use std::cell::Cell;
 
@@ -30,14 +36,13 @@ pub fn set_force_scalar(force: bool) {
 /// True when this CPU can run the AVX2+FMA attention kernels.
 #[inline]
 pub fn cpu_has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    bitllm_quantization::simd::cpu_has_avx2_fma()
+}
+
+/// True when this CPU can run the AVX-512 attention kernels.
+#[inline]
+pub fn cpu_has_avx512() -> bool {
+    bitllm_quantization::simd::cpu_has_avx512()
 }
 
 fn force_scalar_env() -> bool {
@@ -45,18 +50,43 @@ fn force_scalar_env() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("BITTY_FORCE_SCALAR").is_some())
 }
 
+fn attention_backend() -> bitllm_quantization::SimdBackend {
+    if FORCE_SCALAR.with(|c| c.get()) || force_scalar_env() {
+        return bitllm_quantization::SimdBackend::Scalar;
+    }
+    bitllm_quantization::simd_backend()
+}
+
+/// Name of the active attention SIMD backend.
+#[inline]
+pub fn attention_simd_backend_name() -> &'static str {
+    attention_backend().as_str()
+}
+
 /// True when the AVX2 attention kernels should run for this call.
 ///
 /// Set `BITTY_FORCE_SCALAR=1` to keep the scalar path.
 #[inline]
 pub fn attention_avx2_enabled() -> bool {
-    if FORCE_SCALAR.with(|c| c.get()) {
-        return false;
-    }
-    if force_scalar_env() {
-        return false;
-    }
-    cpu_has_avx2_fma()
+    attention_backend() == bitllm_quantization::SimdBackend::Avx2
+}
+
+/// True when the AVX-512 attention kernels should run for this call.
+#[inline]
+pub fn attention_avx512_enabled() -> bool {
+    attention_backend() == bitllm_quantization::SimdBackend::Avx512
+}
+
+/// True when the NEON attention kernels should run for this call.
+#[inline]
+pub fn attention_neon_enabled() -> bool {
+    attention_backend() == bitllm_quantization::SimdBackend::Neon
+}
+
+/// True when any SIMD attention backend is active.
+#[inline]
+pub fn attention_simd_enabled() -> bool {
+    attention_backend() != bitllm_quantization::SimdBackend::Scalar
 }
 
 /// Run `f` with scalar attention kernels on this thread, then restore the flag.
@@ -120,8 +150,17 @@ pub(crate) fn scale_softcap(score: f32, softcap: f32) -> f32 {
 fn f32_dot(q: &[f32], k: &[f32]) -> f32 {
     debug_assert_eq!(q.len(), k.len());
     #[cfg(target_arch = "x86_64")]
-    if attention_avx2_enabled() {
-        return unsafe { avx2::f32_dot(q.as_ptr(), k.as_ptr(), q.len()) };
+    {
+        if attention_avx512_enabled() {
+            return unsafe { avx512::f32_dot(q.as_ptr(), k.as_ptr(), q.len()) };
+        }
+        if attention_avx2_enabled() {
+            return unsafe { avx2::f32_dot(q.as_ptr(), k.as_ptr(), q.len()) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if attention_neon_enabled() {
+        return unsafe { neon::f32_dot(q.as_ptr(), k.as_ptr(), q.len()) };
     }
     q.iter().zip(k.iter()).map(|(a, b)| a * b).sum()
 }
@@ -130,8 +169,21 @@ fn f32_dot(q: &[f32], k: &[f32]) -> f32 {
 fn q8_dot(q: &[f32], k: &[i8], scales: &[f32], n_blocks: usize) -> f32 {
     debug_assert_eq!(q.len(), k.len());
     #[cfg(target_arch = "x86_64")]
-    if attention_avx2_enabled() {
-        return unsafe { avx2::q8_dot(q.as_ptr(), k.as_ptr(), scales.as_ptr(), q.len(), n_blocks) };
+    {
+        if attention_avx512_enabled() {
+            return unsafe {
+                avx512::q8_dot(q.as_ptr(), k.as_ptr(), scales.as_ptr(), q.len(), n_blocks)
+            };
+        }
+        if attention_avx2_enabled() {
+            return unsafe {
+                avx2::q8_dot(q.as_ptr(), k.as_ptr(), scales.as_ptr(), q.len(), n_blocks)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if attention_neon_enabled() {
+        return unsafe { neon::q8_dot(q.as_ptr(), k.as_ptr(), scales.as_ptr(), q.len(), n_blocks) };
     }
     q8_dot_scalar(q, k, scales, n_blocks)
 }
@@ -155,8 +207,19 @@ fn q8_dot_scalar(q: &[f32], k: &[i8], scales: &[f32], n_blocks: usize) -> f32 {
 fn f32_axpy(v: &[f32], scale: f32, acc: &mut [f32]) {
     debug_assert_eq!(v.len(), acc.len());
     #[cfg(target_arch = "x86_64")]
-    if attention_avx2_enabled() {
-        unsafe { avx2::f32_axpy(v.as_ptr(), scale, acc.as_mut_ptr(), v.len()) };
+    {
+        if attention_avx512_enabled() {
+            unsafe { avx512::f32_axpy(v.as_ptr(), scale, acc.as_mut_ptr(), v.len()) };
+            return;
+        }
+        if attention_avx2_enabled() {
+            unsafe { avx2::f32_axpy(v.as_ptr(), scale, acc.as_mut_ptr(), v.len()) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if attention_neon_enabled() {
+        unsafe { neon::f32_axpy(v.as_ptr(), scale, acc.as_mut_ptr(), v.len()) };
         return;
     }
     for i in 0..v.len() {
@@ -168,9 +231,38 @@ fn f32_axpy(v: &[f32], scale: f32, acc: &mut [f32]) {
 fn q8_axpy(v: &[i8], scales: &[f32], prob: f32, acc: &mut [f32], n_blocks: usize) {
     debug_assert_eq!(v.len(), acc.len());
     #[cfg(target_arch = "x86_64")]
-    if attention_avx2_enabled() {
+    {
+        if attention_avx512_enabled() {
+            unsafe {
+                avx512::q8_axpy(
+                    v.as_ptr(),
+                    scales.as_ptr(),
+                    prob,
+                    acc.as_mut_ptr(),
+                    v.len(),
+                    n_blocks,
+                )
+            };
+            return;
+        }
+        if attention_avx2_enabled() {
+            unsafe {
+                avx2::q8_axpy(
+                    v.as_ptr(),
+                    scales.as_ptr(),
+                    prob,
+                    acc.as_mut_ptr(),
+                    v.len(),
+                    n_blocks,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if attention_neon_enabled() {
         unsafe {
-            avx2::q8_axpy(
+            neon::q8_axpy(
                 v.as_ptr(),
                 scales.as_ptr(),
                 prob,
@@ -915,9 +1007,18 @@ mod tests {
         )
     }
 
+    fn for_each_attn_backend(mut f: impl FnMut()) {
+        for backend in bitllm_quantization::available_simd_backends() {
+            if backend == bitllm_quantization::SimdBackend::Scalar {
+                continue;
+            }
+            bitllm_quantization::simd::with_simd_backend(backend, &mut f);
+        }
+    }
+
     #[test]
-    fn fp32_avx2_matches_scalar_decode_prefill_mha_gqa_odd() {
-        if !cpu_has_avx2_fma() {
+    fn fp32_simd_matches_scalar_decode_prefill_mha_gqa_odd() {
+        if !attention_simd_enabled() {
             return;
         }
         let cases = [
@@ -932,43 +1033,56 @@ mod tests {
             // prefill MHA odd everything
             (3, 3, 9, 7, 7, 0, 1.0, 0.3),
         ];
-        for (i, &(nh, nkv, hd, seq, kv, pos, softcap, scale)) in cases.iter().enumerate() {
-            let mut cache = KvCache::new(1, 1, kv.max(seq), nkv, hd);
-            fill_cache_fp32(&mut cache, nkv, kv, hd, 11 + i as u32);
-            let q = Tensor::from_slice(
-                &patterned(nh * seq * hd, 21 + i as u32, 0.8),
-                &[nh, seq, hd],
-            );
-            let simd = run_cached(&q, &cache, nh, nkv, hd, seq, kv, pos, scale, softcap);
-            let scalar = with_scalar_attention(|| {
-                run_cached(&q, &cache, nh, nkv, hd, seq, kv, pos, scale, softcap)
-            });
-            let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
-            assert!(
-                diff <= 1e-4,
-                "fp32 avx2 vs scalar case {i}: max abs diff {diff}"
-            );
-        }
+        for_each_attn_backend(|| {
+            for (i, &(nh, nkv, hd, seq, kv, pos, softcap, scale)) in cases.iter().enumerate() {
+                let mut cache = KvCache::new(1, 1, kv.max(seq), nkv, hd);
+                fill_cache_fp32(&mut cache, nkv, kv, hd, 11 + i as u32);
+                let q = Tensor::from_slice(
+                    &patterned(nh * seq * hd, 21 + i as u32, 0.8),
+                    &[nh, seq, hd],
+                );
+                let simd = run_cached(&q, &cache, nh, nkv, hd, seq, kv, pos, scale, softcap);
+                let scalar = with_scalar_attention(|| {
+                    run_cached(&q, &cache, nh, nkv, hd, seq, kv, pos, scale, softcap)
+                });
+                let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
+                assert!(
+                    diff <= 1e-4,
+                    "fp32 {} vs scalar case {i}: max abs diff {diff}",
+                    attention_simd_backend_name()
+                );
+            }
+        });
     }
 
     #[test]
-    fn q8_avx2_matches_q8_scalar() {
-        if !cpu_has_avx2_fma() {
+    fn q8_simd_matches_q8_scalar() {
+        if !attention_simd_enabled() {
             return;
         }
-        let nh = 6;
-        let nkv = 2;
-        let hd = 7;
-        let seq = 5;
-        let kv = 5;
-        let mut cache = KvCache::with_dtype(1, 1, 8, nkv, hd, KvCacheDType::Q8);
-        fill_cache_fp32(&mut cache, nkv, kv, hd, 3);
-        let q = Tensor::from_slice(&patterned(nh * seq * hd, 4, 0.9), &[nh, seq, hd]);
-        let simd = run_cached(&q, &cache, nh, nkv, hd, seq, kv, 0, 0.3, 50.0);
-        let scalar =
-            with_scalar_attention(|| run_cached(&q, &cache, nh, nkv, hd, seq, kv, 0, 0.3, 50.0));
-        let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
-        assert!(diff <= 1e-4, "q8 avx2 vs scalar max abs diff {diff}");
+        for_each_attn_backend(|| {
+            for &(nh, nkv, hd, seq, kv) in &[
+                (6usize, 2usize, 7usize, 5usize, 5usize),
+                (4, 4, 16, 1, 17),
+                (8, 2, 32, 3, 9),
+                (3, 3, 33, 4, 4),
+            ] {
+                let mut cache =
+                    KvCache::with_dtype(1, 1, kv.max(seq) + 1, nkv, hd, KvCacheDType::Q8);
+                fill_cache_fp32(&mut cache, nkv, kv, hd, 3);
+                let q = Tensor::from_slice(&patterned(nh * seq * hd, 4, 0.9), &[nh, seq, hd]);
+                let simd = run_cached(&q, &cache, nh, nkv, hd, seq, kv, 0, 0.3, 50.0);
+                let scalar = with_scalar_attention(|| {
+                    run_cached(&q, &cache, nh, nkv, hd, seq, kv, 0, 0.3, 50.0)
+                });
+                let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
+                assert!(
+                    diff <= 1e-4,
+                    "q8 {} vs scalar hd={hd} max abs diff {diff}",
+                    attention_simd_backend_name()
+                );
+            }
+        });
     }
 
     #[test]

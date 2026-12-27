@@ -1,5 +1,9 @@
 use std::arch::aarch64::*;
 
+pub fn detect_simd_info() -> &'static str {
+    "neon"
+}
+
 /// NEON per-byte popcount using VQTBX1 nibble LUT.
 /// Each 16 input bytes produce 16 byte popcounts (widened to u32).
 #[target_feature(enable = "neon")]

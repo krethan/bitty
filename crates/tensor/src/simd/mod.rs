@@ -20,6 +20,17 @@ pub use avx2::*;
 #[cfg(target_arch = "aarch64")]
 pub use neon::*;
 
+// Tensor f32/i8 kernels stay on the scalar fallback on aarch64; NEON is used
+// for xnor-popcount here and for the quantized/attention/`lm_head` kernels in
+// the quantization and runtime crates.
+#[cfg(target_arch = "aarch64")]
+pub use scalar::{
+    f32_add, f32_add_scalar, f32_add_scalar_inplace, f32_axpy, f32_dot, f32_exp, f32_exp_inplace,
+    f32_gelu, f32_gelu_tanh, f32_gemm_nn, f32_matmul, f32_matmul_row, f32_max, f32_mul,
+    f32_mul_scaled, f32_scale, f32_scale_inplace, f32_silu, f32_silu_mul, f32_sub, f32_sum,
+    i8_dot_product,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

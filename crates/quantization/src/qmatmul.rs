@@ -153,13 +153,15 @@ fn output_col_chunk_len(n: usize) -> usize {
     n.div_ceil(threads).max(1)
 }
 
-/// SIMD decode chunks are rounded up to 32 columns so every worker starts on
-/// the same 32/8/scalar cascade the single-thread kernel uses. That keeps
-/// f32 results bit-identical across Rayon thread counts.
+/// SIMD decode chunks are rounded up to the active backend's column tile
+/// (64 AVX-512 / 32 AVX2 / 16 NEON) so every worker starts on the same
+/// cascade the single-thread kernel uses. That keeps f32 results
+/// bit-identical across Rayon thread counts.
 #[inline]
 fn output_col_chunk_len_simd(n: usize) -> usize {
+    let align = simd::simd_col_align().max(1);
     let raw = output_col_chunk_len(n);
-    raw.div_ceil(32).saturating_mul(32).max(32)
+    raw.div_ceil(align).saturating_mul(align).max(align)
 }
 
 /// Like [`parallel_matmul_rows`], but with 32-column SIMD tiles.
@@ -271,7 +273,7 @@ pub fn fused_ternary_matmul(
     k: usize,
     n: usize,
 ) {
-    if simd::avx2_enabled() {
+    if simd::simd_kernels_enabled() {
         if m > 1 && simd::ternary_f32_gemm(input, weight, out, m, k, n) {
             apply_outlier_correction(out, input, weight, m, k, n, None, None);
             return;
@@ -894,7 +896,7 @@ pub fn fused_ternary_int8_matmul(
     k: usize,
     n: usize,
 ) {
-    if simd::avx2_enabled() {
+    if simd::simd_kernels_enabled() {
         fused_ternary_int8_matmul_avx2(input, weight, out, m, k, n);
         return;
     }
@@ -2001,7 +2003,7 @@ pub fn fused_q4_matmul(
         "fused_q4_matmul called with scheme {:?}",
         weight.config.scheme
     );
-    if simd::avx2_enabled() {
+    if simd::simd_kernels_enabled() {
         if m > 1 && simd::q4_f32_gemm(input, weight, out, m, k, n) {
             apply_outlier_correction(out, input, weight, m, k, n, None, None);
             return;
@@ -2136,7 +2138,7 @@ pub fn fused_q4_int8_matmul(
 ) {
     assert_eq!(weight.config.scheme, QuantScheme::Q4);
 
-    if simd::avx2_enabled() {
+    if simd::simd_kernels_enabled() {
         fused_q4_int8_matmul_avx2(input, weight, out, m, k, n);
         return;
     }
