@@ -5,7 +5,8 @@ use bitllm_tensor::Tensor;
 ///
 /// Each weight is clipped to [-7, 7] (symmetric int4, 8 magnitude levels × 2
 /// signs = 16 values). Weights with |w| < zero_threshold × scale are snapped
-/// to zero. Two weights are packed per byte: low nibble (bits 0-3) = weight[k],
+/// to zero, where `scale = absmax / 7` is the per-row, per-group int4 step.
+/// Two weights are packed per byte: low nibble (bits 0-3) = weight[k],
 /// high nibble (bits 4-7) = weight[k+1].
 ///
 /// Nibble layout: bits 0-2 = magnitude (0..7), bit 3 = sign (0=+, 1=-).
@@ -15,9 +16,24 @@ use bitllm_tensor::Tensor;
 /// ternary quantizer: byte index is `(col/2) * num_neurons + neuron`, where col
 /// is the column (reduction-dim) index and neuron is the output row.
 pub fn quantize_q4_grouped(tensor: &Tensor, group_size: usize) -> QuantizedTensor {
+    quantize_q4_grouped_with_threshold(tensor, group_size, 0.0)
+}
+
+/// Like [`quantize_q4_grouped`], snapping weights with
+/// `|w| < zero_threshold * scale` to zero, where `scale = absmax / 7` is the
+/// per-row, per-group int4 step. `zero_threshold` must be finite and >= 0.
+pub fn quantize_q4_grouped_with_threshold(
+    tensor: &Tensor,
+    group_size: usize,
+    zero_threshold: f32,
+) -> QuantizedTensor {
     assert!(
         group_size > 0 && group_size.is_multiple_of(2),
         "q4 group_size must be > 0 and even (got {group_size})"
+    );
+    assert!(
+        zero_threshold.is_finite() && zero_threshold >= 0.0,
+        "q4 zero_threshold must be finite and >= 0 (got {zero_threshold})"
     );
 
     let src = tensor.to_f32();
@@ -68,7 +84,12 @@ pub fn quantize_q4_grouped(tensor: &Tensor, group_size: usize) -> QuantizedTenso
             let scale = scales[row * num_groups + g];
             let inv_scale = if scale == 0.0 { 1.0 } else { 1.0 / scale };
             let v = src_slice[row * k + col];
-            let nibble = q4_encode(v * inv_scale);
+            let normalized = v * inv_scale;
+            let nibble = if zero_threshold > 0.0 && normalized.abs() < zero_threshold {
+                0
+            } else {
+                q4_encode(normalized)
+            };
 
             let byte_idx = (col / 2) * num_neurons + row;
             if col % 2 == 0 {
@@ -79,7 +100,7 @@ pub fn quantize_q4_grouped(tensor: &Tensor, group_size: usize) -> QuantizedTenso
         }
     }
 
-    let config = QuantConfig::q4_grouped(group_size);
+    let config = QuantConfig::q4_grouped_with_threshold(group_size, zero_threshold);
     QuantizedTensor {
         data: data.into(),
         shape: tensor.shape().to_vec(),
@@ -289,5 +310,99 @@ mod tests {
             qt.scales[2],
             qt.scales[0]
         );
+    }
+
+    #[test]
+    fn test_q4_zero_threshold_snaps_small_weights_and_keeps_scale() {
+        let data = [7.0f32, 1.49, 1.5, 0.0, -7.0, -1.49, -1.5, 0.0];
+        let t = Tensor::from_slice(&data, &[8]);
+        let plain = quantize_q4_grouped(&t, 8);
+        let thresh = quantize_q4_grouped_with_threshold(&t, 8, 1.5);
+
+        assert_ne!(plain.data.as_slice(), thresh.data.as_slice());
+        assert_eq!(plain.scales, thresh.scales);
+        assert_eq!(thresh.config.zero_threshold, 1.5);
+
+        let recon = q4_dequantize(&thresh);
+        assert_eq!(recon.get_flat_f32(0), 7.0);
+        assert_eq!(recon.get_flat_f32(1), 0.0);
+        assert_eq!(recon.get_flat_f32(2), 2.0);
+        assert_eq!(recon.get_flat_f32(3), 0.0);
+        assert_eq!(recon.get_flat_f32(4), -7.0);
+        assert_eq!(recon.get_flat_f32(5), 0.0);
+        assert_eq!(recon.get_flat_f32(6), -2.0);
+        assert_eq!(recon.get_flat_f32(7), 0.0);
+
+        let recon_plain = q4_dequantize(&plain);
+        assert_eq!(recon_plain.get_flat_f32(1), 1.0);
+        assert_eq!(recon_plain.get_flat_f32(5), -1.0);
+    }
+
+    #[test]
+    fn test_q4_zero_threshold_boundary_is_strict() {
+        let data = [7.0f32, 0.5, 0.499999, 0.0];
+        let t = Tensor::from_slice(&data, &[4]);
+        let qt = quantize_q4_grouped_with_threshold(&t, 4, 0.5);
+        let recon = q4_dequantize(&qt);
+        assert_eq!(qt.scales[0], 1.0);
+        assert_eq!(recon.get_flat_f32(0), 7.0);
+        assert_eq!(recon.get_flat_f32(1), 1.0);
+        assert_eq!(recon.get_flat_f32(2), 0.0);
+        assert_eq!(recon.get_flat_f32(3), 0.0);
+    }
+
+    #[test]
+    fn test_q4_zero_threshold_is_relative_to_each_group_scale() {
+        let data = [
+            7.0f32, 1.49, 1.5, 0.0, // row 0 group 0: scale = 1.0
+            0.07, 0.0149, 0.015, 0.0, // row 0 group 1: scale = 0.01
+            -7.0, -1.49, -1.5, 0.0, // row 1 group 0
+            -0.07, -0.0149, -0.015, 0.0, // row 1 group 1
+        ];
+        let t = Tensor::from_slice(&data, &[2, 8]);
+        let qt = quantize_q4_grouped_with_threshold(&t, 4, 1.5);
+        let recon = q4_dequantize(&qt);
+
+        assert!((qt.scales[0] - 1.0).abs() < 1e-6);
+        assert!((qt.scales[1] - 0.01).abs() < 1e-6);
+        assert_eq!(recon.get_flat_f32(1), 0.0);
+        assert_eq!(recon.get_flat_f32(2), 2.0);
+        assert_eq!(recon.get_flat_f32(5), 0.0);
+        assert!((recon.get_flat_f32(6) - 0.02).abs() < 1e-6);
+        assert_eq!(recon.get_flat_f32(9), 0.0);
+        assert_eq!(recon.get_flat_f32(10), -2.0);
+        assert_eq!(recon.get_flat_f32(13), 0.0);
+        assert!((recon.get_flat_f32(14) + 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_q4_zero_threshold_zero_matches_legacy() {
+        let data: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.37).collect();
+        let t = Tensor::from_slice(&data, &[2, 8]);
+        let legacy = quantize_q4_grouped(&t, 4);
+        let explicit = quantize_q4_grouped_with_threshold(&t, 4, 0.0);
+        assert_eq!(legacy.data.as_slice(), explicit.data.as_slice());
+        assert_eq!(legacy.scales, explicit.scales);
+        assert_eq!(legacy.config.zero_threshold, 0.0);
+    }
+
+    #[test]
+    fn test_q4_zero_threshold_rejects_invalid_values() {
+        let t = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[4]);
+        for invalid in [-0.1f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                quantize_q4_grouped_with_threshold(&t, 4, invalid)
+            }));
+            assert!(
+                result.is_err(),
+                "expected panic for invalid zero_threshold {invalid}"
+            );
+            let cfg_result =
+                std::panic::catch_unwind(|| QuantConfig::q4_grouped_with_threshold(4, invalid));
+            assert!(
+                cfg_result.is_err(),
+                "expected config panic for invalid zero_threshold {invalid}"
+            );
+        }
     }
 }

@@ -111,6 +111,13 @@ impl QuantLoadSpec {
                         "Q4 group size must be > 0 and even, got {group_size}"
                     ));
                 }
+                if let Some(t) = self.zero_threshold {
+                    if !t.is_finite() || t < 0.0 {
+                        return Err(format!(
+                            "Q4 zero-threshold must be finite and >= 0, got {t}"
+                        ));
+                    }
+                }
                 let mut c = QuantConfig::q4_grouped(group_size);
                 if outlier > 0.0 {
                     c.outlier_frac = outlier;
@@ -446,6 +453,46 @@ mod tests {
         assert_eq!(cfg.scheme, QuantScheme::Q4);
         assert_eq!(cfg.group_size, 16);
         assert!(!cfg.a8);
+    }
+
+    #[test]
+    fn q4_spec_rejects_invalid_zero_threshold() {
+        for t in [-0.1f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let spec = QuantLoadSpec {
+                zero_threshold: Some(t),
+                ..QuantLoadSpec::q4()
+            };
+            assert!(
+                spec.to_quant_config().is_err(),
+                "expected error for invalid Q4 zero_threshold {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn q4_deploy_quantization_honors_zero_threshold() {
+        let pattern = [7.0f32, 1.49, 1.5, 0.0];
+        let data: Vec<f32> = (0..64 * 64).map(|i| pattern[i % 4]).collect();
+        let weight = bitllm_tensor::Tensor::from_slice(&data, &[64, 64]);
+
+        let quantize = |threshold: Option<f32>| {
+            let mut model = Model::new(ModelConfig::tiny_test());
+            model.layers[0].attention.q_proj.weight = weight.clone();
+            let spec = QuantLoadSpec {
+                zero_threshold: threshold,
+                ..QuantLoadSpec::q4()
+            };
+            apply_deploy_quantization(&mut model, Some(&spec), None).unwrap();
+            let q_proj = &model.bit_layers.unwrap()[0].attention.q_proj;
+            assert_eq!(
+                q_proj.weight_q.config.zero_threshold,
+                threshold.unwrap_or(0.0)
+            );
+            bitllm_quantization::q4_dequantize(&q_proj.weight_q).get_flat_f32(1)
+        };
+
+        assert_eq!(quantize(None), 1.0);
+        assert_eq!(quantize(Some(1.5)), 0.0);
     }
 
     #[test]
