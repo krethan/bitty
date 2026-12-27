@@ -392,14 +392,14 @@ mod tests {
             let k_bytes = k.div_ceil(8);
             for j in 0..n {
                 let mut expected = 0.0f32;
-                for t in 0..k {
+                for (t, &in_val) in input_data.iter().enumerate() {
                     let byte = lin.weight_q.data[j * k_bytes + t / 8];
                     let wv = if (byte >> (t % 8)) & 1 == 1 {
                         scale
                     } else {
                         -scale
                     };
-                    let xv = if input_data[t] > 0.0 { 1.0 } else { -1.0 };
+                    let xv = if in_val > 0.0 { 1.0 } else { -1.0 };
                     expected += xv * wv;
                 }
                 let got = out.as_f32_slice()[j];

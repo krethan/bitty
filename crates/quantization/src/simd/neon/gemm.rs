@@ -135,7 +135,7 @@ unsafe fn ternary_f32_gemm_neon(
 ) {
     let data_addr = weight.data.as_ptr() as usize;
     let out_addr = out.as_mut_ptr() as usize;
-    let mode = ternary_scale_mode(weight, n);
+    let mode = ternary_scale_mode(weight, n, k);
     map_gemm_tiles(m, n, |r_begin, r_end, j0, j1| {
         let data = data_addr as *const u8;
         let width = j1 - j0;
@@ -143,9 +143,10 @@ unsafe fn ternary_f32_gemm_neon(
         while r0 < r_end {
             let mr = (r_end - r0).min(MR);
             match mode {
-                ScaleMode::Grouped => {
+                ScaleMode::Grouped | ScaleMode::GroupedShared => {
                     let gs = weight.config.group_size;
                     let num_groups = k.div_ceil(gs);
+                    let shared = matches!(mode, ScaleMode::GroupedShared);
                     let mut t = 0usize;
                     while t < k {
                         let g = t / gs;
@@ -169,12 +170,16 @@ unsafe fn ternary_f32_gemm_neon(
                             );
                             for r in 0..mr {
                                 for c in 0..nc {
-                                    let scale = crate::ternary::ternary_group_scale(
-                                        &weight.scales,
-                                        num_groups,
-                                        j0 + jj + c,
-                                        g,
-                                    );
+                                    let scale = if shared {
+                                        weight.scales[g]
+                                    } else {
+                                        crate::ternary::ternary_group_scale(
+                                            &weight.scales,
+                                            num_groups,
+                                            j0 + jj + c,
+                                            g,
+                                        )
+                                    };
                                     let dst = out_at(out_addr, (r0 + r) * n + j0 + jj + c);
                                     if t == 0 {
                                         *dst = acc[r * NC + c] * scale;
@@ -217,7 +222,7 @@ unsafe fn ternary_f32_gemm_neon(
                                             v *= scale;
                                         }
                                     }
-                                    ScaleMode::Grouped => {}
+                                    ScaleMode::Grouped | ScaleMode::GroupedShared => {}
                                 }
                                 *out_at(out_addr, (r0 + r) * n + j0 + jj + c) = v;
                             }
@@ -243,7 +248,7 @@ unsafe fn ternary_i8_gemm_neon(
 ) {
     let data_addr = weight.data.as_ptr() as usize;
     let out_addr = out.as_mut_ptr() as usize;
-    let mode = ternary_scale_mode(weight, n);
+    let mode = ternary_scale_mode(weight, n, k);
     map_gemm_tiles(m, n, |r_begin, r_end, j0, j1| {
         let data = data_addr as *const u8;
         let width = j1 - j0;
@@ -251,9 +256,10 @@ unsafe fn ternary_i8_gemm_neon(
         while r0 < r_end {
             let mr = (r_end - r0).min(MR);
             match mode {
-                ScaleMode::Grouped => {
+                ScaleMode::Grouped | ScaleMode::GroupedShared => {
                     let gs = weight.config.group_size;
                     let num_groups = k.div_ceil(gs);
+                    let shared = matches!(mode, ScaleMode::GroupedShared);
                     let mut t = 0usize;
                     while t < k {
                         let g = t / gs;
@@ -277,12 +283,16 @@ unsafe fn ternary_i8_gemm_neon(
                             );
                             for r in 0..mr {
                                 for c in 0..nc {
-                                    let scale = crate::ternary::ternary_group_scale(
-                                        &weight.scales,
-                                        num_groups,
-                                        j0 + jj + c,
-                                        g,
-                                    );
+                                    let scale = if shared {
+                                        weight.scales[g]
+                                    } else {
+                                        crate::ternary::ternary_group_scale(
+                                            &weight.scales,
+                                            num_groups,
+                                            j0 + jj + c,
+                                            g,
+                                        )
+                                    };
                                     let dst = out_at(out_addr, (r0 + r) * n + j0 + jj + c);
                                     let add = acc[r * NC + c] as f32 * scale;
                                     if t == 0 {
@@ -328,7 +338,7 @@ unsafe fn ternary_i8_gemm_neon(
                                 let v = match mode {
                                     ScaleMode::PerNeuron => dot * act * weight.scales[j0 + jj + c],
                                     ScaleMode::Single => dot * (act * weight.scales[0]),
-                                    ScaleMode::Grouped => dot,
+                                    ScaleMode::Grouped | ScaleMode::GroupedShared => dot,
                                 };
                                 *out_at(out_addr, (r0 + r) * n + j0 + jj + c) = v;
                             }

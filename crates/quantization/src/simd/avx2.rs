@@ -96,9 +96,14 @@ pub(crate) fn q4_i8_cols(
 }
 
 #[inline]
-pub(super) fn ternary_scale_mode(weight: &QuantizedTensor, n: usize) -> ScaleMode {
-    if weight.config.group_size > 0 {
-        ScaleMode::Grouped
+pub(super) fn ternary_scale_mode(weight: &QuantizedTensor, n: usize, k: usize) -> ScaleMode {
+    let gs = weight.config.group_size;
+    if gs > 0 {
+        if weight.scales.len() == k.div_ceil(gs) {
+            ScaleMode::GroupedShared
+        } else {
+            ScaleMode::Grouped
+        }
     } else if weight.scales.len() == n {
         ScaleMode::PerNeuron
     } else {
@@ -111,6 +116,7 @@ pub(super) enum ScaleMode {
     Single,
     PerNeuron,
     Grouped,
+    GroupedShared,
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -125,10 +131,12 @@ unsafe fn ternary_f32_cols_avx2(
 ) {
     let data = weight.data.as_ptr();
     let width = j_end - j_start;
-    match ternary_scale_mode(weight, n) {
-        ScaleMode::Grouped => {
+    let mode = ternary_scale_mode(weight, n, k);
+    match mode {
+        ScaleMode::Grouped | ScaleMode::GroupedShared => {
             let gs = weight.config.group_size;
             let num_groups = k.div_ceil(gs);
+            let shared = matches!(mode, ScaleMode::GroupedShared);
             out_chunk.fill(0.0);
             let mut gacc = vec![0.0f32; width];
             let mut t = 0usize;
@@ -137,14 +145,21 @@ unsafe fn ternary_f32_cols_avx2(
                 let t_end = ((g + 1) * gs).min(k);
                 gacc.fill(0.0);
                 ternary_f32_range(in_row, data, gacc.as_mut_ptr(), j_start, width, n, t, t_end);
-                for jj in 0..width {
-                    let scale = crate::ternary::ternary_group_scale(
-                        &weight.scales,
-                        num_groups,
-                        j_start + jj,
-                        g,
-                    );
-                    out_chunk[jj] += gacc[jj] * scale;
+                if shared {
+                    let scale = weight.scales[g];
+                    for (jj, v) in out_chunk.iter_mut().enumerate() {
+                        *v += gacc[jj] * scale;
+                    }
+                } else {
+                    for jj in 0..width {
+                        let scale = crate::ternary::ternary_group_scale(
+                            &weight.scales,
+                            num_groups,
+                            j_start + jj,
+                            g,
+                        );
+                        out_chunk[jj] += gacc[jj] * scale;
+                    }
                 }
                 t = t_end;
             }
@@ -160,8 +175,8 @@ unsafe fn ternary_f32_cols_avx2(
                 0,
                 k,
             );
-            for jj in 0..width {
-                out_chunk[jj] *= weight.scales[j_start + jj];
+            for (jj, v) in out_chunk.iter_mut().enumerate() {
+                *v *= weight.scales[j_start + jj];
             }
         }
         ScaleMode::Single => {
@@ -198,10 +213,12 @@ unsafe fn ternary_i8_cols_avx2(
 ) {
     let data = weight.data.as_ptr();
     let width = j_end - j_start;
-    match ternary_scale_mode(weight, n) {
-        ScaleMode::Grouped => {
+    let mode = ternary_scale_mode(weight, n, k);
+    match mode {
+        ScaleMode::Grouped | ScaleMode::GroupedShared => {
             let gs = weight.config.group_size;
             let num_groups = k.div_ceil(gs);
+            let shared = matches!(mode, ScaleMode::GroupedShared);
             let mut acc_i = vec![0i32; width];
             out_chunk.fill(0.0);
             let mut t = 0usize;
@@ -210,19 +227,28 @@ unsafe fn ternary_i8_cols_avx2(
                 let t_end = ((g + 1) * gs).min(k);
                 acc_i.fill(0);
                 ternary_i8_range(xq, data, acc_i.as_mut_ptr(), j_start, width, n, t, t_end);
-                for jj in 0..width {
-                    let scale = crate::ternary::ternary_group_scale(
-                        &weight.scales,
-                        num_groups,
-                        j_start + jj,
-                        g,
-                    );
-                    out_chunk[jj] += acc_i[jj] as f32 * scale;
+                if shared {
+                    let scale = act_scale * weight.scales[g];
+                    for (jj, v) in out_chunk.iter_mut().enumerate() {
+                        *v += acc_i[jj] as f32 * scale;
+                    }
+                } else {
+                    for jj in 0..width {
+                        let scale = crate::ternary::ternary_group_scale(
+                            &weight.scales,
+                            num_groups,
+                            j_start + jj,
+                            g,
+                        );
+                        out_chunk[jj] += acc_i[jj] as f32 * scale;
+                    }
                 }
                 t = t_end;
             }
-            for v in out_chunk.iter_mut() {
-                *v *= act_scale;
+            if !shared {
+                for v in out_chunk.iter_mut() {
+                    *v *= act_scale;
+                }
             }
         }
         ScaleMode::PerNeuron => {

@@ -13,9 +13,9 @@ fn main() {
 
     if has_hipcc {
         let kernel_dir = if is_wsl() {
-            "../../kernels/hip_tern"
+            "../../../kernels/hip_tern"
         } else {
-            "kernels/hip_tern"
+            "../../kernels/hip_tern"
         };
 
         let arch_flags = if is_wsl() {

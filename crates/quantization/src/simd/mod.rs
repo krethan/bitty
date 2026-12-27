@@ -423,6 +423,48 @@ mod tests {
     }
 
     #[test]
+    fn simd_matches_scalar_grouped_shared_scales() {
+        for_each_simd_backend(|backend| {
+            for &(m, k, n, gs) in &[
+                (1usize, 24usize, 16usize, 8usize),
+                (2, 64, 35, 16),
+                (5, 48, 18, 32),
+                (13, 67, 35, 8),
+                (17, 64, 16, 16),
+            ] {
+                let w = Tensor::from_slice(&patterned(n * k, 17, 2.5), &[n, k]);
+                let mut wq = quantize_ternary_with_config(&w, &QuantConfig::ternary_grouped(gs));
+                let num_groups = k.div_ceil(gs);
+                assert_eq!(wq.scales.len(), n * num_groups);
+                wq.scales = (0..num_groups)
+                    .map(|g| {
+                        (0..n)
+                            .map(|j| wq.scales[j * num_groups + g])
+                            .fold(0.0f32, f32::max)
+                    })
+                    .collect();
+                let input = patterned(m * k, 23, 1.5);
+                for a8 in [false, true] {
+                    let (s, v) = run_pair(&input, &wq, m, k, n, a8, false);
+                    let scale = s
+                        .iter()
+                        .chain(v.iter())
+                        .map(|x| x.abs())
+                        .fold(1.0f32, f32::max);
+                    let tol = 1e-6 * scale;
+                    for (i, (a, b)) in s.iter().zip(v.iter()).enumerate() {
+                        assert!(
+                            (a - b).abs() <= tol,
+                            "{} grouped shared m={m} k={k} n={n} gs={gs} a8={a8} idx={i}: scalar {a} simd {b}",
+                            backend.as_str()
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn simd_zero_input_is_zero() {
         let k = 32;
         let n = 16;
