@@ -34,6 +34,9 @@ async fn test_state(queue_capacity: usize) -> Arc<AppState> {
         metrics,
         model_name: Arc::new(tokio::sync::RwLock::new("test-model".to_string())),
         model_source: Arc::new(tokio::sync::RwLock::new("builtin:tiny".to_string())),
+        chat_template: Arc::new(tokio::sync::RwLock::new(
+            bitllm_server::chat::ChatTemplateKind::Llama3,
+        )),
     })
 }
 

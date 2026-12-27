@@ -444,108 +444,358 @@ impl GgufLoader {
 
         let tensor_data_start = self.data_offset + info.offset;
 
-        match info.ggml_type {
-            GgmlType::F32 => {
-                let n = info.dimensions.iter().product::<u64>() as usize;
-                let bytes = n * 4;
-                let data =
-                    &self.mmap[tensor_data_start as usize..tensor_data_start as usize + bytes];
-                let floats: Vec<f32> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
-                let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
-                Ok(Tensor::from_slice(&floats, &shape))
-            }
-            GgmlType::F16 => {
-                let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
-                let n = shape.iter().product::<usize>();
-                let raw = &self.mmap[tensor_data_start as usize..];
-                let floats: Vec<f32> = raw[..n * 2]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
-                    .collect();
-                Ok(Tensor::from_slice(&floats, &shape))
-            }
-            GgmlType::BF16 => {
-                let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
-                let n = shape.iter().product::<usize>();
-                let raw = &self.mmap[tensor_data_start as usize..];
-                let floats: Vec<f32> = raw[..n * 2]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
-                    .collect();
-                Ok(Tensor::from_slice(&floats, &shape))
-            }
-            GgmlType::I8 | GgmlType::Q8_0 => {
-                let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
-                let n = shape.iter().product::<usize>();
-                let raw = &self.mmap[tensor_data_start as usize..];
-                let floats: Vec<f32> = match info.ggml_type {
-                    GgmlType::I8 => (0..n).map(|i| raw[i] as i8 as f32).collect(),
-                    GgmlType::Q8_0 => {
-                        // GGML Q8_0: 2-byte f16 scale + 32 int8 values = 34 bytes per block
-                        let block_bytes = 2 + 32;
-                        let blocks = n.div_ceil(32);
-                        let mut result = Vec::with_capacity(n);
-                        for b in 0..blocks {
-                            let base = b * block_bytes;
-                            if base + block_bytes > raw.len() {
-                                break;
-                            }
-                            let scale = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
-                            let block = &raw[base + 2..base + 34];
-                            for &byte in block {
-                                if result.len() >= n {
-                                    break;
-                                }
-                                let q = byte as i8;
-                                result.push(q as f32 * scale);
-                            }
-                        }
-                        result
-                    }
-                    _ => unreachable!(),
-                };
-                Ok(Tensor::from_slice(&floats, &shape))
-            }
-            GgmlType::Q4_0 => {
-                let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
-                let n = shape.iter().product::<usize>();
-                let raw = &self.mmap[tensor_data_start as usize..];
-                let blocks = n.div_ceil(32);
-                let mut floats = Vec::with_capacity(n);
-                for b in 0..blocks {
-                    let base = b * (2 + 16);
-                    if base + 18 > raw.len() {
-                        break;
-                    }
-                    let d_bytes = [raw[base], raw[base + 1]];
-                    let scale = f16_to_f32(u16::from_le_bytes(d_bytes));
-                    let data = &raw[base + 2..base + 18];
-                    for byte in data {
-                        let lo = (byte & 0x0F) as i8 - 8;
-                        let hi = ((byte >> 4) & 0x0F) as i8 - 8;
-                        floats.push(lo as f32 * scale);
-                        floats.push(hi as f32 * scale);
-                    }
-                }
-                floats.truncate(n);
-                Ok(Tensor::from_slice(&floats, &shape))
-            }
-            other => Err(GgufError::InvalidGgmlType(other as u32)),
-        }
+        let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
+        let n = shape.iter().product::<usize>();
+        let raw = &self.mmap[tensor_data_start as usize..];
+        let floats = dequantize_ggml(info.ggml_type, raw, n)?;
+        Ok(Tensor::from_slice(&floats, &shape))
     }
 
     pub fn tensor_infos(&self) -> &[GgufTensorInfo] {
         &self.header.tensor_infos
     }
+}
+
+const QK_K: usize = 256;
+
+fn dequantize_ggml(ty: GgmlType, raw: &[u8], n: usize) -> Result<Vec<f32>, GgufError> {
+    match ty {
+        GgmlType::F32 => {
+            let bytes = n * 4;
+            if raw.len() < bytes {
+                return Err(GgufError::MissingField("truncated F32 tensor".into()));
+            }
+            Ok(raw[..bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect())
+        }
+        GgmlType::F16 => {
+            if raw.len() < n * 2 {
+                return Err(GgufError::MissingField("truncated F16 tensor".into()));
+            }
+            Ok(raw[..n * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
+                .collect())
+        }
+        GgmlType::BF16 => {
+            if raw.len() < n * 2 {
+                return Err(GgufError::MissingField("truncated BF16 tensor".into()));
+            }
+            Ok(raw[..n * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
+                .collect())
+        }
+        GgmlType::I8 => Ok((0..n)
+            .map(|i| raw.get(i).copied().unwrap_or(0) as i8 as f32)
+            .collect()),
+        GgmlType::Q8_0 => Ok(dequant_q8_0(raw, n)),
+        GgmlType::Q8_1 => Ok(dequant_q8_1(raw, n)),
+        GgmlType::Q4_0 => Ok(dequant_q4_0(raw, n)),
+        GgmlType::Q4_1 => Ok(dequant_q4_1(raw, n)),
+        GgmlType::Q5_0 => Ok(dequant_q5_0(raw, n)),
+        GgmlType::Q5_1 => Ok(dequant_q5_1(raw, n)),
+        GgmlType::Q4K => Ok(dequant_q4_k(raw, n)),
+        GgmlType::Q5K => Ok(dequant_q5_k(raw, n)),
+        GgmlType::Q6K => Ok(dequant_q6_k(raw, n)),
+        other => Err(GgufError::InvalidGgmlType(other as u32)),
+    }
+}
+
+fn dequant_q8_0(raw: &[u8], n: usize) -> Vec<f32> {
+    let block_bytes = 2 + 32;
+    let blocks = n.div_ceil(32);
+    let mut result = Vec::with_capacity(n);
+    for b in 0..blocks {
+        let base = b * block_bytes;
+        if base + block_bytes > raw.len() {
+            break;
+        }
+        let scale = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        for &byte in &raw[base + 2..base + 34] {
+            if result.len() >= n {
+                break;
+            }
+            result.push(byte as i8 as f32 * scale);
+        }
+    }
+    result
+}
+
+fn dequant_q8_1(raw: &[u8], n: usize) -> Vec<f32> {
+    let block_bytes = 4 + 32;
+    let blocks = n.div_ceil(32);
+    let mut result = Vec::with_capacity(n);
+    for b in 0..blocks {
+        let base = b * block_bytes;
+        if base + block_bytes > raw.len() {
+            break;
+        }
+        let scale = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        for &byte in &raw[base + 4..base + 36] {
+            if result.len() >= n {
+                break;
+            }
+            result.push(byte as i8 as f32 * scale);
+        }
+    }
+    result
+}
+
+fn dequant_q4_0(raw: &[u8], n: usize) -> Vec<f32> {
+    let blocks = n.div_ceil(32);
+    let mut floats = Vec::with_capacity(n);
+    for b in 0..blocks {
+        let base = b * 18;
+        if base + 18 > raw.len() {
+            break;
+        }
+        let scale = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        let qs = &raw[base + 2..base + 18];
+        for &byte in qs {
+            floats.push(((byte & 0x0F) as i8 - 8) as f32 * scale);
+        }
+        for &byte in qs {
+            floats.push((((byte >> 4) & 0x0F) as i8 - 8) as f32 * scale);
+        }
+    }
+    floats.truncate(n);
+    floats
+}
+
+fn dequant_q4_1(raw: &[u8], n: usize) -> Vec<f32> {
+    let blocks = n.div_ceil(32);
+    let mut floats = Vec::with_capacity(n);
+    for b in 0..blocks {
+        let base = b * 20;
+        if base + 20 > raw.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        let m = f16_to_f32(u16::from_le_bytes([raw[base + 2], raw[base + 3]]));
+        let qs = &raw[base + 4..base + 20];
+        for &byte in qs {
+            floats.push(d * (byte & 0x0F) as f32 + m);
+        }
+        for &byte in qs {
+            floats.push(d * ((byte >> 4) & 0x0F) as f32 + m);
+        }
+    }
+    floats.truncate(n);
+    floats
+}
+
+fn dequant_q5_0(raw: &[u8], n: usize) -> Vec<f32> {
+    let blocks = n.div_ceil(32);
+    let mut floats = Vec::with_capacity(n);
+    for b in 0..blocks {
+        let base = b * 22;
+        if base + 22 > raw.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        let qh = u32::from_le_bytes([raw[base + 2], raw[base + 3], raw[base + 4], raw[base + 5]]);
+        let qs = &raw[base + 6..base + 22];
+        for (j, &byte) in qs.iter().enumerate() {
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let x0 = ((byte as u32 & 0x0F) | xh_0) as i32 - 16;
+            floats.push(x0 as f32 * d);
+        }
+        for (j, &byte) in qs.iter().enumerate() {
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let x1 = ((byte as u32 >> 4) | xh_1) as i32 - 16;
+            floats.push(x1 as f32 * d);
+        }
+    }
+    floats.truncate(n);
+    floats
+}
+
+fn dequant_q5_1(raw: &[u8], n: usize) -> Vec<f32> {
+    let blocks = n.div_ceil(32);
+    let mut floats = Vec::with_capacity(n);
+    for b in 0..blocks {
+        let base = b * 24;
+        if base + 24 > raw.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        let m = f16_to_f32(u16::from_le_bytes([raw[base + 2], raw[base + 3]]));
+        let qh = u32::from_le_bytes([raw[base + 4], raw[base + 5], raw[base + 6], raw[base + 7]]);
+        let qs = &raw[base + 8..base + 24];
+        for (j, &byte) in qs.iter().enumerate() {
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let x0 = (byte as u32 & 0x0F) | xh_0;
+            floats.push(d * x0 as f32 + m);
+        }
+        for (j, &byte) in qs.iter().enumerate() {
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let x1 = (byte as u32 >> 4) | xh_1;
+            floats.push(d * x1 as f32 + m);
+        }
+    }
+    floats.truncate(n);
+    floats
+}
+
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+fn dequant_q4_k(raw: &[u8], n: usize) -> Vec<f32> {
+    let block_bytes = 144;
+    let blocks = n.div_ceil(QK_K);
+    let mut y = vec![0.0f32; n];
+    for i in 0..blocks {
+        let base = i * block_bytes;
+        if base + block_bytes > raw.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        let min = f16_to_f32(u16::from_le_bytes([raw[base + 2], raw[base + 3]]));
+        let scales = &raw[base + 4..base + 16];
+        let qs = &raw[base + 16..base + 144];
+        let mut q_off = 0usize;
+        let mut is = 0usize;
+        let mut out = i * QK_K;
+        for _ in 0..4 {
+            let (sc, m) = get_scale_min_k4(is, scales);
+            let d1 = d * sc as f32;
+            let m1 = min * m as f32;
+            let (sc2, m2v) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let m2 = min * m2v as f32;
+            for l in 0..32 {
+                if out + l < n {
+                    y[out + l] = d1 * (qs[q_off + l] & 0x0F) as f32 - m1;
+                }
+            }
+            for l in 0..32 {
+                if out + 32 + l < n {
+                    y[out + 32 + l] = d2 * (qs[q_off + l] >> 4) as f32 - m2;
+                }
+            }
+            q_off += 32;
+            is += 2;
+            out += 64;
+        }
+    }
+    y
+}
+
+fn dequant_q5_k(raw: &[u8], n: usize) -> Vec<f32> {
+    let block_bytes = 176;
+    let blocks = n.div_ceil(QK_K);
+    let mut y = vec![0.0f32; n];
+    for i in 0..blocks {
+        let base = i * block_bytes;
+        if base + block_bytes > raw.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
+        let min = f16_to_f32(u16::from_le_bytes([raw[base + 2], raw[base + 3]]));
+        let scales = &raw[base + 4..base + 16];
+        let qh = &raw[base + 16..base + 48];
+        let ql = &raw[base + 48..base + 176];
+        let mut ql_off = 0usize;
+        let mut is = 0usize;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        let mut out = i * QK_K;
+        for _ in 0..4 {
+            let (sc, m) = get_scale_min_k4(is, scales);
+            let d1 = d * sc as f32;
+            let m1 = min * m as f32;
+            let (sc2, m2v) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc2 as f32;
+            let m2 = min * m2v as f32;
+            for l in 0..32 {
+                if out + l < n {
+                    let hi = if qh[l] & u1 != 0 { 16 } else { 0 };
+                    y[out + l] = d1 * ((ql[ql_off + l] & 0x0F) + hi) as f32 - m1;
+                }
+            }
+            for l in 0..32 {
+                if out + 32 + l < n {
+                    let hi = if qh[l] & u2 != 0 { 16 } else { 0 };
+                    y[out + 32 + l] = d2 * ((ql[ql_off + l] >> 4) + hi) as f32 - m2;
+                }
+            }
+            ql_off += 32;
+            is += 2;
+            out += 64;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    y
+}
+
+fn dequant_q6_k(raw: &[u8], n: usize) -> Vec<f32> {
+    let block_bytes = 210;
+    let blocks = n.div_ceil(QK_K);
+    let mut y = vec![0.0f32; n];
+    for i in 0..blocks {
+        let base = i * block_bytes;
+        if base + block_bytes > raw.len() {
+            break;
+        }
+        let ql = &raw[base..base + 128];
+        let qh = &raw[base + 128..base + 192];
+        let sc = &raw[base + 192..base + 208];
+        let d = f16_to_f32(u16::from_le_bytes([raw[base + 208], raw[base + 209]]));
+        let mut ql_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut sc_off = 0usize;
+        let mut out = i * QK_K;
+        for _ in 0..2 {
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[ql_off + l] & 0x0F) | ((qh[qh_off + l] & 3) << 4)) as i8 - 32;
+                let q2 =
+                    ((ql[ql_off + l + 32] & 0x0F) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i8 - 32;
+                let q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i8 - 32;
+                let q4 =
+                    ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i8 - 32;
+                let s0 = sc[sc_off + is] as i8 as f32;
+                let s2 = sc[sc_off + is + 2] as i8 as f32;
+                let s4 = sc[sc_off + is + 4] as i8 as f32;
+                let s6 = sc[sc_off + is + 6] as i8 as f32;
+                if out + l < n {
+                    y[out + l] = d * s0 * q1 as f32;
+                }
+                if out + l + 32 < n {
+                    y[out + l + 32] = d * s2 * q2 as f32;
+                }
+                if out + l + 64 < n {
+                    y[out + l + 64] = d * s4 * q3 as f32;
+                }
+                if out + l + 96 < n {
+                    y[out + l + 96] = d * s6 * q4 as f32;
+                }
+            }
+            out += 128;
+            ql_off += 64;
+            qh_off += 32;
+            sc_off += 8;
+        }
+    }
+    y
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -629,7 +879,14 @@ impl GgufLoader {
         } else {
             Some(max_seq_len)
         };
-        let qk_norm = matches!(architecture, crate::config::Architecture::Gemma);
+        let qk_norm = matches!(architecture, crate::config::Architecture::Gemma) && !is_gemma2;
+        let sliding_window = get_u64("attention.sliding_window").map(|v| v as usize);
+        let rope_scaling = parse_gguf_rope_scaling(meta, &prefix);
+        let embed_scale = if matches!(arch, "gemma" | "gemma2") {
+            Some((hidden_size as f32).sqrt())
+        } else {
+            None
+        };
 
         Some(ModelConfig {
             vocab_size,
@@ -643,22 +900,59 @@ impl GgufLoader {
             rope_theta,
             tie_word_embeddings,
             sub_ln: false,
-            rope_scaling: None,
+            rope_scaling,
             architecture,
             activation,
             norm_type,
             use_rope,
             position_embeddings,
             qk_norm,
-            sliding_window: get_u64("attention.sliding_window").map(|v| v as usize),
+            sliding_window,
             head_dim: get_u64("attention.key_length").map(|v| v as usize),
             post_ffn_norm: is_gemma2,
             one_centered_norm: matches!(arch, "gemma" | "gemma2"),
             attn_logit_softcap: get_f32("attention.logit_softcapping"),
             final_logit_softcap: get_f32("final_logit_softcapping"),
             query_pre_attn_scalar: get_f32("attention.query_pre_attn_scalar"),
+            embed_scale,
+            post_attn_norm: is_gemma2,
+            sliding_window_alternating: is_gemma2 && sliding_window.is_some(),
         })
     }
+}
+
+fn parse_gguf_rope_scaling(
+    meta: &HashMap<String, MetadataValue>,
+    prefix: &str,
+) -> Option<crate::config::RopeScaling> {
+    let get_str = |key: &str| -> Option<String> {
+        meta.get(key)
+            .or_else(|| meta.get(&format!("{prefix}{key}")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    let get_f32 = |key: &str| -> Option<f32> {
+        meta.get(key)
+            .or_else(|| meta.get(&format!("{prefix}{key}")))
+            .and_then(|v| v.as_f32())
+    };
+    let get_u64 = |key: &str| -> Option<u64> {
+        meta.get(key)
+            .or_else(|| meta.get(&format!("{prefix}{key}")))
+            .and_then(|v| v.as_u64())
+    };
+
+    let rtype = get_str("rope.scaling.type")?;
+    let factor = get_f32("rope.scaling.factor").unwrap_or(1.0);
+    Some(crate::config::RopeScaling {
+        r#type: rtype,
+        factor,
+        low_freq_factor: get_f32("rope.scaling.low_freq_factor"),
+        high_freq_factor: get_f32("rope.scaling.high_freq_factor"),
+        original_max_position_embeddings: get_u64("rope.scaling.original_context_length")
+            .or_else(|| get_u64("rope.scaling.original_max_position_embeddings"))
+            .map(|v| v as usize),
+    })
 }
 
 pub struct GgufWeightMapper;
@@ -738,8 +1032,11 @@ impl GgufWeightMapper {
                         "ffn_down.weight" => crate::loader::WeightTarget::FfnDown { layer_idx },
                         "ffn_up.weight" => crate::loader::WeightTarget::FfnUp { layer_idx },
                         "attn_norm.weight" => crate::loader::WeightTarget::AttnNorm { layer_idx },
+                        "post_attention_norm.weight" => {
+                            crate::loader::WeightTarget::PostAttnNorm { layer_idx }
+                        }
                         "ffn_norm.weight" => crate::loader::WeightTarget::FfnNorm { layer_idx },
-                        "ffn_post_norm.weight" => {
+                        "ffn_post_norm.weight" | "post_ffw_norm.weight" => {
                             crate::loader::WeightTarget::PostFfnNorm { layer_idx }
                         }
                         _ => crate::loader::WeightTarget::Unknown(name.to_string()),

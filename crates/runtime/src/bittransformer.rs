@@ -23,6 +23,9 @@ pub struct BitTransformerLayer {
     pub ffn_gate: BitLinear,
     pub ffn_down: BitLinear,
     pub ffn_norm: RmsNorm,
+    /// Gemma-2 post-attention RMSNorm, applied to the attention output before
+    /// the residual add. Copied from the FP32 layer at quantization time.
+    pub post_attn_norm: Option<RmsNorm>,
     /// Gemma-2 post-feedforward RMSNorm, applied to the MLP output before the
     /// residual add. Copied from the FP32 layer at quantization time.
     pub post_ffn_norm: Option<RmsNorm>,
@@ -134,7 +137,7 @@ impl BitAttention {
             None => k_reshaped.shape()[1],
         };
 
-        let window = self.config.sliding_window;
+        let window = self.config.layer_sliding_window(layer_idx);
         let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
         let mut scores = vec![0.0f32; kv_seq_len];
         let mut acc = vec![0.0f32; head_dim];
@@ -246,7 +249,7 @@ impl BitAttention {
         }
 
         let max_seq_len = self.config.max_seq_len;
-        let window = self.config.sliding_window;
+        let window = self.config.layer_sliding_window(layer_idx);
         let mut scores = vec![0.0f32; max_seq_len];
         let mut acc = vec![0.0f32; head_dim];
 
@@ -316,6 +319,7 @@ impl BitTransformerLayer {
             ffn_gate,
             ffn_down,
             ffn_norm,
+            post_attn_norm: None,
             post_ffn_norm: None,
             ffn_sub_norm: None,
             config,
@@ -347,6 +351,7 @@ impl BitTransformerLayer {
         let attn_out = self
             .attention
             .forward_gpu(&normed, cache, layer_idx, slot, position, gpu, rope_cache);
+        let attn_out = self.post_attn(attn_out, gpu);
         let h = gpu_add(input, &attn_out, gpu);
 
         let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
@@ -370,6 +375,7 @@ impl BitTransformerLayer {
         let attn_out = self
             .attention
             .forward_batch_gpu(&normed, cache, layer_idx, positions, rope_cache);
+        let attn_out = self.post_attn(attn_out, gpu);
         let h = gpu_add(input, &attn_out, gpu);
 
         let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
@@ -396,6 +402,7 @@ impl BitTransformerLayer {
         let attn_out = self
             .attention
             .forward_batch_slots_gpu(&normed, cache, layer_idx, slots, positions, rope_cache);
+        let attn_out = self.post_attn(attn_out, gpu);
         let h = gpu_add(input, &attn_out, gpu);
 
         let normed2 = self.ffn_norm.forward_gpu(&h, gpu);
@@ -446,6 +453,7 @@ impl BitTransformerLayer {
             ffn_gate,
             ffn_down,
             ffn_norm: layer.ffn_norm.clone(),
+            post_attn_norm: layer.post_attn_norm.clone(),
             post_ffn_norm: layer.post_ffn_norm.clone(),
             ffn_sub_norm: if layer_config.sub_ln {
                 Some(identity_rms_norm(
@@ -472,6 +480,14 @@ impl BitTransformerLayer {
             None => activated,
         };
         self.ffn_down.forward(&activated)
+    }
+
+    /// Apply the Gemma-2 post-attention norm (if present) to the attention output.
+    fn post_attn(&self, attn_out: Tensor, gpu: Option<&GpuContext>) -> Tensor {
+        match &self.post_attn_norm {
+            Some(n) => n.forward_gpu(&attn_out, gpu),
+            None => attn_out,
+        }
     }
 
     /// Apply the Gemma-2 post-feedforward norm (if present) to the MLP output.
@@ -597,6 +613,9 @@ mod tests {
         fill_linear_pattern(&mut layer.ffn_down, 31);
         randomize_norm(&mut layer.attn_norm);
         randomize_norm(&mut layer.ffn_norm);
+        if let Some(post) = layer.post_attn_norm.as_mut() {
+            randomize_norm(post);
+        }
         if let Some(post) = layer.post_ffn_norm.as_mut() {
             randomize_norm(post);
         }
@@ -618,6 +637,9 @@ mod tests {
         randomize_linear(&mut layer.ffn_down);
         randomize_norm(&mut layer.attn_norm);
         randomize_norm(&mut layer.ffn_norm);
+        if let Some(post) = layer.post_attn_norm.as_mut() {
+            randomize_norm(post);
+        }
         if let Some(post) = layer.post_ffn_norm.as_mut() {
             randomize_norm(post);
         }
@@ -641,6 +663,7 @@ mod tests {
             ffn_gate: dequant_linear(&bit.ffn_gate),
             ffn_down: dequant_linear(&bit.ffn_down),
             ffn_norm: bit.ffn_norm.clone(),
+            post_attn_norm: bit.post_attn_norm.clone(),
             post_ffn_norm: bit.post_ffn_norm.clone(),
             config: bit.config.clone(),
         };
@@ -694,6 +717,7 @@ mod tests {
                 reference.ffn_down.bias.clone(),
             ),
             ffn_norm: reference.ffn_norm.clone(),
+            post_attn_norm: reference.post_attn_norm.clone(),
             post_ffn_norm: reference.post_ffn_norm.clone(),
             config: reference.config.clone(),
         };

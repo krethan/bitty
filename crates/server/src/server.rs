@@ -31,6 +31,7 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub model_name: Arc<tokio::sync::RwLock<String>>,
     pub model_source: Arc<tokio::sync::RwLock<String>>,
+    pub chat_template: Arc<tokio::sync::RwLock<crate::chat::ChatTemplateKind>>,
 }
 
 pub fn create_router(state: Arc<AppState>) -> Router {
@@ -106,7 +107,8 @@ async fn handle_chat_completion(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    let prompt = messages_to_prompt(&request.messages);
+    let kind = *state.chat_template.read().await;
+    let prompt = crate::chat::apply_chat_template(&request.messages, kind);
     let max_tokens = request.max_tokens.unwrap_or(256);
     let temperature = request.temperature.unwrap_or(0.7);
     let top_k = request.top_k;
@@ -383,9 +385,10 @@ async fn handle_swap_model(
         device: Device::Cpu,
     };
 
-    let (model, name, source) = tokio::task::spawn_blocking(move || {
+    let (model, name, source, template) = tokio::task::spawn_blocking(move || {
         let loaded = load_model(&opts)?;
-        anyhow::Ok((loaded.model, loaded.name, loaded.source))
+        let template = crate::chat::detect_chat_template(&loaded.model.config, None);
+        anyhow::Ok((loaded.model, loaded.name, loaded.source, template))
     })
     .await
     .map_err(|e| {
@@ -410,6 +413,7 @@ async fn handle_swap_model(
     let final_name = request.name.unwrap_or_else(|| name.clone());
     *state.model_name.write().await = final_name.clone();
     *state.model_source.write().await = source.clone();
+    *state.chat_template.write().await = template;
 
     log::info!("Model hot-swapped: {} ({})", final_name, source);
     Ok(Json(json!({
@@ -451,7 +455,10 @@ async fn handle_ws_session(mut socket: WebSocket, state: Arc<AppState>) {
 
     let prompt = match (&request.prompt, &request.messages) {
         (Some(p), _) => p.clone(),
-        (None, Some(messages)) => messages_to_prompt(messages),
+        (None, Some(messages)) => {
+            let kind = *state.chat_template.read().await;
+            crate::chat::apply_chat_template(messages, kind)
+        }
         (None, None) => {
             let _ = send_ws_frame(&mut socket, "error", "expected `prompt` or `messages`").await;
             return;
@@ -524,17 +531,6 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
         body,
     )
         .into_response()
-}
-
-fn messages_to_prompt(messages: &[ChatMessage]) -> String {
-    let mut prompt = String::new();
-    for msg in messages {
-        prompt.push_str(&msg.role);
-        prompt.push('\n');
-        prompt.push_str(&msg.content);
-        prompt.push('\n');
-    }
-    prompt
 }
 
 fn make_sampler(top_k: Option<usize>, temperature: f32) -> bitllm_runtime::Sampler {

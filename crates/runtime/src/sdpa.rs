@@ -357,7 +357,14 @@ struct HeadJob<'a> {
 fn attend_head(job: &HeadJob<'_>, h: usize, scores: &mut [f32], acc: &mut [f32], out: &mut [f32]) {
     let kv_groups = job.num_heads / job.num_kv_heads;
     let kv_h = h / kv_groups;
-    let window_len = job.kv_seq_len - job.kv_start;
+    // `kv_start` is computed from the last query of this call. Prefill must
+    // still apply the sliding window per query position: token t attends to
+    // keys in `[max(0, t+1-window), t]`, not a single suffix of the full KV.
+    let window = if job.kv_start == 0 {
+        None
+    } else {
+        Some(job.kv_seq_len.saturating_sub(job.kv_start).max(1))
+    };
     let batch_layout = job.kv.batch_layout();
     let kv_stride = job.kv.kv_stride();
     let head_dim = job.head_dim;
@@ -371,10 +378,15 @@ fn attend_head(job: &HeadJob<'_>, h: usize, scores: &mut [f32], acc: &mut [f32],
         } else {
             pos_q
         };
-        let attn_len = window_len.min((max_k + 1).saturating_sub(job.kv_start));
+        let k_end = (max_k + 1).min(job.kv_seq_len);
+        let k_start = match window {
+            Some(w) => k_end.saturating_sub(w),
+            None => 0,
+        };
+        let attn_len = k_end.saturating_sub(k_start);
 
         for (t, s) in scores.iter_mut().enumerate().take(attn_len) {
-            let pos_k = job.kv_start + t;
+            let pos_k = k_start + t;
             let dot = qk_dot(job.kv, job.slot, kv_h, pos_k, q_row, kv_stride, head_dim);
             *s = scale_softcap(dot * job.attn_scale, job.softcap);
         }
@@ -383,7 +395,7 @@ fn attend_head(job: &HeadJob<'_>, h: usize, scores: &mut [f32], acc: &mut [f32],
 
         acc[..head_dim].fill(0.0);
         for (t, &score) in scores[..attn_len].iter().enumerate() {
-            let pos_k = job.kv_start + t;
+            let pos_k = k_start + t;
             v_axpy(
                 job.kv, job.slot, kv_h, pos_k, score, acc, kv_stride, head_dim,
             );

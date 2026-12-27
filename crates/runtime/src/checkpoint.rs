@@ -87,6 +87,37 @@ pub fn is_packed_quantized_checkpoint(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Read the packed-checkpoint version and JSON header without loading tensors.
+pub fn peek_packed_header(path: &Path) -> io::Result<(u32, PackedCheckpointHeader)> {
+    let mut f = fs::File::open(path)?;
+    let mut magic = [0u8; 10];
+    f.read_exact(&mut magic)?;
+    if magic != PACKED_MAGIC {
+        return Err(invalid("not a bitty packed quantized checkpoint"));
+    }
+    let mut ver = [0u8; 4];
+    f.read_exact(&mut ver)?;
+    let version = u32::from_le_bytes(ver);
+    if !supported_packed_version(version) {
+        return Err(invalid(format!(
+            "unsupported packed checkpoint version {version}"
+        )));
+    }
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf)?;
+    let header_len = u32::from_le_bytes(len_buf);
+    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        return Err(invalid(format!(
+            "invalid checkpoint header length {header_len}"
+        )));
+    }
+    let mut header_bytes = vec![0u8; header_len as usize];
+    f.read_exact(&mut header_bytes)?;
+    let header: PackedCheckpointHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|e| invalid(format!("invalid checkpoint header JSON: {e}")))?;
+    Ok((version, header))
+}
+
 /// Detect GGUF by the `GGUF` magic.
 pub fn is_gguf_file(path: &Path) -> io::Result<bool> {
     let mut f = fs::File::open(path)?;
@@ -715,6 +746,9 @@ fn count_model_tensors(model: &Model) -> io::Result<u32> {
         n += 7; // q,k,v,o,up,gate,down packed
         n += count_norm(&layer.attn_norm);
         n += count_norm(&layer.ffn_norm);
+        if let Some(ref p) = layer.post_attn_norm {
+            n += count_norm(p);
+        }
         if let Some(ref p) = layer.post_ffn_norm {
             n += count_norm(p);
         }
@@ -1238,6 +1272,9 @@ impl Model {
                 &layer.ffn_norm,
                 &mut written,
             )?;
+            if let Some(ref n) = layer.post_attn_norm {
+                write_norm(&mut w, &format!("{p}.post_attn_norm"), n, &mut written)?;
+            }
             if let Some(ref n) = layer.post_ffn_norm {
                 write_norm(&mut w, &format!("{p}.post_ffn_norm"), n, &mut written)?;
             }
@@ -1574,6 +1611,12 @@ fn reconstruct_model(
 
         let attn_norm = take_norm(&mut map, &format!("{p}.attn_norm"), &config)?;
         let ffn_norm = take_norm(&mut map, &format!("{p}.ffn_norm"), &config)?;
+        let post_attn_norm = take_opt_norm(
+            &mut map,
+            &format!("{p}.post_attn_norm"),
+            &config,
+            config.post_attn_norm,
+        )?;
         let post_ffn_norm = take_opt_norm(
             &mut map,
             &format!("{p}.post_ffn_norm"),
@@ -1612,6 +1655,7 @@ fn reconstruct_model(
             ffn_gate,
             ffn_down,
             ffn_norm,
+            post_attn_norm,
             post_ffn_norm,
             ffn_sub_norm,
             config: config.clone(),
