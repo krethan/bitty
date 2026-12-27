@@ -1,5 +1,7 @@
 use bitllm_tensor::simd;
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::cell::RefCell;
 
 #[derive(Debug, Clone)]
 pub enum SamplingStrategy {
@@ -12,11 +14,17 @@ pub enum SamplingStrategy {
 #[derive(Debug, Clone)]
 pub struct Sampler {
     strategy: SamplingStrategy,
+    seed: Option<u64>,
+    rng: RefCell<Option<StdRng>>,
 }
 
 impl Sampler {
     pub fn new(strategy: SamplingStrategy) -> Self {
-        Self { strategy }
+        Self {
+            strategy,
+            seed: None,
+            rng: RefCell::new(None),
+        }
     }
 
     pub fn greedy() -> Self {
@@ -34,8 +42,31 @@ impl Sampler {
         })
     }
 
+    pub fn top_p(p: f32, temp: f32) -> Self {
+        Self::new(SamplingStrategy::TopP {
+            p,
+            temperature: temp,
+        })
+    }
+
+    /// Seed the sampler so subsequent draws are deterministic.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self.rng = RefCell::new(Some(StdRng::seed_from_u64(seed)));
+        self
+    }
+
+    pub fn seed(&self) -> Option<u64> {
+        self.seed
+    }
+
     pub fn sample(&self, logits: &[f32]) -> u32 {
-        self.sample_with_rng(logits, &mut rand::thread_rng())
+        if self.rng.borrow().is_some() {
+            let mut rng = self.rng.borrow_mut();
+            self.sample_with_rng(logits, rng.as_mut().unwrap())
+        } else {
+            self.sample_with_rng(logits, &mut rand::thread_rng())
+        }
     }
 
     /// Sample using an explicit RNG (speculative decoding / tests).
@@ -267,5 +298,15 @@ mod tests {
         assert!(probs[1] > 0.0 && probs[2] > 0.0);
         let sum: f32 = probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn seeded_temperature_is_deterministic() {
+        let logits = vec![0.1, 0.2, 0.3, 1.5, 0.4];
+        let a = Sampler::temperature(0.8).with_seed(42);
+        let b = Sampler::temperature(0.8).with_seed(42);
+        let seq_a: Vec<u32> = (0..16).map(|_| a.sample(&logits)).collect();
+        let seq_b: Vec<u32> = (0..16).map(|_| b.sample(&logits)).collect();
+        assert_eq!(seq_a, seq_b);
     }
 }

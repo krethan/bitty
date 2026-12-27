@@ -15,6 +15,18 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **OpenAI-compatible SSE serving and continuous batching**: `serve` runs an
+  iteration-level scheduler that admits queued requests into free KV slots
+  (`--max-batch-size`, default 8), prefills with the prefix cache, and
+  steps every active sequence through the batched quantized decode kernels.
+  `/v1/chat/completions` and `/v1/completions` support `stream`, `stop`,
+  `top_p`, `seed`, and `max_completion_tokens`; streaming responses emit
+  `chat.completion.chunk` / `text_completion` events and `data: [DONE]`.
+  Chat templates (`--chat-template auto|chatml|llama3|gemma|plain`) cover
+  ChatML, Llama 3, Gemma, and a plain fallback. `/health` reports active
+  batch size, queue depth, tokens/sec, prefix-cache, and speculative stats.
+  Speculative decoding (`--draft-model` / `--speculative-ngram`) runs when a
+  single request is active and falls back to batched decode under concurrency.
 - **Speculative decoding with batched target verification**: a draft model
   or prompt-lookup n-gram drafter proposes `K` tokens; the target verifies
   them in one multi-token forward (`m > 1` SIMD GEMM). Greedy acceptance is

@@ -1,9 +1,12 @@
 //! Axum router and request handlers for the BitLLM inference server.
 
 use crate::api::*;
+use crate::chat_template::{
+    find_stop, format_chat, stop_holdback_len, template_adds_bos, ChatTemplateKind,
+};
 use crate::loader::{load_model, ModelLoadOptions};
 use crate::metrics::Metrics;
-use crate::worker::{InferenceWorker, WorkerError};
+use crate::worker::{GenerateParams, InferenceWorker, WorkerError, WorkerEvent};
 use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::State,
@@ -13,16 +16,17 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use bitllm_runtime::FinishReason;
 use bitllm_tensor::Device;
 use bitllm_tokenizer::BpeTokenizer;
 use futures::stream::Stream;
-use futures::stream::StreamExt;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 pub struct AppState {
@@ -31,6 +35,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub model_name: Arc<tokio::sync::RwLock<String>>,
     pub model_source: Arc<tokio::sync::RwLock<String>>,
+    pub chat_template: ChatTemplateKind,
+    pub eos_token: Option<u32>,
 }
 
 pub fn create_router(state: Arc<AppState>) -> Router {
@@ -102,97 +108,80 @@ fn service_unavailable(e: WorkerError) -> (StatusCode, Json<ErrorResponse>) {
     )
 }
 
+fn encode_prompt(tokenizer: &BpeTokenizer, prompt: &str, add_bos: bool) -> Vec<u32> {
+    tokenizer.encode_with_special(prompt, add_bos, false)
+}
+
 async fn handle_chat_completion(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    let prompt = messages_to_prompt(&request.messages);
-    let max_tokens = request.max_tokens.unwrap_or(256);
-    let temperature = request.temperature.unwrap_or(0.7);
-    let top_k = request.top_k;
+    let prompt = format_chat(&request.messages, state.chat_template);
+    let max_tokens = resolve_max_tokens(request.max_tokens, request.max_completion_tokens);
     let stream = request.stream.unwrap_or(false);
-
-    let sampler = make_sampler(top_k, temperature);
-    let tokens = state.tokenizer.encode_with_special(&prompt, true, false);
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
+    let stop = request.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let sampler = make_sampler(
+        request.top_k,
+        request.top_p,
+        request.temperature.unwrap_or(0.7),
+        request.seed,
+    );
+    let tokens = encode_prompt(
+        &state.tokenizer,
+        &prompt,
+        !template_adds_bos(state.chat_template),
+    );
+    let prompt_tokens = tokens.len();
+    let params = GenerateParams {
+        prompt_tokens: tokens,
+        max_tokens,
+        sampler,
+        stop: stop.clone(),
+        eos: state.eos_token,
+    };
 
     if stream {
         let guard = RequestGuard::new(&state.metrics, "/v1/chat/completions");
-        let token_rx = state
+        let event_rx = state
             .worker
-            .generate_streaming(tokens, max_tokens, sampler)
+            .generate_streaming_with(params)
             .await
             .map_err(service_unavailable)?;
-
         let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
         let model_name = state.model_name.read().await.clone();
-        let done_model_name = model_name.clone();
-
-        let stream = ReceiverStream::new(token_rx);
-        let id_clone = id.clone();
-        let tokenizer = Arc::clone(&state.tokenizer);
-        let event_stream = stream.filter_map(move |token| {
-            let id = id.clone();
-            let model_name = model_name.clone();
-            let tok = Arc::clone(&tokenizer);
-            async move {
-                let text = tok.decode(&[token]).unwrap_or_default();
-                let chunk = ChatCompletionChunk {
-                    id,
-                    object: "chat.completion.chunk".to_string(),
-                    created: chrono::Utc::now().timestamp(),
-                    model: model_name,
-                    choices: vec![ChunkChoice {
-                        index: 0,
-                        delta: Delta {
-                            role: None,
-                            content: Some(text),
-                        },
-                        finish_reason: None,
-                    }],
-                };
-                let data = serde_json::to_string(&chunk).ok()?;
-                Some(Ok::<_, Infallible>(Event::default().data(data)))
-            }
-        });
-
-        let done_stream = futures::stream::once(async move {
-            let chunk = ChatCompletionChunk {
-                id: id_clone,
-                object: "chat.completion.chunk".to_string(),
-                created: chrono::Utc::now().timestamp(),
-                model: done_model_name,
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta {
-                        role: None,
-                        content: None,
-                    },
-                    finish_reason: Some("stop".to_string()),
-                }],
-            };
-            let data = serde_json::to_string(&chunk).unwrap_or_default();
-            Ok::<_, Infallible>(Event::default().data(data))
-        });
-
-        let full_stream: futures::stream::BoxStream<'static, Result<Event, Infallible>> =
-            Box::pin(event_stream.chain(done_stream));
+        let created = chrono::Utc::now().timestamp();
+        let sse = chat_sse_stream(
+            event_rx,
+            id,
+            model_name,
+            created,
+            Arc::clone(&state.tokenizer),
+            stop,
+            include_usage,
+            prompt_tokens,
+        );
         Ok(Sse::new(GuardedStream {
-            inner: full_stream,
+            inner: sse,
             _guard: guard,
         })
         .keep_alive(KeepAlive::default())
         .into_response())
     } else {
         let _guard = RequestGuard::new(&state.metrics, "/v1/chat/completions");
-        let generated = state
+        let (generated, reason) = state
             .worker
-            .generate(tokens, max_tokens, sampler)
+            .generate_with(params)
             .await
             .map_err(service_unavailable)?;
-
-        let text = state.tokenizer.decode(&generated).unwrap_or_default();
-        let prompt_tokens = state.tokenizer.encode(&prompt).len();
-
+        let mut text = state.tokenizer.decode(&generated).unwrap_or_default();
+        if let Some(idx) = find_stop(&text, &stop) {
+            text.truncate(idx);
+        }
         let response = ChatCompletionResponse {
             id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             object: "chat.completion".to_string(),
@@ -204,7 +193,7 @@ async fn handle_chat_completion(
                     role: "assistant".to_string(),
                     content: text,
                 },
-                finish_reason: Some("stop".to_string()),
+                finish_reason: Some(reason.as_str().to_string()),
             }],
             usage: Usage {
                 prompt_tokens,
@@ -212,7 +201,6 @@ async fn handle_chat_completion(
                 total_tokens: prompt_tokens + generated.len(),
             },
         };
-
         Ok(Json(response).into_response())
     }
 }
@@ -222,87 +210,66 @@ async fn handle_completion(
     Json(request): Json<CompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let max_tokens = request.max_tokens.unwrap_or(256);
-    let temperature = request.temperature.unwrap_or(0.7);
-    let top_k = request.top_k;
     let stream = request.stream.unwrap_or(false);
-
-    let sampler = make_sampler(top_k, temperature);
-    let tokens = state
-        .tokenizer
-        .encode_with_special(&request.prompt, true, false);
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
+    let stop = request.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let sampler = make_sampler(
+        request.top_k,
+        request.top_p,
+        request.temperature.unwrap_or(0.7),
+        request.seed,
+    );
+    let tokens = encode_prompt(&state.tokenizer, &request.prompt, true);
+    let prompt_tokens = tokens.len();
+    let params = GenerateParams {
+        prompt_tokens: tokens,
+        max_tokens,
+        sampler,
+        stop: stop.clone(),
+        eos: state.eos_token,
+    };
 
     if stream {
         let guard = RequestGuard::new(&state.metrics, "/v1/completions");
-        let token_rx = state
+        let event_rx = state
             .worker
-            .generate_streaming(tokens, max_tokens, sampler)
+            .generate_streaming_with(params)
             .await
             .map_err(service_unavailable)?;
-
         let id = format!("cmpl-{}", uuid::Uuid::new_v4());
         let model_name = state.model_name.read().await.clone();
-        let done_model_name = model_name.clone();
-
-        let stream = ReceiverStream::new(token_rx);
-        let id_clone = id.clone();
-        let tokenizer = Arc::clone(&state.tokenizer);
-        let event_stream = stream.filter_map(move |token| {
-            let id = id.clone();
-            let model_name = model_name.clone();
-            let tok = Arc::clone(&tokenizer);
-            async move {
-                let text = tok.decode(&[token]).unwrap_or_default();
-                let chunk = CompletionChunk {
-                    id,
-                    object: "text_completion".to_string(),
-                    created: chrono::Utc::now().timestamp(),
-                    model: model_name,
-                    choices: vec![CompletionChunkChoice {
-                        index: 0,
-                        text,
-                        finish_reason: None,
-                    }],
-                };
-                let data = serde_json::to_string(&chunk).ok()?;
-                Some(Ok::<_, Infallible>(Event::default().data(data)))
-            }
-        });
-
-        let done_stream = futures::stream::once(async move {
-            let chunk = CompletionChunk {
-                id: id_clone,
-                object: "text_completion".to_string(),
-                created: chrono::Utc::now().timestamp(),
-                model: done_model_name,
-                choices: vec![CompletionChunkChoice {
-                    index: 0,
-                    text: String::new(),
-                    finish_reason: Some("stop".to_string()),
-                }],
-            };
-            let data = serde_json::to_string(&chunk).unwrap_or_default();
-            Ok::<_, Infallible>(Event::default().data(data))
-        });
-
-        let full_stream: futures::stream::BoxStream<'static, Result<Event, Infallible>> =
-            Box::pin(event_stream.chain(done_stream));
+        let created = chrono::Utc::now().timestamp();
+        let sse = completion_sse_stream(
+            event_rx,
+            id,
+            model_name,
+            created,
+            Arc::clone(&state.tokenizer),
+            stop,
+            include_usage,
+            prompt_tokens,
+        );
         Ok(Sse::new(GuardedStream {
-            inner: full_stream,
+            inner: sse,
             _guard: guard,
         })
         .keep_alive(KeepAlive::default())
         .into_response())
     } else {
         let _guard = RequestGuard::new(&state.metrics, "/v1/completions");
-        let generated = state
+        let (generated, reason) = state
             .worker
-            .generate(tokens, max_tokens, sampler)
+            .generate_with(params)
             .await
             .map_err(service_unavailable)?;
-
-        let text = state.tokenizer.decode(&generated).unwrap_or_default();
-        let prompt_tokens = state.tokenizer.encode(&request.prompt).len();
-
+        let mut text = state.tokenizer.decode(&generated).unwrap_or_default();
+        if let Some(idx) = find_stop(&text, &stop) {
+            text.truncate(idx);
+        }
         let response = CompletionResponse {
             id: format!("cmpl-{}", uuid::Uuid::new_v4()),
             object: "text_completion".to_string(),
@@ -311,7 +278,7 @@ async fn handle_completion(
             choices: vec![CompletionChoice {
                 index: 0,
                 text,
-                finish_reason: Some("stop".to_string()),
+                finish_reason: Some(reason.as_str().to_string()),
             }],
             usage: Usage {
                 prompt_tokens,
@@ -319,9 +286,291 @@ async fn handle_completion(
                 total_tokens: prompt_tokens + generated.len(),
             },
         };
-
         Ok(Json(response).into_response())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_sse_stream(
+    event_rx: mpsc::Receiver<WorkerEvent>,
+    id: String,
+    model: String,
+    created: i64,
+    tokenizer: Arc<BpeTokenizer>,
+    stop: Vec<String>,
+    include_usage: bool,
+    prompt_tokens: usize,
+) -> futures::stream::BoxStream<'static, Result<Event, Infallible>> {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let role = ChatCompletionChunk {
+            id: id.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created,
+            model: model.clone(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: Delta {
+                    role: Some("assistant".to_string()),
+                    content: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        if send_json(&tx, &role).await.is_err() {
+            return;
+        }
+
+        let mut event_rx = event_rx;
+        let mut generated: Vec<u32> = Vec::new();
+        let mut emitted = String::new();
+        let mut finish = FinishReason::Stop;
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                WorkerEvent::Token(t) => {
+                    generated.push(t);
+                    let text = tokenizer.decode(&generated).unwrap_or_default();
+                    if let Some(idx) = find_stop(&text, &stop) {
+                        let visible = text[..idx].to_string();
+                        if visible.len() > emitted.len() {
+                            let delta = visible[emitted.len()..].to_string();
+                            let _ = send_chat_delta(&tx, &id, &model, created, &delta).await;
+                        }
+                        finish = FinishReason::Stop;
+                        break;
+                    }
+                    let hold = stop_holdback_len(&text, &stop);
+                    let visible_end = text.len().saturating_sub(hold);
+                    if visible_end > emitted.len() {
+                        let delta = text[emitted.len()..visible_end].to_string();
+                        emitted.push_str(&delta);
+                        if send_chat_delta(&tx, &id, &model, created, &delta)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                WorkerEvent::Finished {
+                    tokens,
+                    finish_reason,
+                    ..
+                } => {
+                    generated = tokens;
+                    finish = finish_reason;
+                    let mut text = tokenizer.decode(&generated).unwrap_or_default();
+                    if let Some(idx) = find_stop(&text, &stop) {
+                        text.truncate(idx);
+                        finish = FinishReason::Stop;
+                    }
+                    if text.len() > emitted.len() {
+                        let delta = text[emitted.len()..].to_string();
+                        let _ = send_chat_delta(&tx, &id, &model, created, &delta).await;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let final_chunk = ChatCompletionChunk {
+            id: id.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created,
+            model: model.clone(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: Delta {
+                    role: None,
+                    content: None,
+                },
+                finish_reason: Some(finish.as_str().to_string()),
+            }],
+            usage: None,
+        };
+        if send_json(&tx, &final_chunk).await.is_err() {
+            return;
+        }
+        if include_usage {
+            let usage_chunk = ChatCompletionChunk {
+                id: id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![],
+                usage: Some(Usage {
+                    prompt_tokens,
+                    completion_tokens: generated.len(),
+                    total_tokens: prompt_tokens + generated.len(),
+                }),
+            };
+            if send_json(&tx, &usage_chunk).await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+    Box::pin(ReceiverStream::new(rx))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn completion_sse_stream(
+    event_rx: mpsc::Receiver<WorkerEvent>,
+    id: String,
+    model: String,
+    created: i64,
+    tokenizer: Arc<BpeTokenizer>,
+    stop: Vec<String>,
+    include_usage: bool,
+    prompt_tokens: usize,
+) -> futures::stream::BoxStream<'static, Result<Event, Infallible>> {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let mut event_rx = event_rx;
+        let mut generated: Vec<u32> = Vec::new();
+        let mut emitted = String::new();
+        let mut finish = FinishReason::Stop;
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                WorkerEvent::Token(t) => {
+                    generated.push(t);
+                    let text = tokenizer.decode(&generated).unwrap_or_default();
+                    if let Some(idx) = find_stop(&text, &stop) {
+                        let visible = text[..idx].to_string();
+                        if visible.len() > emitted.len() {
+                            let delta = visible[emitted.len()..].to_string();
+                            let _ = send_completion_delta(&tx, &id, &model, created, &delta).await;
+                        }
+                        finish = FinishReason::Stop;
+                        break;
+                    }
+                    let hold = stop_holdback_len(&text, &stop);
+                    let visible_end = text.len().saturating_sub(hold);
+                    if visible_end > emitted.len() {
+                        let delta = text[emitted.len()..visible_end].to_string();
+                        emitted.push_str(&delta);
+                        if send_completion_delta(&tx, &id, &model, created, &delta)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                WorkerEvent::Finished {
+                    tokens,
+                    finish_reason,
+                    ..
+                } => {
+                    generated = tokens;
+                    finish = finish_reason;
+                    let mut text = tokenizer.decode(&generated).unwrap_or_default();
+                    if let Some(idx) = find_stop(&text, &stop) {
+                        text.truncate(idx);
+                        finish = FinishReason::Stop;
+                    }
+                    if text.len() > emitted.len() {
+                        let delta = text[emitted.len()..].to_string();
+                        let _ = send_completion_delta(&tx, &id, &model, created, &delta).await;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let final_chunk = CompletionChunk {
+            id: id.clone(),
+            object: "text_completion".to_string(),
+            created,
+            model: model.clone(),
+            choices: vec![CompletionChunkChoice {
+                index: 0,
+                text: String::new(),
+                finish_reason: Some(finish.as_str().to_string()),
+            }],
+            usage: None,
+        };
+        if send_json(&tx, &final_chunk).await.is_err() {
+            return;
+        }
+        if include_usage {
+            let usage_chunk = CompletionChunk {
+                id: id.clone(),
+                object: "text_completion".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![],
+                usage: Some(Usage {
+                    prompt_tokens,
+                    completion_tokens: generated.len(),
+                    total_tokens: prompt_tokens + generated.len(),
+                }),
+            };
+            if send_json(&tx, &usage_chunk).await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+    Box::pin(ReceiverStream::new(rx))
+}
+
+async fn send_chat_delta(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    id: &str,
+    model: &str,
+    created: i64,
+    delta: &str,
+) -> Result<(), ()> {
+    let chunk = ChatCompletionChunk {
+        id: id.to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created,
+        model: model.to_string(),
+        choices: vec![ChunkChoice {
+            index: 0,
+            delta: Delta {
+                role: None,
+                content: Some(delta.to_string()),
+            },
+            finish_reason: None,
+        }],
+        usage: None,
+    };
+    send_json(tx, &chunk).await
+}
+
+async fn send_completion_delta(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    id: &str,
+    model: &str,
+    created: i64,
+    delta: &str,
+) -> Result<(), ()> {
+    let chunk = CompletionChunk {
+        id: id.to_string(),
+        object: "text_completion".to_string(),
+        created,
+        model: model.to_string(),
+        choices: vec![CompletionChunkChoice {
+            index: 0,
+            text: delta.to_string(),
+            finish_reason: None,
+        }],
+        usage: None,
+    };
+    send_json(tx, &chunk).await
+}
+
+async fn send_json<T: serde::Serialize>(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    value: &T,
+) -> Result<(), ()> {
+    let data = serde_json::to_string(value).map_err(|_| ())?;
+    tx.send(Ok(Event::default().data(data)))
+        .await
+        .map_err(|_| ())
 }
 
 async fn handle_list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -330,6 +579,7 @@ async fn handle_list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         "data": [{
             "id": state.model_name.read().await.clone(),
             "object": "model",
+            "created": chrono::Utc::now().timestamp(),
             "owned_by": "bitllm"
         }]
     }))
@@ -451,7 +701,7 @@ async fn handle_ws_session(mut socket: WebSocket, state: Arc<AppState>) {
 
     let prompt = match (&request.prompt, &request.messages) {
         (Some(p), _) => p.clone(),
-        (None, Some(messages)) => messages_to_prompt(messages),
+        (None, Some(messages)) => format_chat(messages, state.chat_template),
         (None, None) => {
             let _ = send_ws_frame(&mut socket, "error", "expected `prompt` or `messages`").await;
             return;
@@ -459,8 +709,8 @@ async fn handle_ws_session(mut socket: WebSocket, state: Arc<AppState>) {
     };
     let max_tokens = request.max_tokens.unwrap_or(256);
     let temperature = request.temperature.unwrap_or(0.7);
-    let sampler = make_sampler(request.top_k, temperature);
-    let tokens = state.tokenizer.encode_with_special(&prompt, true, false);
+    let sampler = make_sampler(request.top_k, None, temperature, None);
+    let tokens = encode_prompt(&state.tokenizer, &prompt, true);
 
     let token_rx = match state
         .worker
@@ -505,12 +755,15 @@ async fn send_ws_frame(socket: &mut WebSocket, kind: &str, text: &str) -> Result
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let scheduler = state.worker.scheduler_metrics();
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "queue_depth": state.worker.queue_depth(),
         "prefix_cache": state.metrics.prefix_cache_health(),
+        "continuous_batching": state.metrics.continuous_batching_health(&scheduler),
         "speculative": state.metrics.speculative_health(),
+        "chat_template": state.chat_template.as_str(),
     }))
 }
 
@@ -526,23 +779,23 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-fn messages_to_prompt(messages: &[ChatMessage]) -> String {
-    let mut prompt = String::new();
-    for msg in messages {
-        prompt.push_str(&msg.role);
-        prompt.push('\n');
-        prompt.push_str(&msg.content);
-        prompt.push('\n');
-    }
-    prompt
-}
-
-fn make_sampler(top_k: Option<usize>, temperature: f32) -> bitllm_runtime::Sampler {
-    if let Some(k) = top_k {
+fn make_sampler(
+    top_k: Option<usize>,
+    top_p: Option<f32>,
+    temperature: f32,
+    seed: Option<u64>,
+) -> bitllm_runtime::Sampler {
+    let mut sampler = if let Some(k) = top_k {
         bitllm_runtime::Sampler::top_k(k, temperature)
+    } else if let Some(p) = top_p {
+        bitllm_runtime::Sampler::top_p(p, temperature)
     } else if temperature <= 0.0 {
         bitllm_runtime::Sampler::greedy()
     } else {
         bitllm_runtime::Sampler::temperature(temperature)
+    };
+    if let Some(seed) = seed {
+        sampler = sampler.with_seed(seed);
     }
+    sampler
 }

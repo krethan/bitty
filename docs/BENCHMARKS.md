@@ -32,6 +32,9 @@ cargo run --release -p bitllm-runtime --example batched_prefix_bench -- --all-sh
 # Speculative decode vs standard autoregressive decode
 cargo run --release -p bitllm-runtime --example speculative_decode_bench
 
+# Continuous batching vs sequential serving (tok/s, TTFT, ITL)
+cargo run --release -p bitllm-runtime --example continuous_batching_bench
+
 # Built-in CLI bench (tiny randomly-initialized model)
 cargo run --release --bin bitllm -- bench --model tiny --iterations 100
 
@@ -360,6 +363,30 @@ forward per proposed token. N-gram lookup has no extra model and sped up this
 repeating prompt. Parity tests in `crates/runtime/tests/speculative_decode.rs`
 check greedy identity, KV rollback, Leviathan residual sampling, prefix-cache
 composition, and mmap `.bittyq` draft/target loads.
+
+## Continuous batching vs sequential serving (`continuous_batching_bench`, this VM)
+
+Synthetic ternary + Q8 embeddings, `hidden=256`, 4 layers, 8 prompts of
+heterogeneous length, decode=16. Active SIMD backend: **avx512**. Aggregate
+tok/s is total generated tokens / wall time. Sequential TTFT/ITL are
+elapsed/`max_tokens` per request; continuous TTFT is time to the first
+completed scheduler step that has admitted work, and ITL is wall time /
+scheduler iterations. Numbers move between runs on this 4-thread VM.
+
+| Mode | Aggregate tok/s | TTFT ms | ITL ms |
+|---|---:|---:|---:|
+| sequential | 1465.88 | 0.68 | 0.68 |
+| continuous B=1 | 1434.05 | 2.78 | 0.70 |
+| continuous B=2 | 1854.79 | 6.01 | 1.08 |
+| continuous B=4 | 2214.65 | 13.92 | 1.81 |
+| continuous B=8 | 2313.45 | 26.18 | 3.46 |
+
+B=8 raises aggregate throughput by about 1.58× versus sequential serving on
+this shape. Reproduce with:
+
+```bash
+cargo run --release -p bitllm-runtime --example continuous_batching_bench
+```
 
 ## AVX-512 vs AVX2 vs scalar (this VM)
 
