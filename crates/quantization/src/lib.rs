@@ -10,7 +10,7 @@ pub use act_quant::{
     act_quant_mode, act_quant_name, quantize_activations, use_int8_activations,
     ActQuantGranularity, ActQuantMode, QuantizedActs,
 };
-pub use q4::{q4_dequantize, q4_encode, quantize_q4_grouped};
+pub use q4::{q4_dequantize, q4_encode, quantize_q4_grouped, quantize_q4_grouped_with_threshold};
 pub use qmatmul::{
     fused_binary_matmul, fused_q4_int8_matmul, fused_q4_matmul, fused_ternary_int8_matmul,
     fused_ternary_matmul, fused_ternary_matmul_direct, fused_ternary_matmul_gather,
