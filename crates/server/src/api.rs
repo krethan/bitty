@@ -6,11 +6,44 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub stop: Option<StopSpec>,
+    pub seed: Option<u64>,
     pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
+pub struct StreamOptions {
+    pub include_usage: Option<bool>,
+}
+
+/// OpenAI `stop` is either a string or an array of strings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum StopSpec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopSpec {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            StopSpec::Single(s) => {
+                if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s]
+                }
+            }
+            StopSpec::Multiple(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
@@ -47,7 +80,11 @@ pub struct CompletionRequest {
     pub temperature: Option<f32>,
     pub max_tokens: Option<usize>,
     pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub stop: Option<StopSpec>,
+    pub seed: Option<u64>,
     pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,6 +188,8 @@ pub struct ChatCompletionChunk {
     pub created: i64,
     pub model: String,
     pub choices: Vec<ChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,7 +201,9 @@ pub struct ChunkChoice {
 
 #[derive(Debug, Serialize)]
 pub struct Delta {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
 
@@ -173,6 +214,8 @@ pub struct CompletionChunk {
     pub created: i64,
     pub model: String,
     pub choices: Vec<CompletionChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,4 +223,11 @@ pub struct CompletionChunkChoice {
     pub index: usize,
     pub text: String,
     pub finish_reason: Option<String>,
+}
+
+pub fn resolve_max_tokens(
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+) -> usize {
+    max_completion_tokens.or(max_tokens).unwrap_or(256)
 }

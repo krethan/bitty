@@ -16,7 +16,8 @@ BitLLM dramatically reduces memory requirements for running large language model
   decode, prefix-cache reuse (`--prefix-cache-mb` / `--no-prefix-cache`),
   speculative decoding (`--draft-model` / `--speculative-ngram`),
   and AVX-512 / AVX2 / NEON attention kernels
-- **OpenAI-compatible API server**: Drop-in replacement for `/v1/chat/completions`
+- **OpenAI-compatible API server**: `/v1/chat/completions` and `/v1/completions`
+  with SSE streaming, chat templates, and iteration-level continuous batching
 - **Tensor parallelism**: Multi-device model partitioning
 - **BPE tokenizer**: Built-in tokenization with special token support
 - **Multiple sampling strategies**: Greedy, temperature, top-k, top-p
@@ -156,6 +157,22 @@ curl http://localhost:8080/v1/chat/completions \
     "max_tokens": 128,
     "temperature": 0.7
   }'
+
+# Streaming chat completions (SSE)
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "max_tokens": 128,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+
+# Serve with continuous batching and an explicit chat template
+cargo run --release --bin bitllm -- serve \
+  --model model.bittyq \
+  --max-batch-size 8 \
+  --chat-template auto
 
 # Text completions
 curl http://localhost:8080/v1/completions \

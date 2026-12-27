@@ -2,7 +2,8 @@
 //! auto-detection across Llama 3, Qwen 2.5, and Gemma 2.
 
 use bitllm_runtime::config::{Architecture, ModelConfig};
-use bitllm_server::chat::{detect_chat_template, wrap_user_prompt, ChatTemplateKind};
+use bitllm_server::chat_template::{format_chat, ChatTemplateKind};
+use bitllm_tokenizer::BpeTokenizer;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -236,12 +237,26 @@ fn chat_templates_auto_detect_llama_qwen_gemma() {
         architecture: Architecture::Gemma,
         ..ModelConfig::tiny_test()
     };
-    assert_eq!(detect_chat_template(&llama, None), ChatTemplateKind::Llama3);
-    assert_eq!(detect_chat_template(&qwen, None), ChatTemplateKind::ChatMl);
-    assert_eq!(detect_chat_template(&gemma, None), ChatTemplateKind::Gemma);
-    assert!(wrap_user_prompt("Hi", ChatTemplateKind::Llama3).contains("<|start_header_id|>user"));
-    assert!(wrap_user_prompt("Hi", ChatTemplateKind::ChatMl).contains("<|im_start|>user"));
-    assert!(wrap_user_prompt("Hi", ChatTemplateKind::Gemma).contains("<start_of_turn>user"));
+    let tok = BpeTokenizer::from_vocab_and_merges(std::collections::HashMap::new(), vec![]);
+    assert_eq!(
+        ChatTemplateKind::Auto.resolve(&tok, &llama.architecture),
+        ChatTemplateKind::Llama3
+    );
+    assert_eq!(
+        ChatTemplateKind::Auto.resolve(&tok, &qwen.architecture),
+        ChatTemplateKind::ChatMl
+    );
+    assert_eq!(
+        ChatTemplateKind::Auto.resolve(&tok, &gemma.architecture),
+        ChatTemplateKind::Gemma
+    );
+    let user = [bitllm_server::api::ChatMessage {
+        role: "user".into(),
+        content: "Hi".into(),
+    }];
+    assert!(format_chat(&user, ChatTemplateKind::Llama3).contains("<|start_header_id|>user"));
+    assert!(format_chat(&user, ChatTemplateKind::ChatMl).contains("<|im_start|>user"));
+    assert!(format_chat(&user, ChatTemplateKind::Gemma).contains("<start_of_turn>user"));
 }
 
 #[test]

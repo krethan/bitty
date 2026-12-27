@@ -34,9 +34,8 @@ async fn test_state(queue_capacity: usize) -> Arc<AppState> {
         metrics,
         model_name: Arc::new(tokio::sync::RwLock::new("test-model".to_string())),
         model_source: Arc::new(tokio::sync::RwLock::new("builtin:tiny".to_string())),
-        chat_template: Arc::new(tokio::sync::RwLock::new(
-            bitllm_server::chat::ChatTemplateKind::Llama3,
-        )),
+        chat_template: bitllm_server::chat_template::ChatTemplateKind::Plain,
+        eos_token: Some(2),
     })
 }
 
@@ -67,6 +66,7 @@ async fn test_health_endpoint() {
     assert!(json["version"].is_string());
     assert!(json["speculative"].is_object());
     assert_eq!(json["speculative"]["enabled"], false);
+    assert!(json["continuous_batching"]["max_batch_size"].is_number());
 }
 
 #[tokio::test]

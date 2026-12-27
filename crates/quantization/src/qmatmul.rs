@@ -704,33 +704,66 @@ fn fused_ternary_matmul_grouped_aligned(
     let k_quads = k / 4;
     let quads_per_group = gs / 4;
     let num_groups = k.div_ceil(gs);
+    let shared_scales = weight.scales.len() == num_groups;
     out.fill(0.0);
 
     parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
         // Reuse one group buffer for the whole row: allocating per group is
         // a large cost at small group sizes.
         let width = j_end - j_start;
-        let mut gacc = vec![0.0f32; width];
+        let mut gacc = if shared_scales {
+            Vec::new()
+        } else {
+            vec![0.0f32; width]
+        };
         let mut q = 0;
         while q < k_quads {
             let g = q / quads_per_group;
             let q_end = ((g + 1) * quads_per_group).min(k_quads);
-            // Accumulate this group's unscaled dot, then apply each output
-            // row's own group scale once at the boundary.
-            gacc.fill(0.0);
-            while q < q_end {
-                let cs = q * 4;
-                let lut =
-                    build_lut_f32(&[in_row[cs], in_row[cs + 1], in_row[cs + 2], in_row[cs + 3]]);
-                let wrow = &data[q * n + j_start..q * n + j_end];
-                for (jj, slot) in gacc.iter_mut().enumerate() {
-                    *slot += lut[wrow[jj] as usize];
+            if shared_scales {
+                let w_scale = weight.scales[g];
+                while q < q_end {
+                    let cs = q * 4;
+                    let mut lut = build_lut_f32(&[
+                        in_row[cs],
+                        in_row[cs + 1],
+                        in_row[cs + 2],
+                        in_row[cs + 3],
+                    ]);
+                    if w_scale != 1.0 {
+                        for v in lut.iter_mut() {
+                            *v *= w_scale;
+                        }
+                    }
+                    let wrow = &data[q * n + j_start..q * n + j_end];
+                    for (jj, slot) in out_row.iter_mut().enumerate() {
+                        *slot += lut[wrow[jj] as usize];
+                    }
+                    q += 1;
                 }
-                q += 1;
-            }
-            for j in j_start..j_end {
-                let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
-                out_row[j - j_start] += gacc[j - j_start] * w_scale;
+            } else {
+                // Accumulate this group's unscaled dot, then apply each output
+                // row's own group scale once at the boundary.
+                gacc.fill(0.0);
+                while q < q_end {
+                    let cs = q * 4;
+                    let lut = build_lut_f32(&[
+                        in_row[cs],
+                        in_row[cs + 1],
+                        in_row[cs + 2],
+                        in_row[cs + 3],
+                    ]);
+                    let wrow = &data[q * n + j_start..q * n + j_end];
+                    for (jj, slot) in gacc.iter_mut().enumerate() {
+                        *slot += lut[wrow[jj] as usize];
+                    }
+                    q += 1;
+                }
+                for j in j_start..j_end {
+                    let w_scale =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                    out_row[j - j_start] += gacc[j - j_start] * w_scale;
+                }
             }
         }
     });
@@ -1257,13 +1290,18 @@ fn fused_ternary_int8_matmul_grouped_aligned(
     let k_quads = k / 4;
     let quads_per_group = gs / 4;
     let num_groups = k.div_ceil(gs);
+    let shared_scales = weight.scales.len() == num_groups;
     out.fill(0.0);
 
     parallel_matmul_rows(input, out, m, k, n, |in_row, out_row, j_start, j_end| {
         let (act_scale, inv_scale) = token_int8_scales(in_row);
         let width = j_end - j_start;
         let mut acc_i = vec![0i32; width];
-        let mut acc_f = vec![0.0f32; width];
+        let mut acc_f = if shared_scales {
+            Vec::new()
+        } else {
+            vec![0.0f32; width]
+        };
         let mut q = 0;
         while q < k_quads {
             // Boundary of the next group.
@@ -1286,14 +1324,24 @@ fn fused_ternary_int8_matmul_grouped_aligned(
                 q += 1;
             }
 
-            for j in j_start..j_end {
-                let w_scale = crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
-                acc_f[j - j_start] += acc_i[j - j_start] as f32 * w_scale;
+            if shared_scales {
+                let combined = act_scale * weight.scales[g];
+                for (jj, slot) in out_row.iter_mut().enumerate() {
+                    *slot += acc_i[jj] as f32 * combined;
+                }
+            } else {
+                for j in j_start..j_end {
+                    let w_scale =
+                        crate::ternary::ternary_group_scale(&weight.scales, num_groups, j, g);
+                    acc_f[j - j_start] += acc_i[j - j_start] as f32 * w_scale;
+                }
             }
         }
 
-        for jj in 0..width {
-            out_row[jj] = acc_f[jj] * act_scale;
+        if !shared_scales {
+            for jj in 0..width {
+                out_row[jj] = acc_f[jj] * act_scale;
+            }
         }
     });
 
@@ -3297,6 +3345,66 @@ mod tests {
                     idx,
                     fused_result[idx],
                     ref_result[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_grouped_ternary_shared_scales_matches_reference() {
+        let sizes = vec![(64, 16, 16), (128, 32, 32), (128, 32, 64)];
+
+        for &(k, n, gs) in &sizes {
+            let m = 3;
+            let num_groups = k / gs;
+            let mut rng = Rng::new(400 + k as u64);
+            let input_data: Vec<f32> = (0..m * k).map(|_| rng.next_gaussian()).collect();
+            let mut weight_data: Vec<f32> = (0..n * k).map(|_| rng.next_gaussian()).collect();
+            let outlier_count = (((n * k) as f64) * 0.01).ceil() as usize;
+            for i in 0..outlier_count {
+                let idx = (i * 97 + 13) % (n * k);
+                weight_data[idx] *= 100.0;
+            }
+
+            let w_tensor = Tensor::from_slice(&weight_data, &[n, k]);
+            let mut w_q = quantize_grouped_with_outliers(&w_tensor, 0.01, gs);
+            assert!(w_q.outliers.is_some());
+            let shared: Vec<f32> = (0..num_groups)
+                .map(|g| {
+                    (0..n)
+                        .map(|j| w_q.scales[j * num_groups + g])
+                        .fold(0.0f32, f32::max)
+                })
+                .collect();
+            w_q.scales = shared;
+            assert_eq!(w_q.scales.len(), num_groups);
+
+            let mut fused = vec![0.0f32; m * n];
+            fused_ternary_matmul(&input_data, &w_q, &mut fused, m, k, n);
+            let mut reference = vec![0.0f32; m * n];
+            ternary_matmul_grouped_ref(&input_data, &w_q, &mut reference, m, k, n);
+            for idx in 0..m * n {
+                let diff = (fused[idx] - reference[idx]).abs();
+                assert!(
+                    diff <= 1e-3 * (1.0 + reference[idx].abs()),
+                    "shared-scale mismatch at k={k}, n={n}, gs={gs}, idx={idx}: fused {}, ref {}",
+                    fused[idx],
+                    reference[idx]
+                );
+            }
+
+            let mut fused_i8 = vec![0.0f32; m * n];
+            fused_ternary_int8_matmul(&input_data, &w_q, &mut fused_i8, m, k, n);
+            let mut ref_i8 = vec![0.0f32; m * n];
+            ternary_int8_matmul_grouped_ref(&input_data, &w_q, &mut ref_i8, m, k, n);
+            for idx in 0..m * n {
+                let diff = (fused_i8[idx] - ref_i8[idx]).abs();
+                let scale = fused_i8[idx].abs().max(1e-6);
+                assert!(
+                    diff / scale < 1e-3,
+                    "shared-scale int8 mismatch at k={k}, n={n}, gs={gs}, idx={idx}: fused {}, ref {}",
+                    fused_i8[idx],
+                    ref_i8[idx]
                 );
             }
         }

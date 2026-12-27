@@ -53,6 +53,9 @@ pub use checkpoint::{
     PACKED_VERSION_V2, PACKED_VERSION_V3,
 };
 pub use config::{Activation, Architecture, ModelConfig, NormType};
+pub use continuous::{
+    CompletedSequence, ContinuousBatch, FinishReason, Request as ContinuousRequest, StreamEvent,
+};
 pub use embed_quant::{
     compressed_lm_head, embed_avx2_enabled, with_scalar_embed, CompressedMatrix, EmbedDType,
 };
