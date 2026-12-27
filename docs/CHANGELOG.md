@@ -2,6 +2,9 @@
 
 ## [Unreleased] - 2026-08-16
 
+### Added
+- **Native BitNet b1.58 loading**: HuggingFace packed `U8` checkpoints (`microsoft/BitNet-b1.58-2B-4T`) and GGUF `TQ1_0`/`TQ2_0`/`I2_S` tensors load directly into bitty packed ternary weights with exact scale preservation. BitNet SubLN + squared-ReLU (`relu2`) run on the FP32, quantized decode, batched decode, prefill, prefix-cache, and continuous-batching paths. `bitllm convert` writes `.bittyq` from already-ternary checkpoints without requantization.
+
 ### Repo Hygiene & CI
 
 ### Changed

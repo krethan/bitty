@@ -143,7 +143,7 @@ cargo run --release -p bitllm-quantization --example prefill_matmul_bench
 Decoder-only transformer with architecture-specific knobs loaded from
 HuggingFace JSON or GGUF:
 
-- Architectures: Llama, Mistral, GPT-2, Phi, Gemma/Gemma2, Qwen2, Qwen3, Custom
+- Architectures: Llama, Mistral, GPT-2, Phi, Gemma/Gemma2, Qwen2, Qwen3, BitNet, Custom
 - Norms: RMSNorm (Llama-family) or LayerNorm (GPT-2, Phi); Gemma2 one-centered
   RMSNorm (`1 + w`) and optional post-FFN RMSNorm
 - Positions: RoPE (half-split pairing) except GPT-2 / Phi learned positions
@@ -153,7 +153,8 @@ HuggingFace JSON or GGUF:
   weighted V accumulation (FP32 and Q8 KV). Runtime detection falls back to
   scalar kernels; `BITTY_FORCE_SCALAR=1` keeps the scalar path. Softmax stays
   max-subtracted and reuses `fast_exp256` (including the overflow clamp).
-- FFN: SiLU-gated SwiGLU, GELU-gated, or plain GELU
+- FFN: SiLU-gated SwiGLU, GELU-gated, squared-ReLU gated (`relu2(gate) * up`, BitNet), or plain GELU
+- BitNet SubLN: extra RMSNorm immediately before `o_proj` (`attn_sub_norm`) and `down_proj` (`ffn_sub_norm`)
 - KV-cache for autoregressive decode. Default storage is FP32
   `[batch, kv_heads, max_seq, head_dim]`. Optional Q8 (`Q8_0`-style) keeps
   the same token-major layout with `i8` payloads and one `f32` scale per
@@ -213,6 +214,14 @@ batches fall back to regular batched decode.
 Sampling: greedy, temperature, top-k, top-p.
 
 Loaders: safetensors and GGUF, including Qwen bias tensors and tied embeddings.
+HuggingFace BitNet (`model_type: "bitnet"`) packed `U8` weights use the
+`transformers` layout `[out/4, in]`, 4 codes/byte, `{0,1,2}→{-1,0,+1}` along
+the output axis, plus a scalar `weight_scale`. GGUF `TQ1_0` (type 34) and
+`TQ2_0` (type 35) decode with the `ggml-quants.c` block math and load
+directly into native packed ternary. `I2_S` (type 36) is accepted for
+Microsoft `bitnet.cpp` GGUFs using the official x86 128/32 layout.
+`bitllm convert` / `pull --quantize` preserve those ternary codes and scales
+into `.bittyq` without an FP32 requant round-trip.
 
 ## Train crate (`bitllm-train`)
 

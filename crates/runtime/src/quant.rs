@@ -405,6 +405,12 @@ impl Model {
                 if let Some(ref p) = layer.attention.k_norm {
                     n += norm_bytes(p);
                 }
+                if let Some(ref p) = layer.ffn_sub_norm {
+                    n += norm_bytes(p);
+                }
+                if let Some(ref p) = layer.attention.attn_sub_norm {
+                    n += norm_bytes(p);
+                }
             }
         }
         n

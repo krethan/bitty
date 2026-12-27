@@ -436,10 +436,10 @@ impl BitTransformerLayer {
             layer_config.clone(),
         );
         if layer_config.sub_ln {
-            attention.attn_sub_norm = Some(identity_rms_norm(
-                layer_config.hidden_size,
-                layer_config.norm_eps,
-            ));
+            attention.attn_sub_norm =
+                Some(layer.attention.attn_sub_norm.clone().unwrap_or_else(|| {
+                    identity_rms_norm(layer_config.hidden_size, layer_config.norm_eps)
+                }));
         }
 
         let ffn_up = BitLinear::from_linear_with_config(&layer.ffn_up, config);
@@ -456,10 +456,9 @@ impl BitTransformerLayer {
             post_attn_norm: layer.post_attn_norm.clone(),
             post_ffn_norm: layer.post_ffn_norm.clone(),
             ffn_sub_norm: if layer_config.sub_ln {
-                Some(identity_rms_norm(
-                    layer_config.ff_dim(),
-                    layer_config.norm_eps,
-                ))
+                Some(layer.ffn_sub_norm.clone().unwrap_or_else(|| {
+                    identity_rms_norm(layer_config.ff_dim(), layer_config.norm_eps)
+                }))
             } else {
                 None
             },
@@ -665,6 +664,7 @@ mod tests {
             ffn_norm: bit.ffn_norm.clone(),
             post_attn_norm: bit.post_attn_norm.clone(),
             post_ffn_norm: bit.post_ffn_norm.clone(),
+            ffn_sub_norm: bit.ffn_sub_norm.clone(),
             config: bit.config.clone(),
         };
         fp32.attention.q_proj = dequant_linear(&bit.attention.q_proj);
@@ -673,6 +673,7 @@ mod tests {
         fp32.attention.o_proj = dequant_linear(&bit.attention.o_proj);
         fp32.attention.q_norm = bit.attention.q_norm.clone();
         fp32.attention.k_norm = bit.attention.k_norm.clone();
+        fp32.attention.attn_sub_norm = bit.attention.attn_sub_norm.clone();
         fp32
     }
 
@@ -719,6 +720,7 @@ mod tests {
             ffn_norm: reference.ffn_norm.clone(),
             post_attn_norm: reference.post_attn_norm.clone(),
             post_ffn_norm: reference.post_ffn_norm.clone(),
+            ffn_sub_norm: reference.ffn_sub_norm.clone(),
             config: reference.config.clone(),
         };
         mismatched.attention.q_proj = Linear::new(
@@ -738,7 +740,7 @@ mod tests {
             reference.attention.o_proj.bias.clone(),
         );
         mismatched.config.activation = match config.activation {
-            Activation::SiluGated => Activation::Gelu,
+            Activation::SiluGated | Activation::Relu2Gated => Activation::Gelu,
             Activation::GeluGated | Activation::Gelu => Activation::SiluGated,
         };
         let wrong_out = mismatched.forward(&input, None, 0, 0);

@@ -25,6 +25,8 @@ pub struct TransformerLayer {
     /// Gemma-2 post-feedforward RMSNorm, applied to the MLP output before the
     /// residual add.
     pub post_ffn_norm: Option<RmsNorm>,
+    /// BitNet FFN SubLN, applied immediately before `down_proj`.
+    pub ffn_sub_norm: Option<RmsNorm>,
     pub config: ModelConfig,
 }
 
@@ -71,6 +73,7 @@ impl TransformerLayer {
                 &self.ffn_up,
                 &self.ffn_gate,
                 &self.ffn_down,
+                self.ffn_sub_norm.as_ref(),
                 gpu,
             );
             let ffn_out = self.post_ffn(ffn_out, gpu);
@@ -92,6 +95,7 @@ impl TransformerLayer {
             &self.ffn_up,
             &self.ffn_gate,
             &self.ffn_down,
+            self.ffn_sub_norm.as_ref(),
             gpu,
         );
         let ffn_out = self.post_ffn(ffn_out, gpu);
@@ -141,6 +145,7 @@ impl TransformerLayer {
             &self.ffn_up,
             &self.ffn_gate,
             &self.ffn_down,
+            self.ffn_sub_norm.as_ref(),
             gpu,
         );
         let ffn_out = self.post_ffn(ffn_out, gpu);
@@ -175,6 +180,7 @@ impl TransformerLayer {
             &self.ffn_up,
             &self.ffn_gate,
             &self.ffn_down,
+            self.ffn_sub_norm.as_ref(),
             gpu,
         );
         let ffn_out = self.post_ffn(ffn_out, gpu);
@@ -207,6 +213,10 @@ impl TransformerLayer {
         let normed2 = self.ffn_norm.forward(&h);
         let (activated, up, gate) =
             ffn_record_activations(&self.config, &normed2, &self.ffn_up, &self.ffn_gate);
+        let activated = match &self.ffn_sub_norm {
+            Some(n) => n.forward(&activated),
+            None => activated,
+        };
         let mut ffn_out = self.ffn_down.forward(&activated);
 
         let mut samples = vec![
@@ -393,6 +403,7 @@ impl Model {
                     ffn_norm: clone_norm(&l.ffn_norm),
                     post_attn_norm: l.post_attn_norm.as_ref().map(clone_norm),
                     post_ffn_norm: l.post_ffn_norm.as_ref().map(clone_norm),
+                    ffn_sub_norm: l.ffn_sub_norm.as_ref().map(clone_norm),
                     config: cfg,
                 }
             })
@@ -1315,6 +1326,14 @@ fn create_dummy_layer(config: &ModelConfig) -> TransformerLayer {
         } else {
             None
         },
+        ffn_sub_norm: if config.sub_ln {
+            Some(RmsNorm::new(
+                Tensor::ones(&[config.ff_dim()], DType::F32),
+                config.norm_eps,
+            ))
+        } else {
+            None
+        },
         config: config.clone(),
     }
 }
@@ -1344,19 +1363,25 @@ fn ffn_forward(
     up: &Linear,
     gate: &Linear,
     down: &Linear,
+    ffn_sub_norm: Option<&RmsNorm>,
     gpu: Option<&GpuContext>,
 ) -> Tensor {
-    match config.default_activation() {
-        Activation::SiluGated | Activation::GeluGated => {
+    let activated = match config.default_activation() {
+        Activation::SiluGated | Activation::GeluGated | Activation::Relu2Gated => {
             let up_out = up.forward_gpu(normed2, gpu);
             let gate_out = gate.forward_gpu(normed2, gpu);
-            down.forward_gpu(&activate_ffn(config, &up_out, Some(&gate_out)), gpu)
+            activate_ffn(config, &up_out, Some(&gate_out))
         }
         Activation::Gelu => {
             let up_out = up.forward_gpu(normed2, gpu);
-            down.forward_gpu(&activate_ffn(config, &up_out, None), gpu)
+            activate_ffn(config, &up_out, None)
         }
-    }
+    };
+    let activated = match ffn_sub_norm {
+        Some(n) => n.forward_gpu(&activated, gpu),
+        None => activated,
+    };
+    down.forward_gpu(&activated, gpu)
 }
 
 /// Apply the configured FFN activation to already-projected tensors.
@@ -1394,6 +1419,18 @@ pub(crate) fn activate_ffn(
             bitllm_tensor::simd::f32_gelu(up_out.as_f32_slice(), activated.as_f32_slice_mut());
             activated
         }
+        Activation::Relu2Gated => {
+            let gate_out = gate_out.expect("Relu2Gated FFN requires a gate projection");
+            let mut activated = Tensor::zeros(gate_out.shape(), DType::F32);
+            let g = gate_out.as_f32_slice();
+            let u = up_out.as_f32_slice();
+            let out = activated.as_f32_slice_mut();
+            for i in 0..out.len() {
+                let r = g[i].max(0.0);
+                out[i] = r * r * u[i];
+            }
+            activated
+        }
     }
 }
 
@@ -1406,7 +1443,7 @@ fn ffn_record_activations(
     gate: &Linear,
 ) -> (Tensor, Tensor, Option<Tensor>) {
     match config.default_activation() {
-        Activation::SiluGated | Activation::GeluGated => {
+        Activation::SiluGated | Activation::GeluGated | Activation::Relu2Gated => {
             let up_out = up.forward(normed2);
             let gate_out = gate.forward(normed2);
             let activated = activate_ffn(config, &up_out, Some(&gate_out));
