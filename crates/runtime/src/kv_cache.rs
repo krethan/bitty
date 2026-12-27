@@ -461,8 +461,17 @@ impl KvCache {
     /// Roll a slot's populated length back to `len` (no larger than its
     /// current length). Used by speculative decoding to discard rejected
     /// draft tokens; the stale KV rows are simply ignored and overwritten.
+    ///
+    /// This is O(1): only the populated-length counter changes. Attention
+    /// reads `seq_lens[slot]`, so rejected positions cannot affect later
+    /// logits. Works for both FP32 and Q8 storage.
     pub fn truncate(&mut self, slot: usize, len: usize) {
         self.seq_lens[slot] = len.min(self.seq_lens[slot]);
+    }
+
+    /// O(1) rollback of slot 0 to `len` populated positions.
+    pub fn truncate_len(&mut self, len: usize) {
+        self.truncate(0, len);
     }
 
     /// Bytes required to snapshot `len` positions of one slot.
@@ -817,5 +826,48 @@ mod tests {
         cache.reserve(0, 0, 1);
         cache.truncate(0, 0);
         assert_eq!(cache.seq_len(0), 0);
+    }
+
+    fn fill_positions(cache: &mut KvCache, n: usize) {
+        for pos in 0..n {
+            let k = Tensor::from_slice(
+                &[
+                    0.1 * pos as f32,
+                    -0.2 * pos as f32,
+                    0.3,
+                    0.4 + pos as f32 * 0.01,
+                ],
+                &[1, 1, 4],
+            );
+            let v = Tensor::from_slice(&[0.5, 0.25, -0.1 * pos as f32, 0.05], &[1, 1, 4]);
+            cache.update(0, 0, &k, &v, pos);
+            cache.reserve(0, pos, 1);
+        }
+    }
+
+    #[test]
+    fn truncate_len_is_o1_and_hides_rejected_fp32_and_q8() {
+        for dtype in [KvCacheDType::Fp32, KvCacheDType::Q8] {
+            let mut cache = KvCache::with_dtype(1, 1, 8, 1, 4, dtype);
+            fill_positions(&mut cache, 5);
+            assert_eq!(cache.seq_len(0), 5);
+            cache.truncate_len(3);
+            assert_eq!(cache.seq_len(0), 3);
+            cache.truncate_len(9);
+            assert_eq!(
+                cache.seq_len(0),
+                3,
+                "truncate must not grow the populated length"
+            );
+            // Overwrite the truncated tail and confirm length tracks the new write.
+            let k = Tensor::from_slice(&[9.0, 8.0, 7.0, 6.0], &[1, 1, 4]);
+            let v = Tensor::from_slice(&[1.0, 1.0, 1.0, 1.0], &[1, 1, 4]);
+            cache.update(0, 0, &k, &v, 3);
+            cache.reserve(0, 3, 1);
+            assert_eq!(cache.seq_len(0), 4);
+            let mut row = vec![0.0f32; 4];
+            cache.dequant_row(0, 0, 0, 3, true, &mut row);
+            assert!((row[0] - 9.0).abs() < 0.05);
+        }
     }
 }

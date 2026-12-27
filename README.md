@@ -14,6 +14,7 @@ BitLLM dramatically reduces memory requirements for running large language model
 - **Transformer inference**: Full LLaMA/GPT-2 architecture support with KV-cache
   (FP32 default, optional Q8 via `--kv-cache q8`), batched multi-sequence
   decode, prefix-cache reuse (`--prefix-cache-mb` / `--no-prefix-cache`),
+  speculative decoding (`--draft-model` / `--speculative-ngram`),
   and AVX-512 / AVX2 / NEON attention kernels
 - **OpenAI-compatible API server**: Drop-in replacement for `/v1/chat/completions`
 - **Tensor parallelism**: Multi-device model partitioning
@@ -89,6 +90,14 @@ cargo run --release --bin bitllm -- quantize \
 # Packed loads memory-map the file by default; pass --no-mmap for an eager read.
 cargo run --release --bin bitllm -- serve --model model.bittyq
 cargo run --release --bin bitllm -- generate --model model.bittyq --prompt "Hello" --max-tokens 32
+
+# Speculative decoding: draft-model or prompt-lookup n-gram.
+# `--speculative-tokens` is the draft length K (default 4).
+cargo run --release --bin bitllm -- generate --model model.bittyq \
+  --draft-model draft.bittyq --speculative-tokens 4 --prompt "Hello" --max-tokens 32
+cargo run --release --bin bitllm -- generate --model model.bittyq \
+  --speculative-ngram --speculative-ngram-size 3 --speculative-tokens 4 \
+  --prompt "Hello" --max-tokens 32
 ```
 
 `--model` auto-detects packed `BITTYQNT1` checkpoints, GGUF, and SafeTensors

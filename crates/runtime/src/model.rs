@@ -998,6 +998,11 @@ impl Model {
         }
     }
 
+    /// Populated KV length of slot 0 (0 when the cache is absent).
+    pub fn cache_len(&self) -> usize {
+        self.cache.as_ref().map(|c| c.seq_len(0)).unwrap_or(0)
+    }
+
     /// (Re)size the KV cache to hold `batch` sequences. Reuses the existing
     /// cache when possible, otherwise rebuilds it with the requested batch.
     fn ensure_cache_batch(&mut self, batch: usize) {
@@ -1117,6 +1122,11 @@ impl Model {
         if let Some(cache) = self.cache.as_mut() {
             cache.truncate(slot, len);
         }
+    }
+
+    /// O(1) rollback of slot 0 to `len` populated positions.
+    pub fn truncate_cache_len(&mut self, len: usize) {
+        self.truncate_cache(0, len);
     }
 
     /// Greedy/temperature generation for a batch of independent sequences.

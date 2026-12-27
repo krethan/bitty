@@ -62,6 +62,8 @@ async fn test_health_endpoint() {
     assert_eq!(json["status"], "ok");
     assert!(json["queue_depth"].is_number());
     assert!(json["version"].is_string());
+    assert!(json["speculative"].is_object());
+    assert_eq!(json["speculative"]["enabled"], false);
 }
 
 #[tokio::test]

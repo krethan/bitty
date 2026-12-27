@@ -5,7 +5,7 @@
 //! stored behind atomics/mutexes and rendered on demand by the `/metrics`
 //! endpoint.
 
-use bitllm_runtime::PrefixCacheStats;
+use bitllm_runtime::{PrefixCacheStats, SpeculativeStats};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -36,6 +36,13 @@ pub struct Metrics {
     prefix_computed_tokens: AtomicU64,
     prefix_entries: AtomicU64,
     prefix_bytes: AtomicU64,
+    speculative_enabled: AtomicU64,
+    speculative_k: AtomicU64,
+    speculative_proposed: AtomicU64,
+    speculative_accepted: AtomicU64,
+    speculative_steps: AtomicU64,
+    speculative_emitted: AtomicU64,
+    speculative_drafter: Mutex<String>,
 }
 
 impl Metrics {
@@ -96,6 +103,54 @@ impl Metrics {
                 self.prefix_enabled.store(0, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Configure speculative decoding metadata reported by `/health`.
+    pub fn set_speculative_config(&self, enabled: bool, drafter: &str, k: usize) {
+        self.speculative_enabled
+            .store(u64::from(enabled), Ordering::Relaxed);
+        self.speculative_k.store(k as u64, Ordering::Relaxed);
+        *self.speculative_drafter.lock().unwrap() = drafter.to_string();
+    }
+
+    /// Accumulate speculative decoding counters from one generation.
+    pub fn add_speculative_stats(&self, stats: SpeculativeStats) {
+        self.speculative_proposed
+            .fetch_add(stats.proposed, Ordering::Relaxed);
+        self.speculative_accepted
+            .fetch_add(stats.accepted, Ordering::Relaxed);
+        self.speculative_steps
+            .fetch_add(stats.verification_steps, Ordering::Relaxed);
+        self.speculative_emitted
+            .fetch_add(stats.emitted, Ordering::Relaxed);
+    }
+
+    /// Snapshot of speculative decoding stats for `/health`.
+    pub fn speculative_health(&self) -> serde_json::Value {
+        let proposed = self.speculative_proposed.load(Ordering::Relaxed);
+        let accepted = self.speculative_accepted.load(Ordering::Relaxed);
+        let steps = self.speculative_steps.load(Ordering::Relaxed);
+        let acceptance_rate = if proposed == 0 {
+            0.0
+        } else {
+            accepted as f64 / proposed as f64
+        };
+        let mean_accepted = if steps == 0 {
+            0.0
+        } else {
+            accepted as f64 / steps as f64
+        };
+        serde_json::json!({
+            "enabled": self.speculative_enabled.load(Ordering::Relaxed) == 1,
+            "drafter": self.speculative_drafter.lock().unwrap().clone(),
+            "k": self.speculative_k.load(Ordering::Relaxed),
+            "proposed": proposed,
+            "accepted": accepted,
+            "acceptance_rate": acceptance_rate,
+            "verification_steps": steps,
+            "mean_accepted_per_step": mean_accepted,
+            "emitted": self.speculative_emitted.load(Ordering::Relaxed),
+        })
     }
 
     /// Snapshot of prefix-cache stats for `/health`.
@@ -224,6 +279,19 @@ impl Metrics {
         out.push_str(&format!(
             "bitllm_prefix_cache_computed_tokens_total {}\n",
             self.prefix_computed_tokens.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP bitllm_speculative_proposed_tokens_total Draft tokens proposed\n");
+        out.push_str("# TYPE bitllm_speculative_proposed_tokens_total counter\n");
+        out.push_str(&format!(
+            "bitllm_speculative_proposed_tokens_total {}\n",
+            self.speculative_proposed.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP bitllm_speculative_accepted_tokens_total Draft tokens accepted\n");
+        out.push_str("# TYPE bitllm_speculative_accepted_tokens_total counter\n");
+        out.push_str(&format!(
+            "bitllm_speculative_accepted_tokens_total {}\n",
+            self.speculative_accepted.load(Ordering::Relaxed)
         ));
 
         out

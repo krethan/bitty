@@ -15,6 +15,15 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **Speculative decoding with batched target verification**: a draft model
+  or prompt-lookup n-gram drafter proposes `K` tokens; the target verifies
+  them in one multi-token forward (`m > 1` SIMD GEMM). Greedy acceptance is
+  exact argmax match (output identical to standard greedy decode). Stochastic
+  decoding uses Leviathan rejection sampling. FP32 and Q8 KV caches roll back
+  rejected tokens with O(1) `truncate`. CLI: `--draft-model`,
+  `--speculative-ngram`, `--speculative-ngram-size`, `--speculative-tokens`
+  on `generate` and `serve`. `/health` reports proposed/accepted tokens,
+  acceptance rate, and mean accepted tokens per verification step.
 - **AVX-512 and ARM NEON quantized kernels**: ternary/Q4 decode and
   multi-token prefill, FP32/Q8 attention SDPA, and F16/Q8 `lm_head` now
   dispatch `AVX-512 → AVX2+FMA → scalar` on x86_64 and `NEON → scalar` on
