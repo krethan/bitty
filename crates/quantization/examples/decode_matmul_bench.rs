@@ -38,7 +38,11 @@ fn main() {
     ];
     let threads = rayon::current_num_threads();
     println!("rayon threads: {threads}");
-    println!("kernels: {}", bitllm_quantization::simd_backend_name());
+    println!(
+        "kernels: {} act_quant={}",
+        bitllm_quantization::simd_backend_name(),
+        bitllm_quantization::act_quant_name(true)
+    );
     println!(
         "{:<28} {:>6} {:>6} {:>6} {:>12}",
         "kernel", "m", "k", "n", "ms/iter"

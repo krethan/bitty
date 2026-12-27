@@ -6,6 +6,7 @@
 //! i32, and FMA/MAC against a broadcast activation.
 
 #![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
 
 use super::{avx2_enabled, q4_from_nibble, tern_from_2bit, ternary_scale_mode, ScaleMode};
 use crate::scheme::QuantizedTensor;
@@ -771,4 +772,4 @@ unsafe fn i8x8_mac_i32(acc: *mut i32, w: __m256i, x: i32) {
 
 mod gemm;
 
-pub(crate) use gemm::{q4_f32_gemm, q4_i8_gemm, ternary_f32_gemm, ternary_i8_gemm};
+pub(crate) use gemm::{q4_f32_gemm, ternary_f32_gemm};

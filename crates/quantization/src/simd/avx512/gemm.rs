@@ -5,6 +5,7 @@
 //! `__m512` registers for the whole `k` (or group) range.
 
 #![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
 
 use super::{q4_lut, tern_lut, unpack_q4_hi_64, unpack_q4_lo_64, unpack_ternary_64};
 use crate::scheme::QuantizedTensor;

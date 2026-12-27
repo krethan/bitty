@@ -8,23 +8,36 @@
 //! without a supported SIMD backend, keep the scalar LUT kernels in
 //! [`crate::qmatmul`].
 //!
-//! Dispatch: `x86_64` is `AVX-512 → AVX2+FMA → scalar`; `aarch64` is
-//! `NEON → scalar`. See [`simd_backend`] and `BITTY_SIMD_BACKEND`.
+//! Dispatch: `x86_64` INT8 is `AVX-512 VNNI → AVX-512BW → AVX2 → scalar`;
+//! f32 stays `AVX-512 → AVX2+FMA → scalar`. `aarch64` INT8 is
+//! `NEON dotprod → NEON → scalar`. See [`simd_backend`] and `BITTY_SIMD_BACKEND`.
 
 mod backend;
+mod int8;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
+mod avx2_int8;
+#[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod avx512_int8;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "aarch64")]
+mod neon_int8;
 
 pub use backend::{
-    auto_simd_backend, available_simd_backends, avx2_enabled, avx512_enabled, cpu_has_avx2_fma,
-    cpu_has_avx512, cpu_has_neon, neon_enabled, set_backend_override, set_force_scalar,
-    simd_backend, simd_backend_name, simd_col_align, simd_kernels_enabled, with_scalar_kernels,
-    with_simd_backend, SimdBackend,
+    auto_simd_backend, available_simd_backends, avx2_enabled, avx512_enabled, avx512_int8_use_vnni,
+    cpu_has_avx2_fma, cpu_has_avx512, cpu_has_avx512vnni, cpu_has_neon, cpu_has_neon_dotprod,
+    neon_enabled, neon_int8_use_dotprod, set_backend_override, set_force_int8_nodotprod,
+    set_force_int8_novnni, set_force_scalar, simd_backend, simd_backend_name, simd_col_align,
+    simd_kernels_enabled, with_scalar_kernels, with_simd_backend, SimdBackend,
+};
+pub use int8::{
+    q4_i8_cols_scalar, q4_i8_gemm_scalar, ternary_i8_cols_scalar, ternary_i8_gemm_scalar, Q4_ZP,
+    TERNARY_ZP,
 };
 
 /// Decode a 2-bit packed ternary field: `01 → +1`, `00 → −1`, `10`/`11 → 0`.
@@ -128,17 +141,35 @@ dispatch_cols!(
     k: usize,
     n: usize
 );
-dispatch_cols!(
-    ternary_i8_cols,
-    xq: &[i32],
+/// Column-range ternary A8 matmul. Tries AVX-512 / AVX2 / NEON INT8 kernels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ternary_i8_cols(
+    xq: &[i8],
     act_scale: f32,
     weight: &crate::scheme::QuantizedTensor,
     out_chunk: &mut [f32],
     j_start: usize,
     j_end: usize,
     k: usize,
-    n: usize
-);
+    n: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_int8::ternary_i8_cols(xq, act_scale, weight, out_chunk, j_start, j_end, k, n) {
+            return true;
+        }
+        if avx2_int8::ternary_i8_cols(xq, act_scale, weight, out_chunk, j_start, j_end, k, n) {
+            return true;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon_int8::ternary_i8_cols(xq, act_scale, weight, out_chunk, j_start, j_end, k, n) {
+            return true;
+        }
+    }
+    false
+}
 dispatch_cols!(
     q4_f32_cols,
     in_row: &[f32],
@@ -149,17 +180,35 @@ dispatch_cols!(
     k: usize,
     n: usize
 );
-dispatch_cols!(
-    q4_i8_cols,
-    xq: &[i32],
-    act_inv_scale: f32,
+/// Column-range Q4 A8 matmul. `act_scale` is `127 / max(|x|)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q4_i8_cols(
+    xq: &[i8],
+    act_scale: f32,
     weight: &crate::scheme::QuantizedTensor,
     out_chunk: &mut [f32],
     j_start: usize,
     j_end: usize,
     k: usize,
-    n: usize
-);
+    n: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_int8::q4_i8_cols(xq, act_scale, weight, out_chunk, j_start, j_end, k, n) {
+            return true;
+        }
+        if avx2_int8::q4_i8_cols(xq, act_scale, weight, out_chunk, j_start, j_end, k, n) {
+            return true;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon_int8::q4_i8_cols(xq, act_scale, weight, out_chunk, j_start, j_end, k, n) {
+            return true;
+        }
+    }
+    false
+}
 
 dispatch_gemm!(
     ternary_f32_gemm,
@@ -170,16 +219,32 @@ dispatch_gemm!(
     k: usize,
     n: usize
 );
-dispatch_gemm!(
-    ternary_i8_gemm,
-    xq: &[i32],
+pub(crate) fn ternary_i8_gemm(
+    xq: &[i8],
     act_scales: &[f32],
     weight: &crate::scheme::QuantizedTensor,
     out: &mut [f32],
     m: usize,
     k: usize,
-    n: usize
-);
+    n: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_int8::ternary_i8_gemm(xq, act_scales, weight, out, m, k, n) {
+            return true;
+        }
+        if avx2_int8::ternary_i8_gemm(xq, act_scales, weight, out, m, k, n) {
+            return true;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon_int8::ternary_i8_gemm(xq, act_scales, weight, out, m, k, n) {
+            return true;
+        }
+    }
+    false
+}
 dispatch_gemm!(
     q4_f32_gemm,
     input: &[f32],
@@ -189,16 +254,32 @@ dispatch_gemm!(
     k: usize,
     n: usize
 );
-dispatch_gemm!(
-    q4_i8_gemm,
-    xq: &[i32],
-    act_inv_scales: &[f32],
+pub(crate) fn q4_i8_gemm(
+    xq: &[i8],
+    act_scales: &[f32],
     weight: &crate::scheme::QuantizedTensor,
     out: &mut [f32],
     m: usize,
     k: usize,
-    n: usize
-);
+    n: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_int8::q4_i8_gemm(xq, act_scales, weight, out, m, k, n) {
+            return true;
+        }
+        if avx2_int8::q4_i8_gemm(xq, act_scales, weight, out, m, k, n) {
+            return true;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon_int8::q4_i8_gemm(xq, act_scales, weight, out, m, k, n) {
+            return true;
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -298,6 +379,15 @@ mod tests {
                 continue;
             }
             with_simd_backend(backend, || f(backend));
+        }
+        // Also exercise the AVX-512BW INT8 path when VNNI is present.
+        #[cfg(target_arch = "x86_64")]
+        if cpu_has_avx512() {
+            with_simd_backend(SimdBackend::Avx512, || {
+                set_force_int8_novnni(true);
+                f(SimdBackend::Avx512);
+                set_force_int8_novnni(false);
+            });
         }
     }
 
@@ -523,5 +613,44 @@ mod tests {
     fn backend_name_is_nonempty() {
         assert!(!simd_backend_name().is_empty());
         assert!(available_simd_backends().contains(&SimdBackend::Scalar));
+    }
+
+    #[test]
+    fn int8_backends_match_scalar_integer_dots() {
+        let m = 5;
+        let k = 67;
+        let n = 35;
+        let w = Tensor::from_slice(&patterned(n * k, 41, 2.0), &[n, k]);
+        let tern = quantize_ternary_with_config(&w, &QuantConfig::ternary_grouped(8));
+        let q4 = quantize_q4_grouped(&w, 8);
+        let input = patterned(m * k, 7, 1.7);
+        for_each_simd_backend(|backend| {
+            let (s, v) = run_pair(&input, &tern, m, k, n, true, false);
+            assert_close(
+                &s,
+                &v,
+                true,
+                &format!("{} ternary int8 integer parity", backend.as_str()),
+            );
+            let (s, v) = run_pair(&input, &q4, m, k, n, true, true);
+            assert_close(
+                &s,
+                &v,
+                true,
+                &format!("{} q4 int8 integer parity", backend.as_str()),
+            );
+        });
+        // AVX-512BW (non-VNNI) INT8 path.
+        #[cfg(target_arch = "x86_64")]
+        if cpu_has_avx512() {
+            with_simd_backend(SimdBackend::Avx512, || {
+                set_force_int8_novnni(true);
+                let (s, v) = run_pair(&input, &tern, m, k, n, true, false);
+                assert_close(&s, &v, true, "avx512bw ternary int8");
+                let (s, v) = run_pair(&input, &q4, m, k, n, true, true);
+                assert_close(&s, &v, true, "avx512bw q4 int8");
+                set_force_int8_novnni(false);
+            });
+        }
     }
 }

@@ -6,6 +6,7 @@
 //! on the `m = 1` column kernels in the parent module.
 
 #![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
 
 use super::{q4_lut, tern_lut, unpack_q4_hi_32, unpack_q4_lo_32, unpack_ternary_32};
 use crate::scheme::QuantizedTensor;
