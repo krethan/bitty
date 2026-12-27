@@ -7,12 +7,9 @@
 #![allow(clippy::too_many_arguments)]
 #![cfg(target_arch = "aarch64")]
 
-use super::{
-    q4_lut, tern_lut, ternary_scale_mode, unpack_q4_hi_16, unpack_q4_lo_16, unpack_ternary_16,
-    ScaleMode,
-};
+use super::{q4_lut, tern_lut, unpack_q4_hi_16, unpack_q4_lo_16, unpack_ternary_16};
 use crate::scheme::QuantizedTensor;
-use crate::simd::{neon_enabled, q4_from_nibble, tern_from_2bit};
+use crate::simd::{neon_enabled, q4_from_nibble, tern_from_2bit, ternary_scale_mode, ScaleMode};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
@@ -168,18 +165,18 @@ unsafe fn ternary_f32_gemm_neon(
                                 t,
                                 t_end,
                             );
-                            for r in 0..mr {
-                                for c in 0..nc {
-                                    let scale = if shared {
-                                        weight.scales[g]
-                                    } else {
-                                        crate::ternary::ternary_group_scale(
-                                            &weight.scales,
-                                            num_groups,
-                                            j0 + jj + c,
-                                            g,
-                                        )
-                                    };
+                            for c in 0..nc {
+                                let scale = if shared {
+                                    weight.scales[g]
+                                } else {
+                                    crate::ternary::ternary_group_scale(
+                                        &weight.scales,
+                                        num_groups,
+                                        j0 + jj + c,
+                                        g,
+                                    )
+                                };
+                                for r in 0..mr {
                                     let dst = out_at(out_addr, (r0 + r) * n + j0 + jj + c);
                                     if t == 0 {
                                         *dst = acc[r * NC + c] * scale;
@@ -281,18 +278,18 @@ unsafe fn ternary_i8_gemm_neon(
                                 t,
                                 t_end,
                             );
-                            for r in 0..mr {
-                                for c in 0..nc {
-                                    let scale = if shared {
-                                        weight.scales[g]
-                                    } else {
-                                        crate::ternary::ternary_group_scale(
-                                            &weight.scales,
-                                            num_groups,
-                                            j0 + jj + c,
-                                            g,
-                                        )
-                                    };
+                            for c in 0..nc {
+                                let scale = if shared {
+                                    weight.scales[g]
+                                } else {
+                                    crate::ternary::ternary_group_scale(
+                                        &weight.scales,
+                                        num_groups,
+                                        j0 + jj + c,
+                                        g,
+                                    )
+                                };
+                                for r in 0..mr {
                                     let dst = out_at(out_addr, (r0 + r) * n + j0 + jj + c);
                                     let add = acc[r * NC + c] as f32 * scale;
                                     if t == 0 {
