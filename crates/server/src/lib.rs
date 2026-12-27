@@ -1,6 +1,8 @@
 pub mod api;
+pub mod bench;
 pub mod chat_template;
 pub mod cli;
+pub mod hub;
 pub mod loader;
 pub mod metrics;
 pub mod server;

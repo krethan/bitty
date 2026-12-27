@@ -15,6 +15,15 @@
 - **Docs cleanup**: removed `docs/architecture.md` (placeholder + garbled text); added `python/README.md`.
 
 ### Added
+- **`bitllm pull` / `list` / standardized `bench`**: download HuggingFace Hub
+  repos (single SafeTensors, sharded indexes, or `--file` GGUF) into
+  `$BITTY_CACHE_DIR` or `~/.cache/bitty/models/<org>--<repo>`, with `--revision`,
+  `--token` / `HF_TOKEN`, `--endpoint` / `HF_ENDPOINT`, atomic `.part` downloads,
+  HTTP Range resume, and size-matched cache hits. Optional `--quantize ternary|q4`
+  writes a packed `.bittyq`. `bitllm bench --model <path|org/repo>` reports load
+  time, prefill tok/s and TTFT, decode tok/s and ITL, batched aggregate
+  throughput, optional prefix-cache warm TTFT, SIMD backend, thread count, and
+  peak RSS, with `--json` / `--markdown` output.
 - **OpenAI-compatible SSE serving and continuous batching**: `serve` runs an
   iteration-level scheduler that admits queued requests into free KV slots
   (`--max-batch-size`, default 8), prefills with the prefix cache, and

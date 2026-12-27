@@ -348,8 +348,19 @@ fn apply_kv_cache(
 }
 
 /// Load a model from a packed quantized checkpoint, GGUF file, SafeTensors
-/// file, or a built-in config.
+/// file, a cached HuggingFace `org/repo` id, or a built-in config.
 pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
+    let mut resolved = opts.clone();
+    if let Some(model) = resolved.model.as_ref() {
+        resolved.model = Some(crate::hub::resolve_model_arg(model));
+    }
+    if let Some(gguf) = resolved.gguf.as_ref() {
+        resolved.gguf = Some(crate::hub::resolve_model_arg(gguf));
+    }
+    if let Some(st) = resolved.safetensors.as_ref() {
+        resolved.safetensors = Some(crate::hub::resolve_model_arg(st));
+    }
+    let opts = &resolved;
     let mut loaded = match resolve_weight_source(opts)? {
         WeightSource::Packed(path) => load_packed_model(&path, opts)?,
         WeightSource::Gguf(gguf_path) => load_gguf_model(&gguf_path, opts)?,

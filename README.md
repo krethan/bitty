@@ -21,7 +21,8 @@ BitLLM dramatically reduces memory requirements for running large language model
 - **Tensor parallelism**: Multi-device model partitioning
 - **BPE tokenizer**: Built-in tokenization with special token support
 - **Multiple sampling strategies**: Greedy, temperature, top-k, top-p
-- **Broad model format support**: Loads safetensors and GGUF (F32/F16/BF16/INT8/INT4 weights are converted to F32 at load time)
+- **Broad model format support**: Loads safetensors (including sharded indexes), GGUF, and packed `.bittyq` v1–v3 (F32/F16/BF16/INT8/INT4 weights are converted to F32 at load time)
+- **Hub pull + cache**: `bitllm pull <org/repo>` downloads HuggingFace models into `$BITTY_CACHE_DIR` (or `~/.cache/bitty/models`) with resume, token auth, and optional one-shot `--quantize`
 
 ## Quick Start
 
@@ -32,8 +33,15 @@ cargo build --release
 # Run the inference server
 cargo run --release --bin bitllm -- serve --host 0.0.0.0 --port 8080
 
-# Run benchmarks
-cargo run --release --bin bitllm -- bench --model tiny --iterations 100
+# Pull a Hub model, optionally quantize, then bench / generate
+cargo run --release --bin bitllm -- pull HuggingFaceTB/SmolLM2-135M-Instruct \
+  --quantize ternary --embed-dtype q8
+cargo run --release --bin bitllm -- bench --model HuggingFaceTB/SmolLM2-135M-Instruct
+cargo run --release --bin bitllm -- generate \
+  --model HuggingFaceTB/SmolLM2-135M-Instruct --prompt "Hello" --max-tokens 32
+
+# Built-in synthetic bench
+cargo run --release --bin bitllm -- bench --model tiny --iters 3
 
 # Run tests
 cargo test --workspace
@@ -101,9 +109,25 @@ cargo run --release --bin bitllm -- generate --model model.bittyq \
   --prompt "Hello" --max-tokens 32
 ```
 
-`--model` auto-detects packed `BITTYQNT1` checkpoints, GGUF, and SafeTensors
-from magic bytes. Existing `--safetensors` / `--gguf` + `--quantize` flows are
-unchanged.
+`--model` auto-detects packed `BITTYQNT1` checkpoints, GGUF, SafeTensors
+files/directories, and cached Hub ids (`org/repo`). Existing `--safetensors` /
+`--gguf` + `--quantize` flows are unchanged.
+
+```bash
+# Download into the local cache (override with --output / BITTY_CACHE_DIR)
+bitllm pull HuggingFaceTB/SmolLM2-135M-Instruct
+bitllm pull TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF --file tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf
+bitllm list
+
+# Pull and write a ready-to-serve .bittyq in one step
+bitllm pull HuggingFaceTB/SmolLM2-135M-Instruct \
+  --quantize ternary --quant-group-size 64 --embed-dtype q8
+
+# Standardized prefill / decode / batched / prefix-cache numbers
+bitllm bench --model HuggingFaceTB/SmolLM2-135M-Instruct --quantize ternary \
+  --prompt-len 128 --decode-len 64 --batch-sizes 1,4 --prefix-len 64
+bitllm bench --model model.bittyq --json
+```
 
 Load with packed weights (fused kernels at inference). `--quantize` accepts
 `ternary`, `q4`, or `binary` on SafeTensors, GGUF, and built-in configs:
