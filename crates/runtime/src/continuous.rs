@@ -455,12 +455,12 @@ impl Model {
                 &req.prompt
             };
             let logits = if self.prefix_cache.is_some() {
-                self.prefill_slot_with_prefix_cache(prompt, b, gpu)
+                self.prefill_slot_last_logits(prompt, b, gpu)
             } else {
                 if let Some(cache) = self.cache.as_mut() {
                     cache.clear_slot(b);
                 }
-                self.forward_slot(prompt, b, gpu)
+                self.forward_last_logits(prompt, b, gpu)
             };
             let vocab = self.config.vocab_size;
             let last_row = logits.shape()[0] - 1;

@@ -3,18 +3,15 @@
 //! F16 rows convert eight IEEE binary16 values at a time (F16C `vcvtph2ps`
 //! when the CPU supports it, otherwise a software expand) and FMA against the
 //! FP32 hidden state. Q8 rows reuse the KV-cache layout: `i8` payloads with
-//! one `f32` scale per 32-dim block, dequantized with `vpmovsxbd` +
-//! `vcvtdq2ps` and accumulated with FMA.
+//! one `f32` scale per 32-dim block. The INT8 path uses `vpmaddubsw` +
+//! `vpmaddwd` against block-quantized INT8 activations.
 
 #![cfg(target_arch = "x86_64")]
 
 use crate::kv_cache::Q8_BLOCK;
 use std::arch::x86_64::*;
 
-/// Horizontal sum of eight f32 lanes.
-///
-/// # Safety
-/// Caller must ensure AVX is available (`target_feature`).
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum256(v: __m256) -> f32 {
     let hi = _mm256_extractf128_ps(v, 1);
@@ -27,55 +24,109 @@ unsafe fn hsum256(v: __m256) -> f32 {
     _mm_cvtss_f32(sum32)
 }
 
-/// Load 8 signed bytes, sign-extend to i32, convert to f32.
-///
-/// # Safety
-/// `p` must be valid for 8 byte reads.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn load_i8x8_as_f32(p: *const i8) -> __m256 {
     let bytes = _mm_loadl_epi64(p as *const __m128i);
     let i32s = _mm256_cvtepi8_epi32(bytes);
     _mm256_cvtepi32_ps(i32s)
 }
 
-/// Convert 8 IEEE binary16 values to f32.
-///
-/// # Safety
-/// `p` must be valid for 8 `u16` reads. F16C is used when `use_f16c` is true.
 #[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn load_f16x8_as_f32(p: *const u16, use_f16c: bool) -> __m256 {
-    if use_f16c {
-        let h = _mm_loadu_si128(p as *const __m128i);
-        _mm256_cvtph_ps(h)
-    } else {
-        let mut tmp = [0f32; 8];
-        for (i, slot) in tmp.iter_mut().enumerate() {
-            *slot = crate::embed_quant::f16_bits_to_f32(*p.add(i));
-        }
-        _mm256_loadu_ps(tmp.as_ptr())
-    }
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn load_f16x8(p: *const u16) -> __m256 {
+    _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i))
 }
 
-/// FP32 · F16 row: `sum_i x_i * f16_to_f32(w_i)`.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn load_f16x8_soft(p: *const u16) -> __m256 {
+    let mut tmp = [0f32; 8];
+    for (i, slot) in tmp.iter_mut().enumerate() {
+        *slot = crate::embed_quant::f16_bits_to_f32(*p.add(i));
+    }
+    _mm256_loadu_ps(tmp.as_ptr())
+}
+
+/// FP32 · F16 row with F16C conversion.
+///
+/// # Safety
+/// Pointers must cover `len` elements and the CPU must support F16C.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn f16_dot_f16c(x: *const f32, w: *const u16, len: usize) -> f32 {
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= len {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(i)), load_f16x8(w.add(i)), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(i + 8)), load_f16x8(w.add(i + 8)), a1);
+        a2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.add(i + 16)),
+            load_f16x8(w.add(i + 16)),
+            a2,
+        );
+        a3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.add(i + 24)),
+            load_f16x8(w.add(i + 24)),
+            a3,
+        );
+        i += 32;
+    }
+    while i + 8 <= len {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(i)), load_f16x8(w.add(i)), a0);
+        i += 8;
+    }
+    let mut result = hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+    while i < len {
+        result += *x.add(i) * crate::embed_quant::f16_bits_to_f32(*w.add(i));
+        i += 1;
+    }
+    result
+}
+
+/// Four FP32 hidden rows (stride `len`) against one F16 row.
+///
+/// # Safety
+/// `x` must cover `4 * len` elements, `w` `len` elements, and F16C must exist.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn f16_dot4_f16c(x: *const f32, w: *const u16, len: usize) -> [f32; 4] {
+    let mut a = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    while i + 8 <= len {
+        let wv = load_f16x8(w.add(i));
+        for (r, acc) in a.iter_mut().enumerate() {
+            *acc = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(r * len + i)), wv, *acc);
+        }
+        i += 8;
+    }
+    let mut out = [0f32; 4];
+    for r in 0..4 {
+        out[r] = hsum256(a[r]);
+        for j in i..len {
+            out[r] += *x.add(r * len + j) * crate::embed_quant::f16_bits_to_f32(*w.add(j));
+        }
+    }
+    out
+}
+
+/// FP32 · F16 row with software F16 expansion.
 ///
 /// # Safety
 /// Pointers must cover `len` elements.
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn f16_dot(x: *const f32, w: *const u16, len: usize, use_f16c: bool) -> f32 {
-    let chunks = len / 8;
+pub unsafe fn f16_dot_soft(x: *const f32, w: *const u16, len: usize) -> f32 {
     let mut acc = _mm256_setzero_ps();
-    for i in 0..chunks {
-        let base = i * 8;
-        let vx = _mm256_loadu_ps(x.add(base));
-        let vw = load_f16x8_as_f32(w.add(base), use_f16c);
-        acc = _mm256_fmadd_ps(vx, vw, acc);
+    let mut i = 0;
+    while i + 8 <= len {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(i)), load_f16x8_soft(w.add(i)), acc);
+        i += 8;
     }
     let mut result = hsum256(acc);
-    let offset = chunks * 8;
-    for i in offset..len {
+    while i < len {
         result += *x.add(i) * crate::embed_quant::f16_bits_to_f32(*w.add(i));
+        i += 1;
     }
     result
 }
@@ -92,25 +143,128 @@ pub unsafe fn q8_dot(
     len: usize,
     n_blocks: usize,
 ) -> f32 {
-    let mut total = 0.0f32;
-    for b in 0..n_blocks {
-        let start = b * Q8_BLOCK;
-        let end = (start + Q8_BLOCK).min(len);
-        let block_len = end - start;
-        let chunks = block_len / 8;
-        let mut acc = _mm256_setzero_ps();
-        for i in 0..chunks {
-            let base = start + i * 8;
-            let vx = _mm256_loadu_ps(x.add(base));
-            let vq = load_i8x8_as_f32(q.add(base));
-            acc = _mm256_fmadd_ps(vx, vq, acc);
-        }
-        let mut block = hsum256(acc);
-        let offset = start + chunks * 8;
-        for i in offset..end {
+    let full = len / Q8_BLOCK;
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..full {
+        let s = b * Q8_BLOCK;
+        let mut p0 = _mm256_mul_ps(_mm256_loadu_ps(x.add(s)), load_i8x8_as_f32(q.add(s)));
+        let mut p1 = _mm256_mul_ps(
+            _mm256_loadu_ps(x.add(s + 8)),
+            load_i8x8_as_f32(q.add(s + 8)),
+        );
+        p0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.add(s + 16)),
+            load_i8x8_as_f32(q.add(s + 16)),
+            p0,
+        );
+        p1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.add(s + 24)),
+            load_i8x8_as_f32(q.add(s + 24)),
+            p1,
+        );
+        acc = _mm256_fmadd_ps(_mm256_add_ps(p0, p1), _mm256_set1_ps(*scales.add(b)), acc);
+    }
+    let mut total = hsum256(acc);
+    if full < n_blocks {
+        let mut block = 0.0f32;
+        for i in full * Q8_BLOCK..len {
             block += *x.add(i) * (*q.add(i) as f32);
         }
-        total += block * *scales.add(b);
+        total += block * *scales.add(full);
     }
     total
+}
+
+/// INT8 activation · Q8 weight row with `vpmaddubsw` + `vpmaddwd`.
+///
+/// # Safety
+/// `a` covers `n_blocks * 32` bytes, `q` covers `len` bytes, and the scale
+/// pointers cover `n_blocks` entries.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn i8_dot(
+    a: *const i8,
+    a_scale: *const f32,
+    q: *const i8,
+    scales: *const f32,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let full = len / Q8_BLOCK;
+    let mut b = 0;
+    while b + 2 <= full {
+        let o = b * Q8_BLOCK;
+        let w0 = _mm256_loadu_si256(q.add(o) as *const __m256i);
+        let x0 = _mm256_loadu_si256(a.add(o) as *const __m256i);
+        let w1 = _mm256_loadu_si256(q.add(o + 32) as *const __m256i);
+        let x1 = _mm256_loadu_si256(a.add(o + 32) as *const __m256i);
+        let d0 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x0, w0)),
+            ones,
+        );
+        let d1 = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x1, w1)),
+            ones,
+        );
+        acc0 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(d0),
+            _mm256_set1_ps(*scales.add(b) * *a_scale.add(b)),
+            acc0,
+        );
+        acc1 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(d1),
+            _mm256_set1_ps(*scales.add(b + 1) * *a_scale.add(b + 1)),
+            acc1,
+        );
+        b += 2;
+    }
+    hsum256(_mm256_add_ps(acc0, acc1))
+        + crate::lm_head::i8_dot_tail(a, a_scale, q, scales, len, b, n_blocks)
+}
+
+/// Four INT8 activation rows against one Q8 weight row.
+///
+/// # Safety
+/// Activation rows are strided by `stride` bytes and `n_blocks` scales.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn i8_dot4(
+    a: *const i8,
+    stride: usize,
+    a_scale: *const f32,
+    q: *const i8,
+    scales: *const f32,
+    len: usize,
+    n_blocks: usize,
+) -> [f32; 4] {
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let full = len / Q8_BLOCK;
+    for b in 0..full {
+        let o = b * Q8_BLOCK;
+        let w = _mm256_loadu_si256(q.add(o) as *const __m256i);
+        let aw = _mm256_abs_epi8(w);
+        let ws = *scales.add(b);
+        for (r, acc_r) in acc.iter_mut().enumerate() {
+            let x = _mm256_loadu_si256(a.add(r * stride + o) as *const __m256i);
+            let d = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, w)), ones);
+            let s = _mm256_set1_ps(ws * *a_scale.add(r * n_blocks + b));
+            *acc_r = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), s, *acc_r);
+        }
+    }
+    let mut out = [0f32; 4];
+    for r in 0..4 {
+        out[r] = hsum256(acc[r])
+            + crate::lm_head::i8_dot_tail(
+                a.add(r * stride),
+                a_scale.add(r * n_blocks),
+                q,
+                scales,
+                len,
+                full,
+                n_blocks,
+            );
+    }
+    out
 }

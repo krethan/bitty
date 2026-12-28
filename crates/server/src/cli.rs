@@ -105,6 +105,12 @@ pub struct ModelSourceArgs {
     /// `int8`, or `fp32`. Overrides `BITTY_ACT_QUANT`.
     #[arg(long)]
     pub act_quant: Option<String>,
+
+    /// Runtime `lm_head` path: `auto` (INT8 when the FP32 table would be at least 512 MiB), `int8`, `f16`,
+    /// or `fp32`. Overrides `BITTY_LM_HEAD_QUANT`. `convert` only applies an
+    /// explicit non-`auto` value.
+    #[arg(long)]
+    pub lm_head_quant: Option<String>,
 }
 
 impl ModelSourceArgs {
@@ -129,6 +135,7 @@ impl ModelSourceArgs {
             }),
             embed_dtype: Some(self.embed_dtype.clone()),
             lm_head_dtype: self.lm_head_dtype.clone(),
+            lm_head_quant: self.lm_head_quant.clone(),
             mmap: !self.no_mmap,
             device,
         }
@@ -469,6 +476,10 @@ pub enum Commands {
         /// Activation kernel path: `auto` (hybrid), `int8`, or `fp32`.
         #[arg(long)]
         act_quant: Option<String>,
+
+        /// Runtime `lm_head` path: `auto`, `int8`, `f16`, or `fp32`.
+        #[arg(long)]
+        lm_head_quant: Option<String>,
     },
 }
 
@@ -492,6 +503,11 @@ pub async fn run() -> anyhow::Result<()> {
         } => {
             let device = resolve_device(gpu);
             apply_act_quant(source.act_quant.as_deref())?;
+            if let Some(mode) = source.lm_head_quant.as_deref() {
+                let parsed =
+                    bitllm_runtime::LmHeadQuant::parse(mode).map_err(|e| anyhow::anyhow!(e))?;
+                crate::loader::set_default_lm_head_quant(parsed);
+            }
             let opts = source.to_load_options(device);
             let loaded = load_model(&opts)?;
             let architecture = loaded.model.config.architecture.clone();
@@ -570,7 +586,15 @@ pub async fn run() -> anyhow::Result<()> {
                 "quantize/convert requires --quantize ternary|q4|binary, an already packed --model, or a BitNet/GGUF ternary checkpoint"
             );
             apply_act_quant(source.act_quant.as_deref())?;
-            let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
+            let mut opts = source.to_load_options(bitllm_tensor::Device::Cpu);
+            // Keep checkpoints in their stored dtype unless explicitly asked.
+            let mode = match source.lm_head_quant.as_deref() {
+                Some(v) => bitllm_runtime::LmHeadQuant::parse(v).map_err(|e| anyhow::anyhow!(e))?,
+                None => bitllm_runtime::LmHeadQuant::Auto,
+            };
+            if mode == bitllm_runtime::LmHeadQuant::Auto {
+                opts.lm_head_quant = Some("keep".into());
+            }
             let mut loaded = load_model(&opts)?;
             anyhow::ensure!(
                 loaded.model.is_quantized(),
@@ -667,6 +691,7 @@ pub async fn run() -> anyhow::Result<()> {
                     lm_head_dtype,
                     no_mmap: false,
                     act_quant: None,
+                    lm_head_quant: Some("keep".into()),
                 };
                 let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
                 let mut loaded = load_model(&opts)?;
@@ -838,6 +863,7 @@ pub async fn run() -> anyhow::Result<()> {
             json,
             markdown,
             act_quant,
+            lm_head_quant,
         } => {
             run_bench(&BenchOptions {
                 model,
@@ -855,6 +881,7 @@ pub async fn run() -> anyhow::Result<()> {
                 json,
                 markdown,
                 act_quant,
+                lm_head_quant,
             })?;
         }
     }
@@ -1003,6 +1030,7 @@ fn print_inspect(path: &str, config_json: Option<&str>) -> anyhow::Result<()> {
         model: Some(path.to_string()),
         config_json: config_json.map(|s| s.to_string()),
         mmap: true,
+        lm_head_quant: Some("keep".into()),
         ..Default::default()
     };
     let loaded = load_model(&opts)?;

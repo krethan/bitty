@@ -6,6 +6,10 @@ use crate::embed_quant::{
     compressed_lm_head_tensor, empty_fp32_weight, CompressedMatrix, EmbedDType, SharedCompressed,
 };
 use crate::layers::{Embedding, Linear, RmsNorm};
+use crate::lm_head::{
+    compressed_lm_head_argmax, compressed_lm_head_argmax_batch, LmHeadQuant,
+    AUTO_INT8_LM_HEAD_BYTES,
+};
 use crate::prefix_cache::{restore_prefix, PrefixCache, PrefixCacheConfig, PrefixCacheStats};
 use crate::sampler::Sampler;
 use crate::GpuContext;
@@ -789,6 +793,161 @@ impl Model {
         }
     }
 
+    /// Select the runtime `lm_head` storage and kernel path.
+    ///
+    /// `int8` stores the head as Q8 and dots it against INT8 activations.
+    /// Tied models transcode the single shared table, so token lookup reads
+    /// the same storage and no second copy is kept. Untied models only change
+    /// the head. `auto` picks `int8` for large tables on quantized models and
+    /// otherwise leaves the head as loaded. A packed ternary/Q4 `lm_head_q`
+    /// is never replaced.
+    pub fn apply_lm_head_quant(&mut self, mode: LmHeadQuant) -> Result<(), String> {
+        if self.lm_head_q.is_some() {
+            return Ok(());
+        }
+        let vocab = self.config.vocab_size;
+        let hidden = self.config.hidden_size;
+        let target = match mode {
+            LmHeadQuant::Auto => {
+                let fp32_bytes = vocab.saturating_mul(hidden).saturating_mul(4);
+                if !self.is_quantized() || fp32_bytes < AUTO_INT8_LM_HEAD_BYTES {
+                    return Ok(());
+                }
+                EmbedDType::Q8
+            }
+            LmHeadQuant::Int8 => EmbedDType::Q8,
+            LmHeadQuant::F16 => EmbedDType::F16,
+            LmHeadQuant::Fp32 => EmbedDType::Fp32,
+        };
+        let tied = match (&self.lm_head_c, &self.embedding.compressed) {
+            (Some(h), Some(e)) => std::sync::Arc::ptr_eq(h, e),
+            (None, None) => self.lm_head.weight.num_elements() == 0,
+            _ => false,
+        };
+        let current = self.lm_head_dtype();
+        self.invalidate_prefix_cache();
+
+        if target == EmbedDType::Fp32 {
+            if let Some(table) = self.lm_head_c.take() {
+                let data = table.to_f32_vec();
+                let weight = Tensor::from_slice(&data, &[vocab, hidden]);
+                drop(data);
+                if tied {
+                    self.embedding = Embedding::new(weight, vocab, hidden);
+                } else {
+                    self.lm_head.weight = weight;
+                }
+            }
+            return Ok(());
+        }
+
+        let int8 = target == EmbedDType::Q8;
+        if current == target {
+            if let Some(table) = self.lm_head_c.as_ref() {
+                table.set_int8_acts(int8);
+            }
+            return Ok(());
+        }
+        let table = if let Some(old) = self.lm_head_c.take() {
+            if tied {
+                self.embedding.compressed = None;
+            }
+            old.transcode(target).with_int8_acts(int8)
+        } else {
+            let w = self.fp32_lm_head_weight();
+            if w.shape() != [vocab, hidden] {
+                return Err(format!(
+                    "lm_head weight shape {:?} != [{vocab}, {hidden}]",
+                    w.shape()
+                ));
+            }
+            let t = CompressedMatrix::from_f32_parallel(w.as_f32_slice(), vocab, hidden, target);
+            self.lm_head.weight = empty_fp32_weight();
+            t.with_int8_acts(int8)
+        };
+        let table = std::sync::Arc::new(table);
+        if tied {
+            self.embedding = Embedding::from_compressed(table.clone());
+        }
+        self.lm_head_c = Some(table);
+        Ok(())
+    }
+
+    /// True when the `lm_head` uses the INT8-activation integer dot path.
+    pub fn lm_head_int8_acts(&self) -> bool {
+        self.lm_head_c.as_ref().is_some_and(|t| t.int8_acts())
+    }
+
+    /// Greedy next token for one normalized hidden row, fusing the
+    /// `lm_head` projection with argmax when the head is compressed.
+    pub fn lm_head_argmax(&self, normed: &[f32]) -> u32 {
+        if self.lm_head_q.is_none() {
+            if let Some(ref table) = self.lm_head_c {
+                let bias = self.lm_head.bias.as_ref().map(|b| b.as_f32_slice());
+                return compressed_lm_head_argmax(
+                    normed,
+                    table,
+                    bias,
+                    self.config.final_logit_softcap(),
+                );
+            }
+        }
+        let h = Tensor::from_slice(normed, &[1, normed.len()]);
+        let mut logits = self.head_logits(&h, None);
+        self.apply_final_softcap(&mut logits);
+        crate::sampler::argmax(logits.as_f32_slice())
+    }
+
+    /// Forward `token_ids` and return the greedy next token after the last
+    /// one, projecting only that row through `lm_head`.
+    pub fn forward_greedy(&mut self, token_ids: &[u32]) -> u32 {
+        let normed = self.forward_normed(token_ids, 0, None);
+        let k = self.config.hidden_size;
+        let rows = normed.shape()[0];
+        self.lm_head_argmax(&normed.as_f32_slice()[(rows - 1) * k..rows * k])
+    }
+
+    /// Forward `token_ids` into `slot` and return `[1, vocab]` logits for the
+    /// last token only.
+    pub fn forward_last_logits(
+        &mut self,
+        token_ids: &[u32],
+        slot: usize,
+        gpu: Option<&GpuContext>,
+    ) -> Tensor {
+        let normed = self.forward_normed(token_ids, slot, gpu);
+        let mut logits = self.last_head_logits(&normed, gpu);
+        self.apply_final_softcap(&mut logits);
+        logits
+    }
+
+    fn last_head_logits(&self, normed: &Tensor, gpu: Option<&GpuContext>) -> Tensor {
+        let rows = normed.shape()[0];
+        if rows <= 1 || normed.is_gpu() {
+            return self.head_logits(normed, gpu);
+        }
+        let k = self.config.hidden_size;
+        let last = Tensor::from_slice(&normed.as_f32_slice()[(rows - 1) * k..rows * k], &[1, k]);
+        self.head_logits(&last, gpu)
+    }
+
+    /// Sample the token following the last row of `normed`.
+    fn sample_last(&self, normed: &Tensor, sampler: &Sampler, gpu: Option<&GpuContext>) -> u32 {
+        if sampler.is_greedy() && self.fused_greedy_ok(normed) {
+            let k = self.config.hidden_size;
+            let rows = normed.shape()[0];
+            return self.lm_head_argmax(&normed.as_f32_slice()[(rows - 1) * k..rows * k]);
+        }
+        let mut logits = self.last_head_logits(normed, gpu);
+        self.apply_final_softcap(&mut logits);
+        let last = logits.shape()[0] - 1;
+        self.logits_to_token(&logits, last, sampler)
+    }
+
+    fn fused_greedy_ok(&self, normed: &Tensor) -> bool {
+        self.lm_head_q.is_none() && self.lm_head_c.is_some() && !normed.is_gpu()
+    }
+
     /// Gemma-2 final logit soft-capping: `cap * tanh(logit / cap)`.
     fn apply_final_softcap(&self, logits: &mut Tensor) {
         let cap = self.config.final_logit_softcap();
@@ -929,6 +1088,56 @@ impl Model {
         positions: &[usize],
         gpu: Option<&GpuContext>,
     ) -> Tensor {
+        let normed = self.forward_batch_normed(next_tokens, slots, positions, gpu);
+        let mut logits = self.head_logits(&normed, gpu);
+        self.apply_final_softcap(&mut logits);
+        logits
+    }
+
+    /// Batched decode step returning the greedy next token of every slot.
+    pub fn decode_batch_greedy(&mut self, tokens: &[u32], out: &mut [u32]) {
+        let batch = tokens.len();
+        let positions: Vec<usize> = (0..batch)
+            .map(|b| self.cache.as_ref().map_or(0, |c| c.seq_len(b)))
+            .collect();
+        let slots: Vec<usize> = (0..batch).collect();
+        let normed = self.forward_batch_normed(tokens, &slots, &positions, None);
+        self.greedy_rows(&normed, out);
+    }
+
+    fn greedy_rows(&self, normed: &Tensor, out: &mut [u32]) {
+        let m = normed.shape()[0];
+        if self.fused_greedy_ok(normed) {
+            let table = self.lm_head_c.as_ref().unwrap();
+            let bias = self.lm_head.bias.as_ref().map(|b| b.as_f32_slice());
+            compressed_lm_head_argmax_batch(
+                normed.as_f32_slice(),
+                m,
+                table,
+                bias,
+                self.config.final_logit_softcap(),
+                out,
+            );
+            return;
+        }
+        let mut logits = self.head_logits(normed, None);
+        self.apply_final_softcap(&mut logits);
+        let vocab = self.config.vocab_size;
+        for (o, row) in out
+            .iter_mut()
+            .zip(logits.as_f32_slice().chunks_exact(vocab))
+        {
+            *o = crate::sampler::argmax(row);
+        }
+    }
+
+    fn forward_batch_normed(
+        &mut self,
+        next_tokens: &[u32],
+        slots: &[usize],
+        positions: &[usize],
+        gpu: Option<&GpuContext>,
+    ) -> Tensor {
         assert_eq!(next_tokens.len(), slots.len());
         assert_eq!(next_tokens.len(), positions.len());
         let mut hidden = self.embedding.forward(next_tokens);
@@ -966,10 +1175,7 @@ impl Model {
                 }
             }
 
-            let normed = self.norm.forward_gpu(&hidden, gpu);
-            let mut logits = self.head_logits(&normed, gpu);
-            self.apply_final_softcap(&mut logits);
-            return logits;
+            return self.norm.forward_gpu(&hidden, gpu);
         }
 
         if let Some(ref bit_layers) = self.bit_layers {
@@ -998,10 +1204,7 @@ impl Model {
             }
         }
 
-        let normed = self.norm.forward_gpu(&hidden, gpu);
-        let mut logits = self.head_logits(&normed, gpu);
-        self.apply_final_softcap(&mut logits);
-        logits
+        self.norm.forward_gpu(&hidden, gpu)
     }
 
     /// Prefill a batch of prompts into their respective cache slots.
@@ -1020,10 +1223,10 @@ impl Model {
             if prompt.is_empty() {
                 // Empty prompt: just get embedding for token 0
                 let dummy = [0u32];
-                let logits = self.forward_slot(&dummy, b, gpu);
+                let logits = self.forward_last_logits(&dummy, b, gpu);
                 last_logits.push(logits);
             } else {
-                let logits = self.forward_slot(prompt, b, gpu);
+                let logits = self.forward_last_logits(prompt, b, gpu);
                 last_logits.push(logits);
             }
         }
@@ -1165,6 +1368,35 @@ impl Model {
         if tokens.is_empty() {
             return self.forward_slot(&[0], slot, gpu);
         }
+        let normed = self.prefill_slot_normed(tokens, slot, gpu);
+        let mut logits = self.head_logits(&normed, gpu);
+        self.apply_final_softcap(&mut logits);
+        logits
+    }
+
+    /// Like [`Self::prefill_slot_with_prefix_cache`] but returns only the
+    /// last token's `[1, vocab]` logits.
+    pub(crate) fn prefill_slot_last_logits(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        gpu: Option<&GpuContext>,
+    ) -> Tensor {
+        if tokens.is_empty() {
+            return self.forward_last_logits(&[0], slot, gpu);
+        }
+        let normed = self.prefill_slot_normed(tokens, slot, gpu);
+        let mut logits = self.last_head_logits(&normed, gpu);
+        self.apply_final_softcap(&mut logits);
+        logits
+    }
+
+    fn prefill_slot_normed(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        gpu: Option<&GpuContext>,
+    ) -> Tensor {
         if self.cache.as_ref().is_none_or(|c| c.batch <= slot) {
             self.ensure_cache_batch(slot + 1);
         }
@@ -1182,7 +1414,7 @@ impl Model {
             }
         }
 
-        let logits = self.forward_slot(&tokens[start..], slot, gpu);
+        let normed = self.forward_normed(&tokens[start..], slot, gpu);
 
         if self.prefix_cache.is_some() {
             if let Some(ref cache) = self.cache {
@@ -1192,7 +1424,7 @@ impl Model {
                 }
             }
         }
-        logits
+        normed
     }
 
     /// Public wrapper around [`Model::ensure_cache_batch`]: size the KV cache
@@ -1239,6 +1471,44 @@ impl Model {
         let gpu_ctx = self.gpu.clone();
         #[cfg(not(feature = "gpu"))]
         let gpu_ctx: Option<GpuContext> = None;
+
+        if sampler.is_greedy() && gpu_ctx.is_none() && self.lm_head_c.is_some() {
+            self.ensure_cache_batch(n);
+            let mut next = vec![0u32; n];
+            for (b, prompt) in prompts.iter().enumerate() {
+                let p: &[u32] = if prompt.is_empty() { &[0] } else { prompt };
+                let normed = self.forward_normed(p, b, None);
+                next[b] = self.sample_last(&normed, sampler, None);
+            }
+            let slots: Vec<usize> = (0..n).collect();
+            let mut positions = vec![0usize; n];
+            let mut cur = vec![0u32; n];
+            let mut done = vec![false; n];
+            let mut finished = 0usize;
+            for _ in 0..max_new_tokens {
+                for b in 0..n {
+                    if done[b] {
+                        continue;
+                    }
+                    let token = next[b];
+                    cur[b] = token;
+                    outputs[b].push(token);
+                    if Some(token) == eos {
+                        done[b] = true;
+                        finished += 1;
+                    }
+                }
+                if finished == n {
+                    break;
+                }
+                for (b, pos) in positions.iter_mut().enumerate() {
+                    *pos = self.cache.as_ref().map_or(0, |c| c.seq_len(b));
+                }
+                let normed = self.forward_batch_normed(&cur, &slots, &positions, None);
+                self.greedy_rows(&normed, &mut next);
+            }
+            return outputs;
+        }
 
         // Prefill phase: process all prompts in parallel
         let mut logits = self.prefill_batch(prompts, gpu_ctx.as_ref());
@@ -1298,7 +1568,7 @@ impl Model {
         sampler: &Sampler,
         mut emit: impl FnMut(u32) -> bool,
     ) {
-        let mut tokens = prompt_tokens.to_vec();
+        let tokens = prompt_tokens;
         if tokens.is_empty() {
             return;
         }
@@ -1311,23 +1581,20 @@ impl Model {
         #[cfg(not(feature = "gpu"))]
         let gpu_ctx: Option<GpuContext> = None;
 
-        let logits = if self.prefix_cache.is_some() {
-            self.prefill_slot_with_prefix_cache(&tokens, 0, gpu_ctx.as_ref())
+        let normed = if self.prefix_cache.is_some() {
+            self.prefill_slot_normed(tokens, 0, gpu_ctx.as_ref())
         } else {
             self.clear_cache();
-            self.forward_gpu(&tokens, gpu_ctx.as_ref())
+            self.forward_normed(tokens, 0, gpu_ctx.as_ref())
         };
-        let last_row = logits.shape()[0] - 1;
-        let mut next_token = self.logits_to_token(&logits, last_row, sampler);
-        tokens.push(next_token);
+        let mut next_token = self.sample_last(&normed, sampler, gpu_ctx.as_ref());
         if !emit(next_token) {
             return;
         }
 
         for _ in 1..max_new_tokens {
-            let logits = self.forward_gpu(&[next_token], gpu_ctx.as_ref());
-            next_token = self.logits_to_token(&logits, 0, sampler);
-            tokens.push(next_token);
+            let normed = self.forward_normed(&[next_token], 0, gpu_ctx.as_ref());
+            next_token = self.sample_last(&normed, sampler, gpu_ctx.as_ref());
             if !emit(next_token) {
                 break;
             }

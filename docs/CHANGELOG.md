@@ -3,6 +3,7 @@
 ## [Unreleased] - 2026-08-16
 
 ### Added
+- **Fast `lm_head`**: `--lm-head-quant auto|int8|f16|fp32` / `BITTY_LM_HEAD_QUANT` selects an INT8 readout (Q8 weights with AVX-512 VNNI, AVX2, or NEON `sdot` integer dots) or the rewritten multi-accumulator F16 SIMD kernels. `auto` uses INT8 for large vocab tables. Greedy decode fuses `lm_head` with argmax, generation projects only the last prompt token, and top-k sampling uses a bounded heap.
 - **Hybrid SIMD dispatch**: `BITTY_ACT_QUANT=auto` (and `--act-quant auto`) now selects INT8 integer kernels for single-token decode and FP32 panel kernels for prefill / multi-token batches. `int8` and `fp32` still force a single path.
 - **Compact 2B embeddings / tied `lm_head`**: tables of at least 32 MiB default to F16 with SIMD dots; tied FP32 heads share the embedding matrix instead of cloning it. HuggingFace SafeTensors load via mmap, BitNet packed weights remap without an `i8` unpack buffer, and the KV cache grows from 256 tokens up to the config context.
 - **Native BitNet b1.58 loading**: HuggingFace packed `U8` checkpoints (`microsoft/BitNet-b1.58-2B-4T`) and GGUF `TQ1_0`/`TQ2_0`/`I2_S` tensors load directly into bitty packed ternary weights with exact scale preservation. BitNet SubLN + squared-ReLU (`relu2`) run on the FP32, quantized decode, batched decode, prefill, prefix-cache, and continuous-batching paths. `bitllm convert` writes `.bittyq` from already-ternary checkpoints without requantization.
