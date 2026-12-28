@@ -1319,6 +1319,13 @@ impl Model {
     /// The mapping is held for the lifetime of the returned [`Model`]. Do not
     /// mutate or truncate the file while the model is alive.
     pub fn load_quantized_mmap(path: &Path) -> io::Result<Self> {
+        Self::load_quantized_mmap_opts(path, true)
+    }
+
+    /// [`Self::load_quantized_mmap`] with optional deferral of embedding /
+    /// `lm_head` prefaulting. Callers that pass `false` should call
+    /// [`Self::prefault_lm_head`] once the final table storage is chosen.
+    pub fn load_quantized_mmap_opts(path: &Path, prefault_embed: bool) -> io::Result<Self> {
         let file = fs::File::open(path)?;
         let file_len = file.metadata()?.len();
         if file_len < (PACKED_MAGIC.len() + 4) as u64 {
@@ -1331,7 +1338,15 @@ impl Model {
         let mmap = Arc::new(mmap);
         let model = Self::load_quantized_from_mapped(&mmap)?;
         prefault_mapped_weights(&model);
+        if prefault_embed {
+            model.prefault_lm_head();
+        }
         Ok(model)
+    }
+
+    /// Fault in mapped embedding and `lm_head` pages.
+    pub fn prefault_lm_head(&self) {
+        prefault_mapped_tables(self);
     }
 
     /// Parse a packed quantized checkpoint from an in-memory buffer.
@@ -1516,6 +1531,9 @@ fn prefault_mapped_weights(model: &Model) {
             prefault_bytes(head.weight_q.data.as_slice());
         }
     }
+}
+
+fn prefault_mapped_tables(model: &Model) {
     if let Some(table) = model.embedding.compressed.as_ref() {
         prefault_compressed(table);
     }

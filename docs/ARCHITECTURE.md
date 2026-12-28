@@ -185,8 +185,16 @@ path accepts ternary, Q4, and binary `QuantConfig`s. Embeddings, norms, and
 readout with per-neuron scales. Packed `.bittyq` files may instead store
 embeddings and an untied `lm_head` as F16 or Q8 (`Q8_0`-style 32-dim block
 scales). Those tables stay compressed in memory: lookup dequantizes one row,
-and `lm_head` uses AVX2+FMA dots (`BITTY_FORCE_SCALAR=1` keeps the scalar
-path).
+and `lm_head` uses AVX-512, AVX2+F16C, or NEON dots (`BITTY_FORCE_SCALAR=1`
+keeps the scalar path).
+
+`--lm-head-quant auto|int8|f16|fp32` (or `BITTY_LM_HEAD_QUANT`) picks the
+runtime readout. `int8` transcodes the head to Q8 and dots it against
+block-quantized INT8 activations with `vpdpbusd`, `vpmaddubsw`, or `sdot`.
+Tied models share that one table with token lookup, and the source mmap
+pages are released during transcoding. `auto` uses `int8` when the FP32
+table would be at least 512 MiB. Generation projects only the last prompt
+row, and greedy decode fuses the projection with argmax.
 
 Packed `.bittyq` files are written as `BITTYQNT1` version 3: the v2 tensor
 kinds plus 64-byte alignment padding before every payload. `Model::load_quantized`
@@ -202,7 +210,7 @@ checkpoint (`--latent`), then packs every layer. CLI knobs: `--quantize
 ternary|q4|binary`, `--quant-group-size`, `--quant-bitnet`,
 `--quant-zero-threshold`, `--quant-outlier-frac`, `--no-quant-a8`,
 `--kv-cache fp32|q8`, `--kv-q8`, `--embed-dtype fp32|f16|q8`,
-`--lm-head-dtype fp32|f16|q8`, `--no-mmap`, `--prefix-cache-mb`,
+`--lm-head-dtype fp32|f16|q8`, `--lm-head-quant auto|int8|f16|fp32`, `--no-mmap`, `--prefix-cache-mb`,
 `--no-prefix-cache`, `--max-batch-size`, `--chat-template auto|chatml|llama3|gemma|plain`,
 `--draft-model`, `--speculative-ngram`, `--speculative-tokens`.
 

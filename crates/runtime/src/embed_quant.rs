@@ -16,16 +16,13 @@ use std::sync::Arc;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "embed_quant_avx2.rs"]
-mod avx2;
+pub(crate) mod avx2;
 #[cfg(target_arch = "x86_64")]
 #[path = "embed_quant_avx512.rs"]
-mod avx512;
+pub(crate) mod avx512;
 #[cfg(target_arch = "aarch64")]
 #[path = "embed_quant_neon.rs"]
-mod neon;
-
-/// Work (multiply-adds) below which `lm_head` stays single-threaded.
-const PAR_HEAD_WORK: usize = 32_768;
+pub(crate) mod neon;
 
 thread_local! {
     static FORCE_SCALAR: Cell<bool> = const { Cell::new(false) };
@@ -76,17 +73,12 @@ pub fn cpu_has_avx2_fma() -> bool {
     bitllm_quantization::simd::cpu_has_avx2_fma()
 }
 
-#[cfg(target_arch = "x86_64")]
-fn cpu_has_f16c() -> bool {
-    is_x86_feature_detected!("f16c")
-}
-
 fn force_scalar_env() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("BITTY_FORCE_SCALAR").is_some())
 }
 
-fn embed_backend() -> bitllm_quantization::SimdBackend {
+pub(crate) fn embed_backend() -> bitllm_quantization::SimdBackend {
     if FORCE_SCALAR.with(|c| c.get()) || force_scalar_env() {
         return bitllm_quantization::SimdBackend::Scalar;
     }
@@ -218,7 +210,7 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
 }
 
 /// Compressed `[rows, cols]` matrix kept packed in memory.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CompressedMatrix {
     pub rows: usize,
     pub cols: usize,
@@ -226,6 +218,23 @@ pub struct CompressedMatrix {
     f16: U16Storage,
     q8: I8Storage,
     q8_scales: F32Storage,
+    /// Dot Q8 rows against block-quantized INT8 activations. Runtime-only;
+    /// never serialized.
+    int8_acts: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for CompressedMatrix {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows,
+            cols: self.cols,
+            dtype: self.dtype,
+            f16: self.f16.clone(),
+            q8: self.q8.clone(),
+            q8_scales: self.q8_scales.clone(),
+            int8_acts: std::sync::atomic::AtomicBool::new(self.int8_acts()),
+        }
+    }
 }
 
 impl CompressedMatrix {
@@ -271,6 +280,7 @@ impl CompressedMatrix {
                     f16: U16Storage::from_vec(f16),
                     q8: I8Storage::default(),
                     q8_scales: F32Storage::default(),
+                    int8_acts: std::sync::atomic::AtomicBool::new(false),
                 }
             }
             EmbedDType::Q8 => {
@@ -290,6 +300,7 @@ impl CompressedMatrix {
                     f16: U16Storage::default(),
                     q8: I8Storage::from_vec(q8),
                     q8_scales: F32Storage::from_vec(q8_scales),
+                    int8_acts: std::sync::atomic::AtomicBool::new(false),
                 }
             }
         }
@@ -310,6 +321,7 @@ impl CompressedMatrix {
             f16: bits,
             q8: I8Storage::default(),
             q8_scales: F32Storage::default(),
+            int8_acts: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -334,6 +346,7 @@ impl CompressedMatrix {
             f16: U16Storage::default(),
             q8: data,
             q8_scales: scales,
+            int8_acts: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -391,6 +404,104 @@ impl CompressedMatrix {
         }
     }
 
+    /// True when Q8 rows are dotted against INT8 activations.
+    pub fn int8_acts(&self) -> bool {
+        self.int8_acts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Enable or disable the INT8-activation dot path for Q8 tables.
+    pub fn set_int8_acts(&self, enabled: bool) {
+        self.int8_acts.store(
+            enabled && self.dtype == EmbedDType::Q8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Builder form of [`Self::set_int8_acts`].
+    pub fn with_int8_acts(self, enabled: bool) -> Self {
+        self.set_int8_acts(enabled);
+        self
+    }
+
+    /// Transcode into another compressed dtype one row chunk at a time,
+    /// releasing resident mmap pages of the source as they are consumed.
+    pub fn transcode(&self, dtype: EmbedDType) -> Self {
+        let (rows, cols) = (self.rows, self.cols);
+        let fill = |r: usize, buf: &mut [f32]| self.dequant_row(r, buf);
+        let release = |r0: usize, r1: usize| {
+            self.f16.release_mapped_pages(r0 * cols, r1 * cols);
+            self.q8.release_mapped_pages(r0 * cols, r1 * cols);
+            let nb = self.n_blocks();
+            self.q8_scales.release_mapped_pages(r0 * nb, r1 * nb);
+        };
+        Self::build(rows, cols, dtype, fill, release)
+    }
+
+    /// Parallel variant of [`Self::from_f32`] for large tables.
+    pub fn from_f32_parallel(data: &[f32], rows: usize, cols: usize, dtype: EmbedDType) -> Self {
+        assert_eq!(data.len(), rows * cols);
+        Self::build(
+            rows,
+            cols,
+            dtype,
+            |r, buf| buf.copy_from_slice(&data[r * cols..(r + 1) * cols]),
+            |_, _| {},
+        )
+    }
+
+    fn build(
+        rows: usize,
+        cols: usize,
+        dtype: EmbedDType,
+        fill: impl Fn(usize, &mut [f32]) + Sync,
+        release: impl Fn(usize, usize),
+    ) -> Self {
+        const CHUNK: usize = 4096;
+        match dtype {
+            EmbedDType::Fp32 => panic!("CompressedMatrix does not store FP32"),
+            EmbedDType::F16 => {
+                let mut f16 = vec![0u16; rows * cols];
+                for (ci, dst) in f16.chunks_mut(CHUNK * cols.max(1)).enumerate() {
+                    let r0 = ci * CHUNK;
+                    dst.par_chunks_mut(cols.max(1)).enumerate().for_each_init(
+                        || vec![0f32; cols],
+                        |buf, (i, d)| {
+                            fill(r0 + i, buf);
+                            for (o, &v) in d.iter_mut().zip(buf.iter()) {
+                                *o = f32_to_f16_bits(v);
+                            }
+                        },
+                    );
+                    release(r0, (r0 + CHUNK).min(rows));
+                }
+                Self::from_f16_bits(f16, rows, cols)
+            }
+            EmbedDType::Q8 => {
+                let nb = q8_n_blocks(cols);
+                let mut q8 = vec![0i8; rows * cols];
+                let mut scales = vec![0f32; rows * nb];
+                let mut r0 = 0;
+                while r0 < rows {
+                    let r1 = (r0 + CHUNK).min(rows);
+                    q8[r0 * cols..r1 * cols]
+                        .par_chunks_mut(cols.max(1))
+                        .zip(scales[r0 * nb..r1 * nb].par_chunks_mut(nb.max(1)))
+                        .enumerate()
+                        .for_each_init(
+                            || vec![0f32; cols],
+                            |buf, (i, (d, s))| {
+                                fill(r0 + i, buf);
+                                quantize_q8_row(buf, d, s);
+                            },
+                        );
+                    release(r0, r1);
+                    r0 = r1;
+                }
+                Self::from_q8(q8, scales, rows, cols)
+            }
+        }
+    }
+
     /// Expand the full table to FP32. Used by tests and diagnostics, not the
     /// hot inference path.
     pub fn to_f32_vec(&self) -> Vec<f32> {
@@ -410,54 +521,8 @@ pub fn empty_fp32_weight() -> Tensor {
 /// Shared compressed embedding / `lm_head` table.
 pub type SharedCompressed = Arc<CompressedMatrix>;
 
-#[inline]
-fn f16_dot_row(x: &[f32], w: &[u16]) -> f32 {
-    debug_assert_eq!(x.len(), w.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if embed_avx512_enabled() {
-            return unsafe { avx512::f16_dot(x.as_ptr(), w.as_ptr(), x.len(), cpu_has_f16c()) };
-        }
-        if embed_avx2_enabled() {
-            return unsafe { avx2::f16_dot(x.as_ptr(), w.as_ptr(), x.len(), cpu_has_f16c()) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if embed_neon_enabled() {
-        return unsafe { neon::f16_dot(x.as_ptr(), w.as_ptr(), x.len()) };
-    }
-    x.iter()
-        .zip(w.iter())
-        .map(|(&a, &h)| a * f16_bits_to_f32(h))
-        .sum()
-}
-
-#[inline]
-fn q8_dot_row(x: &[f32], q: &[i8], scales: &[f32]) -> f32 {
-    debug_assert_eq!(x.len(), q.len());
-    let n_blocks = q8_n_blocks(x.len());
-    debug_assert_eq!(scales.len(), n_blocks);
-    #[cfg(target_arch = "x86_64")]
-    {
-        if embed_avx512_enabled() {
-            return unsafe {
-                avx512::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks)
-            };
-        }
-        if embed_avx2_enabled() {
-            return unsafe {
-                avx2::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks)
-            };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if embed_neon_enabled() {
-        return unsafe { neon::q8_dot(x.as_ptr(), q.as_ptr(), scales.as_ptr(), x.len(), n_blocks) };
-    }
-    q8_dot_row_scalar(x, q, scales, n_blocks)
-}
-
-fn q8_dot_row_scalar(x: &[f32], q: &[i8], scales: &[f32], n_blocks: usize) -> f32 {
+/// Scalar FP32 · Q8 row dot.
+pub(crate) fn q8_dot_row_scalar(x: &[f32], q: &[i8], scales: &[f32], n_blocks: usize) -> f32 {
     let len = x.len();
     let mut total = 0.0f32;
     for (b, &scale) in scales.iter().enumerate().take(n_blocks) {
@@ -472,27 +537,11 @@ fn q8_dot_row_scalar(x: &[f32], q: &[i8], scales: &[f32], n_blocks: usize) -> f3
     total
 }
 
-fn row_dot(hidden: &[f32], weight: &CompressedMatrix, row: usize) -> f32 {
-    match weight.dtype {
-        EmbedDType::F16 => {
-            let w = &weight.f16[row * weight.cols..(row + 1) * weight.cols];
-            f16_dot_row(hidden, w)
-        }
-        EmbedDType::Q8 => {
-            let n_blocks = weight.n_blocks();
-            let q = &weight.q8[row * weight.cols..(row + 1) * weight.cols];
-            let scales = &weight.q8_scales[row * n_blocks..(row + 1) * n_blocks];
-            q8_dot_row(hidden, q, scales)
-        }
-        EmbedDType::Fp32 => unreachable!("CompressedMatrix is never FP32"),
-    }
-}
-
 /// `lm_head` projection: `out[m, vocab] = hidden[m, hidden] · W[vocab, hidden]^T`.
 ///
-/// `weight` stays compressed. Decode (`m = 1`) and prefill (`m > 1`) share the
-/// same row-dot kernels; vocab rows are split across the Rayon pool when the
-/// multiply-add count is large.
+/// `weight` stays compressed. Vocab rows are split into contiguous chunks
+/// across the Rayon pool when the multiply-add count is large, and logits are
+/// written straight into `out`.
 pub fn compressed_lm_head(
     hidden: &[f32],
     m: usize,
@@ -501,50 +550,7 @@ pub fn compressed_lm_head(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    let n = weight.rows;
-    debug_assert_eq!(weight.cols, k);
-    debug_assert_eq!(hidden.len(), m * k);
-    debug_assert_eq!(out.len(), m * n);
-    if let Some(b) = bias {
-        debug_assert_eq!(b.len(), n);
-    }
-
-    let work = m.saturating_mul(n).saturating_mul(k);
-    let compute_row = |j: usize, dst: &mut [f32]| {
-        for i in 0..m {
-            let x = &hidden[i * k..(i + 1) * k];
-            let mut v = row_dot(x, weight, j);
-            if let Some(b) = bias {
-                v += b[j];
-            }
-            dst[i] = v;
-        }
-    };
-
-    if work >= PAR_HEAD_WORK && n > 1 {
-        // Column-major scratch so each vocab row writes a contiguous slice,
-        // then scatter into the row-major `[m, n]` output.
-        let mut cols = vec![0f32; n * m];
-        cols.par_chunks_mut(m).enumerate().for_each(|(j, dst)| {
-            compute_row(j, dst);
-        });
-        for j in 0..n {
-            for i in 0..m {
-                out[i * n + j] = cols[j * m + i];
-            }
-        }
-    } else {
-        for j in 0..n {
-            for i in 0..m {
-                let x = &hidden[i * k..(i + 1) * k];
-                let mut v = row_dot(x, weight, j);
-                if let Some(b) = bias {
-                    v += b[j];
-                }
-                out[i * n + j] = v;
-            }
-        }
-    }
+    crate::lm_head::project(hidden, m, k, weight, bias, out);
 }
 
 /// Convenience wrapper that allocates the `[m, vocab]` logit tensor.

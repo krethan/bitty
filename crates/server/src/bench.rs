@@ -27,6 +27,7 @@ pub struct BenchOptions {
     pub json: bool,
     pub markdown: bool,
     pub act_quant: Option<String>,
+    pub lm_head_quant: Option<String>,
 }
 
 impl Default for BenchOptions {
@@ -47,6 +48,7 @@ impl Default for BenchOptions {
             json: false,
             markdown: false,
             act_quant: None,
+            lm_head_quant: None,
         }
     }
 }
@@ -223,6 +225,11 @@ fn load_for_bench(opts: &BenchOptions) -> anyhow::Result<(Model, ModelSummary)> 
                 bitllm_runtime::apply_deploy_quantization(&mut model, Some(&spec), None)
                     .map_err(|e| anyhow::anyhow!(e))?;
             }
+            let mode = bitllm_runtime::LmHeadQuant::resolve(opts.lm_head_quant.as_deref())
+                .map_err(|e| anyhow::anyhow!(e))?;
+            model
+                .apply_lm_head_quant(mode)
+                .map_err(|e| anyhow::anyhow!(e))?;
             let summary = summarize_loaded(&opts.model, "builtin", &model, 0, false);
             Ok((model, summary))
         }
@@ -234,6 +241,7 @@ fn load_for_bench(opts: &BenchOptions) -> anyhow::Result<(Model, ModelSummary)> 
                 quant_group_size: opts.quant_group_size,
                 kv_cache: Some(opts.kv_cache.clone()),
                 mmap: opts.mmap,
+                lm_head_quant: opts.lm_head_quant.clone(),
                 ..Default::default()
             };
             let loaded = load_model(&load_opts)?;
@@ -267,7 +275,11 @@ fn summarize_loaded(
         format: format.to_string(),
         quantization,
         embed_dtype: model.embed_dtype().as_str().to_string(),
-        lm_head_dtype: model.lm_head_dtype().as_str().to_string(),
+        lm_head_dtype: if model.lm_head_int8_acts() {
+            "int8".to_string()
+        } else {
+            model.lm_head_dtype().as_str().to_string()
+        },
         file_size_bytes,
         mmap,
         simd_backend: simd_backend_name().to_string(),
@@ -353,35 +365,21 @@ fn synth_tokens(len: usize, vocab: u32, seed: u32) -> Vec<u32> {
         .collect()
 }
 
-fn greedy_token(logits: &bitllm_tensor::Tensor, row: usize, vocab: usize) -> u32 {
-    let slice = logits.as_f32_slice();
-    let start = row * vocab;
-    slice[start..start + vocab]
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
-}
-
 fn time_prefill(model: &mut Model, prompt: &[u32]) -> f64 {
     model.clear_cache();
     let t0 = Instant::now();
-    let _ = model.forward(prompt);
+    std::hint::black_box(model.forward_greedy(prompt));
     t0.elapsed().as_secs_f64()
 }
 
 fn time_decode(model: &mut Model, prompt: &[u32], decode_len: usize) -> f64 {
     model.clear_cache();
-    let logits = model.forward(prompt);
-    let vocab = model.config.vocab_size;
-    let last = logits.shape()[0].saturating_sub(1);
-    let mut next = greedy_token(&logits, last, vocab);
+    let mut next = model.forward_greedy(prompt);
     let t0 = Instant::now();
     for _ in 0..decode_len {
-        let logits = model.forward(&[next]);
-        next = greedy_token(&logits, 0, vocab);
+        next = model.forward_greedy(&[next]);
     }
+    std::hint::black_box(next);
     t0.elapsed().as_secs_f64()
 }
 
@@ -399,16 +397,18 @@ fn time_batched_decode(
     model.reserve_cache_batch(batch);
     let logits = model.prefill_batch(&refs, None);
     let vocab_n = model.config.vocab_size;
-    let mut next: Vec<u32> = (0..batch)
-        .map(|b| greedy_token(&logits, b, vocab_n))
+    let mut cur: Vec<u32> = logits
+        .as_f32_slice()
+        .chunks_exact(vocab_n)
+        .map(bitllm_runtime::sampler::argmax)
         .collect();
+    let mut next = vec![0u32; batch];
     let t0 = Instant::now();
     for _ in 0..decode_len {
-        let logits = model.decode_batch(&next, None);
-        for (b, tok) in next.iter_mut().enumerate() {
-            *tok = greedy_token(&logits, b, vocab_n);
-        }
+        model.decode_batch_greedy(&cur, &mut next);
+        std::mem::swap(&mut cur, &mut next);
     }
+    std::hint::black_box(&cur);
     t0.elapsed().as_secs_f64()
 }
 

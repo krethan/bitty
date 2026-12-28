@@ -61,6 +61,9 @@ impl Sampler {
     }
 
     pub fn sample(&self, logits: &[f32]) -> u32 {
+        if self.is_greedy() {
+            return greedy_sample(logits);
+        }
         if self.rng.borrow().is_some() {
             let mut rng = self.rng.borrow_mut();
             self.sample_with_rng(logits, rng.as_mut().unwrap())
@@ -75,6 +78,9 @@ impl Sampler {
             SamplingStrategy::Greedy => greedy_sample(logits),
             SamplingStrategy::Temperature { temperature } if *temperature <= 0.0 => {
                 greedy_sample(logits)
+            }
+            SamplingStrategy::TopK { k, temperature } if *temperature > 0.0 => {
+                sample_top_k(logits, *k, *temperature, rng)
             }
             _ => {
                 let probs = self.distribution(logits);
@@ -134,6 +140,79 @@ fn one_hot(logits: &[f32]) -> Vec<f32> {
         probs[greedy_sample(logits) as usize] = 1.0;
     }
     probs
+}
+
+/// Index of the largest logit; ties resolve to the lowest index.
+pub fn argmax(logits: &[f32]) -> u32 {
+    greedy_sample(logits)
+}
+
+/// Sparse top-k draw. Produces the same token as sampling the dense
+/// [`top_k_distribution`] whenever the selected set is unambiguous, without
+/// allocating vocab-sized scratch buffers.
+fn sample_top_k<R: Rng>(logits: &[f32], k: usize, temperature: f32, rng: &mut R) -> u32 {
+    let n = logits.len();
+    if n == 0 {
+        return 0;
+    }
+    let k = k.min(n);
+    let mut top = top_k_indices(logits, k);
+    let max_val = top
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let inv_temp = 1.0 / temperature;
+    for e in top.iter_mut() {
+        e.1 = ((e.1 - max_val) * inv_temp).exp();
+    }
+    let sum: f32 = top.iter().map(|e| e.1).sum();
+    let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    top.sort_unstable_by_key(|e| e.0);
+    let r: f32 = rng.gen();
+    if r <= 0.0 && top.first().is_none_or(|e| e.0 != 0) {
+        return 0;
+    }
+    let mut cumsum = 0.0f32;
+    for &(i, p) in &top {
+        cumsum += p * inv_sum;
+        if r <= cumsum {
+            return i as u32;
+        }
+    }
+    n as u32 - 1
+}
+
+/// The `k` largest `(index, logit)` pairs, kept in a bounded min-heap.
+pub fn top_k_indices(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let k = k.min(logits.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut heap: Vec<(usize, f32)> = logits[..k].iter().copied().enumerate().collect();
+    let sift = |h: &mut [(usize, f32)], mut i: usize| loop {
+        let l = 2 * i + 1;
+        if l >= h.len() {
+            break;
+        }
+        let r = l + 1;
+        let c = if r < h.len() && h[r].1 < h[l].1 { r } else { l };
+        if h[c].1 < h[i].1 {
+            h.swap(c, i);
+            i = c;
+        } else {
+            break;
+        }
+    };
+    for i in (0..k / 2).rev() {
+        sift(&mut heap, i);
+    }
+    for (i, &v) in logits.iter().enumerate().skip(k) {
+        if v > heap[0].1 {
+            heap[0] = (i, v);
+            sift(&mut heap, 0);
+        }
+    }
+    heap
 }
 
 fn greedy_sample(logits: &[f32]) -> u32 {

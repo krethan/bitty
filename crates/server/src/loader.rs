@@ -5,7 +5,8 @@ use bitllm_runtime::model::Model;
 use bitllm_runtime::{
     apply_deploy_quantization, archive_has_hf_packed_bitnet, gguf_has_native_ternary, is_gguf_file,
     is_packed_quantized_checkpoint, load_gguf_native_ternary, load_hf_bitnet_native,
-    load_safetensors_archive_weights, EmbedDType, ModelConfig, QuantLoadSpec, SafeTensorsArchive,
+    load_safetensors_archive_weights, EmbedDType, LmHeadQuant, ModelConfig, QuantLoadSpec,
+    SafeTensorsArchive,
 };
 use std::path::Path;
 
@@ -37,6 +38,9 @@ pub struct ModelLoadOptions {
     pub embed_dtype: Option<String>,
     /// Untied `lm_head` dtype. `None` defaults to [`Self::embed_dtype`].
     pub lm_head_dtype: Option<String>,
+    /// Runtime `lm_head` path: `auto`, `int8`, `f16`, or `fp32`. `None` reads
+    /// `BITTY_LM_HEAD_QUANT`. `"keep"` leaves the loaded storage untouched.
+    pub lm_head_quant: Option<String>,
     /// Memory-map packed `.bittyq` files (default). Set false for an eager heap read.
     pub mmap: bool,
     pub device: bitllm_tensor::Device,
@@ -60,6 +64,7 @@ impl Default for ModelLoadOptions {
             kv_cache: None,
             embed_dtype: None,
             lm_head_dtype: None,
+            lm_head_quant: None,
             mmap: true,
             device: bitllm_tensor::Device::Cpu,
         }
@@ -329,8 +334,9 @@ fn load_packed_model(path: &str, opts: &ModelLoadOptions) -> anyhow::Result<Load
         path,
         if opts.mmap { "mmap" } else { "eager" }
     );
+    let defer = lm_head_quant_mode(opts)?.is_some_and(|m| m != LmHeadQuant::F16);
     let model = if opts.mmap {
-        Model::load_quantized_mmap(Path::new(path))
+        Model::load_quantized_mmap_opts(Path::new(path), !defer)
     } else {
         Model::load_quantized_eager(Path::new(path))
     }
@@ -405,7 +411,55 @@ pub fn load_model(opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {
         WeightSource::Builtin => load_builtin_model(opts)?,
     };
     apply_kv_cache(&mut loaded.model, opts)?;
+    if let Some(mode) = lm_head_quant_mode(opts)? {
+        loaded
+            .model
+            .apply_lm_head_quant(mode)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if mode != LmHeadQuant::F16 {
+            loaded.model.prefault_lm_head();
+        }
+        log::info!(
+            "lm_head path: {} (embed={}, lm_head={}, int8_acts={})",
+            mode.as_str(),
+            loaded.model.embed_dtype().as_str(),
+            loaded.model.lm_head_dtype().as_str(),
+            loaded.model.lm_head_int8_acts()
+        );
+    }
     Ok(loaded)
+}
+
+static LM_HEAD_DEFAULT: std::sync::Mutex<Option<LmHeadQuant>> = std::sync::Mutex::new(None);
+
+/// Process-wide default used when [`ModelLoadOptions::lm_head_quant`] is
+/// unset, so `serve` hot-swaps keep the CLI `--lm-head-quant` choice.
+pub fn set_default_lm_head_quant(mode: LmHeadQuant) {
+    *LM_HEAD_DEFAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
+}
+
+/// Resolve the runtime `lm_head` mode. `None` keeps the loaded storage.
+/// An explicit `--embed-dtype` / `--lm-head-dtype` wins over `auto`.
+fn lm_head_quant_mode(opts: &ModelLoadOptions) -> anyhow::Result<Option<LmHeadQuant>> {
+    let raw = opts.lm_head_quant.as_deref();
+    if raw == Some("keep") {
+        return Ok(None);
+    }
+    let mode = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => LmHeadQuant::parse(v),
+        None => match *LM_HEAD_DEFAULT.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(m) => Ok(m),
+            None => LmHeadQuant::resolve(None),
+        },
+    }
+    .map_err(|e| anyhow::anyhow!(e))?;
+    if mode == LmHeadQuant::Auto
+        && !(embed_dtype_is_auto(opts.embed_dtype.as_deref())
+            && embed_dtype_is_auto(opts.lm_head_dtype.as_deref()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(mode))
 }
 
 fn load_gguf_model(gguf_path: &str, opts: &ModelLoadOptions) -> anyhow::Result<LoadedModel> {

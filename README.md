@@ -51,6 +51,8 @@ cargo test --workspace
 #   BITTY_FORCE_SCALAR=1   # forces scalar; takes precedence
 #   BITTY_ACT_QUANT=fp32|int8|auto   # default auto: INT8 decode, FP32 prefill/batch
 #   bitllm bench --act-quant auto|int8|fp32   # CLI override
+#   BITTY_LM_HEAD_QUANT=auto|int8|f16|fp32   # default auto: INT8 lm_head for large vocab tables
+#   bitllm bench --lm-head-quant auto|int8|f16|fp32
 # Unsupported overrides fall back to auto.
 
 # Run the slow QAT suite (full 200-step end-to-end training, ~60s)

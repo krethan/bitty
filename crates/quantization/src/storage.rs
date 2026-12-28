@@ -34,6 +34,34 @@ impl MappedRegion {
     pub fn as_slice(&self) -> &[u8] {
         &self.mmap[self.range.clone()]
     }
+
+    /// Drop resident pages covering bytes `[start, end)` of this region.
+    ///
+    /// Only whole pages inside the range are released. The mapping is a
+    /// read-only file view, so any later access simply faults the same bytes
+    /// back in. Used after a table has been transcoded into another buffer.
+    pub fn release_pages(&self, start: usize, end: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            const PAGE: usize = 4096;
+            let base = self.mmap.as_ptr() as usize;
+            let lo = (base + self.range.start + start).next_multiple_of(PAGE);
+            let hi = (base + self.range.start + end.min(self.range.len())) & !(PAGE - 1);
+            if hi > lo {
+                // SAFETY: `Mmap` is a read-only shared file mapping; dropping
+                // its clean pages cannot change the bytes observed later.
+                let _ = unsafe {
+                    self.mmap.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        lo - base,
+                        hi - lo,
+                    )
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (start, end);
+    }
 }
 
 impl fmt::Debug for MappedRegion {
@@ -256,6 +284,15 @@ macro_rules! typed_storage {
             /// Copy into an owned `Vec`.
             pub fn to_vec(&self) -> Vec<$elem> {
                 self.as_slice().to_vec()
+            }
+
+            /// Release resident mmap pages for elements `[start, end)`.
+            /// No-op for heap storage.
+            pub fn release_mapped_pages(&self, start: usize, end: usize) {
+                if let Self::Mapped(m) = self {
+                    let size = std::mem::size_of::<$elem>();
+                    m.release_pages(start * size, end * size);
+                }
             }
         }
 
