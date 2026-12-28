@@ -11,6 +11,9 @@ use super::{avx2_enabled, q4_from_nibble, tern_from_2bit, ternary_scale_mode, Sc
 use crate::scheme::QuantizedTensor;
 use rayon::prelude::*;
 use std::arch::x86_64::*;
+use std::mem::MaybeUninit;
+
+const STRIP_W: usize = 2048;
 
 const NR: usize = 32;
 const MR: usize = 8;
@@ -89,6 +92,367 @@ pub(crate) fn q4_i8_gemm(
     true
 }
 
+/// Stream `width32` (multiple of 32, <= STRIP_W) ternary×i8 columns over `[t0, t1)`
+/// using `Q_BLK = 8` sequential weight streams and 4 YMM accumulators in pre-transpose lane order.
+#[target_feature(enable = "avx2")]
+unsafe fn ternary_i8_strip_avx2(
+    xq: &[i8],
+    data: &[u8],
+    acc_buf: &mut [i32],
+    col_start: usize,
+    width32: usize,
+    n: usize,
+    t0: usize,
+    t1: usize,
+) {
+    let mut t = t0;
+    let mut has_leading = false;
+    while t < t1 && !t.is_multiple_of(4) {
+        if !has_leading {
+            acc_buf[..width32].fill(0);
+            has_leading = true;
+        }
+        let q = t / 4;
+        let pos = t % 4;
+        let a = xq[t] as i32;
+        let base = q * n + col_start;
+        for jj in 0..width32 {
+            let byte = data[base + jj];
+            acc_buf[jj] += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
+        }
+        t += 1;
+    }
+
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ));
+    let mask3 = _mm256_set1_epi8(0x03);
+    let ones16 = _mm256_set1_epi16(1);
+
+    let mut raw = MaybeUninit::<[i32; STRIP_W]>::uninit();
+    let raw_ptr = raw.as_mut_ptr() as *mut i32;
+    let data_ptr = data.as_ptr();
+    let xq_ptr = xq.as_ptr();
+
+    let mut q = t / 4;
+    let q_end = t1 / 4;
+    let mut vnni_sum = 0i32;
+    let mut first_block = true;
+
+    while q < q_end {
+        let q_blk = (q_end - q).min(8);
+        let mut avs = [_mm256_setzero_si256(); 8];
+        let mut rptrs = [data_ptr; 8];
+        for bi in 0..q_blk {
+            let tc = (q + bi) * 4;
+            let a0 = *xq_ptr.add(tc);
+            let a1 = *xq_ptr.add(tc + 1);
+            let a2 = *xq_ptr.add(tc + 2);
+            let a3 = *xq_ptr.add(tc + 3);
+            vnni_sum += a0 as i32 + a1 as i32 + a2 as i32 + a3 as i32;
+            avs[bi] =
+                _mm256_set1_epi32(i32::from_le_bytes([a0 as u8, a1 as u8, a2 as u8, a3 as u8]));
+            rptrs[bi] = data_ptr.add((q + bi) * n + col_start);
+        }
+
+        let mut jj = 0usize;
+        while jj < width32 {
+            let (mut acc0, mut acc1, mut acc2, mut acc3) = if first_block {
+                (
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                )
+            } else {
+                let ap = raw_ptr.add(jj);
+                (
+                    _mm256_loadu_si256(ap as *const __m256i),
+                    _mm256_loadu_si256(ap.add(8) as *const __m256i),
+                    _mm256_loadu_si256(ap.add(16) as *const __m256i),
+                    _mm256_loadu_si256(ap.add(24) as *const __m256i),
+                )
+            };
+            for bi in 0..q_blk {
+                let b = _mm256_loadu_si256(rptrs[bi].add(jj) as *const __m256i);
+                let av = avs[bi];
+                let w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b, mask3));
+                let w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b, 2), mask3));
+                let w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b, 4), mask3));
+                let w3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b, 6), mask3));
+                let s0 = _mm256_unpacklo_epi8(w0, w1);
+                let s1 = _mm256_unpackhi_epi8(w0, w1);
+                let s2 = _mm256_unpacklo_epi8(w2, w3);
+                let s3 = _mm256_unpackhi_epi8(w2, w3);
+                let u0 = _mm256_unpacklo_epi16(s0, s2);
+                let u1 = _mm256_unpackhi_epi16(s0, s2);
+                let u2 = _mm256_unpacklo_epi16(s1, s3);
+                let u3 = _mm256_unpackhi_epi16(s1, s3);
+                acc0 = _mm256_add_epi32(
+                    acc0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u0, av), ones16),
+                );
+                acc1 = _mm256_add_epi32(
+                    acc1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u1, av), ones16),
+                );
+                acc2 = _mm256_add_epi32(
+                    acc2,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u2, av), ones16),
+                );
+                acc3 = _mm256_add_epi32(
+                    acc3,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u3, av), ones16),
+                );
+            }
+            let ap = raw_ptr.add(jj);
+            _mm256_storeu_si256(ap as *mut __m256i, acc0);
+            _mm256_storeu_si256(ap.add(8) as *mut __m256i, acc1);
+            _mm256_storeu_si256(ap.add(16) as *mut __m256i, acc2);
+            _mm256_storeu_si256(ap.add(24) as *mut __m256i, acc3);
+            jj += 32;
+        }
+        first_block = false;
+        q += q_blk;
+    }
+
+    let corr = _mm256_set1_epi32(TERNARY_ZP * vnni_sum);
+    let dst_base = acc_buf.as_mut_ptr();
+    if first_block {
+        if !has_leading {
+            acc_buf[..width32].fill(0);
+        }
+    } else {
+        let mut jj = 0usize;
+        while jj < width32 {
+            let ap = raw_ptr.add(jj);
+            let acc0 = _mm256_loadu_si256(ap as *const __m256i);
+            let acc1 = _mm256_loadu_si256(ap.add(8) as *const __m256i);
+            let acc2 = _mm256_loadu_si256(ap.add(16) as *const __m256i);
+            let acc3 = _mm256_loadu_si256(ap.add(24) as *const __m256i);
+            let mut o0 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc0, acc1, 0x20), corr);
+            let mut o1 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc2, acc3, 0x20), corr);
+            let mut o2 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc0, acc1, 0x31), corr);
+            let mut o3 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc2, acc3, 0x31), corr);
+            let dst = dst_base.add(jj);
+            if has_leading {
+                o0 = _mm256_add_epi32(o0, _mm256_loadu_si256(dst as *const __m256i));
+                o1 = _mm256_add_epi32(o1, _mm256_loadu_si256(dst.add(8) as *const __m256i));
+                o2 = _mm256_add_epi32(o2, _mm256_loadu_si256(dst.add(16) as *const __m256i));
+                o3 = _mm256_add_epi32(o3, _mm256_loadu_si256(dst.add(24) as *const __m256i));
+            }
+            _mm256_storeu_si256(dst as *mut __m256i, o0);
+            _mm256_storeu_si256(dst.add(8) as *mut __m256i, o1);
+            _mm256_storeu_si256(dst.add(16) as *mut __m256i, o2);
+            _mm256_storeu_si256(dst.add(24) as *mut __m256i, o3);
+            jj += 32;
+        }
+    }
+
+    t = q * 4;
+    while t < t1 {
+        let q_idx = t / 4;
+        let pos = t % 4;
+        let a = xq[t] as i32;
+        let base = q_idx * n + col_start;
+        for jj in 0..width32 {
+            let byte = data[base + jj];
+            acc_buf[jj] += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
+        }
+        t += 1;
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn q4_i8_strip_avx2(
+    xq: &[i8],
+    data: &[u8],
+    acc_buf: &mut [i32],
+    col_start: usize,
+    width32: usize,
+    n: usize,
+    t0: usize,
+    t1: usize,
+) {
+    let mut t = t0;
+    let mut has_leading = false;
+    if t < t1 && !t.is_multiple_of(2) {
+        acc_buf[..width32].fill(0);
+        has_leading = true;
+        let a = xq[t] as i32;
+        let base = (t / 2) * n + col_start;
+        for jj in 0..width32 {
+            acc_buf[jj] += q4_from_nibble((data[base + jj] >> 4) & 0x0F) * a;
+        }
+        t += 1;
+    }
+    if t + 2 <= t1 && !t.is_multiple_of(4) {
+        if !has_leading {
+            acc_buf[..width32].fill(0);
+            has_leading = true;
+        }
+        let a0 = xq[t] as i32;
+        let a1 = xq[t + 1] as i32;
+        let base = (t / 2) * n + col_start;
+        for jj in 0..width32 {
+            let byte = data[base + jj];
+            acc_buf[jj] +=
+                q4_from_nibble(byte & 0x0F) * a0 + q4_from_nibble((byte >> 4) & 0x0F) * a1;
+        }
+        t += 2;
+    }
+
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        8, 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1,
+    ));
+    let mask_lo = _mm256_set1_epi8(0x0F);
+    let ones16 = _mm256_set1_epi16(1);
+
+    let mut raw = MaybeUninit::<[i32; STRIP_W]>::uninit();
+    let raw_ptr = raw.as_mut_ptr() as *mut i32;
+    let data_ptr = data.as_ptr();
+    let xq_ptr = xq.as_ptr();
+
+    let mut vnni_sum = 0i32;
+    let mut first_block = true;
+
+    while t + 4 <= t1 {
+        let q_blk = ((t1 - t) / 4).min(4);
+        let mut avs = [_mm256_setzero_si256(); 4];
+        let mut r0ptrs = [data_ptr; 4];
+        for bi in 0..q_blk {
+            let tc = t + bi * 4;
+            let a0 = *xq_ptr.add(tc);
+            let a1 = *xq_ptr.add(tc + 1);
+            let a2 = *xq_ptr.add(tc + 2);
+            let a3 = *xq_ptr.add(tc + 3);
+            vnni_sum += a0 as i32 + a1 as i32 + a2 as i32 + a3 as i32;
+            avs[bi] =
+                _mm256_set1_epi32(i32::from_le_bytes([a0 as u8, a1 as u8, a2 as u8, a3 as u8]));
+            r0ptrs[bi] = data_ptr.add((tc / 2) * n + col_start);
+        }
+
+        let mut jj = 0usize;
+        while jj < width32 {
+            let (mut acc0, mut acc1, mut acc2, mut acc3) = if first_block {
+                (
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                )
+            } else {
+                let ap = raw_ptr.add(jj);
+                (
+                    _mm256_loadu_si256(ap as *const __m256i),
+                    _mm256_loadu_si256(ap.add(8) as *const __m256i),
+                    _mm256_loadu_si256(ap.add(16) as *const __m256i),
+                    _mm256_loadu_si256(ap.add(24) as *const __m256i),
+                )
+            };
+            for bi in 0..q_blk {
+                let r0p = r0ptrs[bi].add(jj);
+                let b0 = _mm256_loadu_si256(r0p as *const __m256i);
+                let b1 = _mm256_loadu_si256(r0p.add(n) as *const __m256i);
+                let av = avs[bi];
+                let w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b0, mask_lo));
+                let w1 =
+                    _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b0, 4), mask_lo));
+                let w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b1, mask_lo));
+                let w3 =
+                    _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b1, 4), mask_lo));
+                let s0 = _mm256_unpacklo_epi8(w0, w1);
+                let s1 = _mm256_unpackhi_epi8(w0, w1);
+                let s2 = _mm256_unpacklo_epi8(w2, w3);
+                let s3 = _mm256_unpackhi_epi8(w2, w3);
+                let u0 = _mm256_unpacklo_epi16(s0, s2);
+                let u1 = _mm256_unpackhi_epi16(s0, s2);
+                let u2 = _mm256_unpacklo_epi16(s1, s3);
+                let u3 = _mm256_unpackhi_epi16(s1, s3);
+                acc0 = _mm256_add_epi32(
+                    acc0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u0, av), ones16),
+                );
+                acc1 = _mm256_add_epi32(
+                    acc1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u1, av), ones16),
+                );
+                acc2 = _mm256_add_epi32(
+                    acc2,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u2, av), ones16),
+                );
+                acc3 = _mm256_add_epi32(
+                    acc3,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u3, av), ones16),
+                );
+            }
+            let ap = raw_ptr.add(jj);
+            _mm256_storeu_si256(ap as *mut __m256i, acc0);
+            _mm256_storeu_si256(ap.add(8) as *mut __m256i, acc1);
+            _mm256_storeu_si256(ap.add(16) as *mut __m256i, acc2);
+            _mm256_storeu_si256(ap.add(24) as *mut __m256i, acc3);
+            jj += 32;
+        }
+        first_block = false;
+        t += q_blk * 4;
+    }
+
+    let corr = _mm256_set1_epi32(Q4_ZP * vnni_sum);
+    let dst_base = acc_buf.as_mut_ptr();
+    if first_block {
+        if !has_leading {
+            acc_buf[..width32].fill(0);
+        }
+    } else {
+        let mut jj = 0usize;
+        while jj < width32 {
+            let ap = raw_ptr.add(jj);
+            let acc0 = _mm256_loadu_si256(ap as *const __m256i);
+            let acc1 = _mm256_loadu_si256(ap.add(8) as *const __m256i);
+            let acc2 = _mm256_loadu_si256(ap.add(16) as *const __m256i);
+            let acc3 = _mm256_loadu_si256(ap.add(24) as *const __m256i);
+            let mut o0 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc0, acc1, 0x20), corr);
+            let mut o1 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc2, acc3, 0x20), corr);
+            let mut o2 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc0, acc1, 0x31), corr);
+            let mut o3 = _mm256_sub_epi32(_mm256_permute2x128_si256(acc2, acc3, 0x31), corr);
+            let dst = dst_base.add(jj);
+            if has_leading {
+                o0 = _mm256_add_epi32(o0, _mm256_loadu_si256(dst as *const __m256i));
+                o1 = _mm256_add_epi32(o1, _mm256_loadu_si256(dst.add(8) as *const __m256i));
+                o2 = _mm256_add_epi32(o2, _mm256_loadu_si256(dst.add(16) as *const __m256i));
+                o3 = _mm256_add_epi32(o3, _mm256_loadu_si256(dst.add(24) as *const __m256i));
+            }
+            _mm256_storeu_si256(dst as *mut __m256i, o0);
+            _mm256_storeu_si256(dst.add(8) as *mut __m256i, o1);
+            _mm256_storeu_si256(dst.add(16) as *mut __m256i, o2);
+            _mm256_storeu_si256(dst.add(24) as *mut __m256i, o3);
+            jj += 32;
+        }
+    }
+
+    while t + 2 <= t1 {
+        let a0 = xq[t] as i32;
+        let a1 = xq[t + 1] as i32;
+        let base = (t / 2) * n + col_start;
+        for jj in 0..width32 {
+            let byte = data[base + jj];
+            acc_buf[jj] +=
+                q4_from_nibble(byte & 0x0F) * a0 + q4_from_nibble((byte >> 4) & 0x0F) * a1;
+        }
+        t += 2;
+    }
+    if t < t1 {
+        let a = xq[t] as i32;
+        let base = (t / 2) * n + col_start;
+        let hi = !t.is_multiple_of(2);
+        for jj in 0..width32 {
+            let byte = data[base + jj];
+            let nib = if hi { (byte >> 4) & 0x0F } else { byte & 0x0F };
+            acc_buf[jj] += q4_from_nibble(nib) * a;
+        }
+    }
+}
+
 #[target_feature(enable = "avx2")]
 unsafe fn ternary_i8_cols_avx2(
     xq: &[i8],
@@ -101,42 +465,138 @@ unsafe fn ternary_i8_cols_avx2(
     n: usize,
 ) {
     let width = j_end - j_start;
-    let mut acc = vec![0i32; width];
-    match ternary_scale_mode(weight, n, k) {
+    let mode = ternary_scale_mode(weight, n, k);
+    let mut strip_uninit = MaybeUninit::<[i32; STRIP_W]>::uninit();
+    let strip_acc = std::slice::from_raw_parts_mut(strip_uninit.as_mut_ptr() as *mut i32, STRIP_W);
+    let mut tail_acc = [0i32; 32];
+
+    match mode {
         ScaleMode::Grouped | ScaleMode::GroupedShared => {
             let gs = weight.config.group_size;
-            out_chunk.fill(0.0);
-            let mut t = 0usize;
-            let mut first = true;
-            while t < k {
-                let g = t / gs;
-                let t_end = ((g + 1) * gs).min(k);
-                ternary_i8_range(xq, &weight.data, &mut acc, j_start, n, t, t_end);
-                write_ternary_i8_scales(
-                    &acc,
-                    out_chunk,
-                    weight,
-                    j_start,
-                    n,
-                    k,
-                    act_scale,
-                    Some(g),
-                    !first,
-                );
-                first = false;
-                t = t_end;
+            let shared = matches!(mode, ScaleMode::GroupedShared);
+            let mut jj = 0usize;
+            while jj + 32 <= width {
+                let w32 = ((width - jj) & !31).min(STRIP_W);
+                let col = j_start + jj;
+                let out_tile = &mut out_chunk[jj..jj + w32];
+                let mut t = 0usize;
+                let mut first = true;
+                while t < k {
+                    let g = t / gs;
+                    let t_end = ((g + 1) * gs).min(k);
+                    ternary_i8_strip_avx2(
+                        xq,
+                        &weight.data,
+                        &mut strip_acc[..w32],
+                        col,
+                        w32,
+                        n,
+                        t,
+                        t_end,
+                    );
+                    write_ternary_i8_scales(
+                        &strip_acc[..w32],
+                        out_tile,
+                        weight,
+                        col,
+                        n,
+                        k,
+                        act_scale,
+                        Some(g),
+                        !first,
+                    );
+                    first = false;
+                    t = t_end;
+                }
+                if !shared {
+                    for v in out_tile.iter_mut() {
+                        *v *= act_scale;
+                    }
+                }
+                jj += w32;
             }
-            if !matches!(ternary_scale_mode(weight, n, k), ScaleMode::GroupedShared) {
-                for v in out_chunk.iter_mut() {
-                    *v *= act_scale;
+            if jj < width {
+                let rem = width - jj;
+                let col = j_start + jj;
+                let out_tile = &mut out_chunk[jj..width];
+                let mut t = 0usize;
+                let mut first = true;
+                while t < k {
+                    let g = t / gs;
+                    let t_end = ((g + 1) * gs).min(k);
+                    super::int8::ternary_i8_dot_scalar(
+                        xq,
+                        &weight.data,
+                        &mut tail_acc[..rem],
+                        col,
+                        n,
+                        t,
+                        t_end,
+                    );
+                    write_ternary_i8_scales(
+                        &tail_acc[..rem],
+                        out_tile,
+                        weight,
+                        col,
+                        n,
+                        k,
+                        act_scale,
+                        Some(g),
+                        !first,
+                    );
+                    first = false;
+                    t = t_end;
+                }
+                if !shared {
+                    for v in out_tile.iter_mut() {
+                        *v *= act_scale;
+                    }
                 }
             }
         }
         _ => {
-            ternary_i8_range(xq, &weight.data, &mut acc, j_start, n, 0, k);
-            write_ternary_i8_scales(
-                &acc, out_chunk, weight, j_start, n, k, act_scale, None, false,
-            );
+            let mut jj = 0usize;
+            while jj + 32 <= width {
+                let w32 = ((width - jj) & !31).min(STRIP_W);
+                let col = j_start + jj;
+                ternary_i8_strip_avx2(xq, &weight.data, &mut strip_acc[..w32], col, w32, n, 0, k);
+                write_ternary_i8_scales(
+                    &strip_acc[..w32],
+                    &mut out_chunk[jj..jj + w32],
+                    weight,
+                    col,
+                    n,
+                    k,
+                    act_scale,
+                    None,
+                    false,
+                );
+                jj += w32;
+            }
+            if jj < width {
+                let rem = width - jj;
+                let col = j_start + jj;
+                super::int8::ternary_i8_dot_scalar(
+                    xq,
+                    &weight.data,
+                    &mut tail_acc[..rem],
+                    col,
+                    n,
+                    0,
+                    k,
+                );
+                write_ternary_i8_scales(
+                    &tail_acc[..rem],
+                    &mut out_chunk[jj..width],
+                    weight,
+                    col,
+                    n,
+                    k,
+                    act_scale,
+                    None,
+                    false,
+                );
+            }
         }
     }
 }
@@ -155,22 +615,51 @@ unsafe fn q4_i8_cols_avx2(
     let gs = weight.config.group_size;
     let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
     let width = j_end - j_start;
-    let mut acc = vec![0i32; width];
-    out_chunk.fill(0.0);
-    for g in 0..num_groups {
-        let t0 = if gs > 0 { g * gs } else { 0 };
-        let t1 = if gs > 0 { (t0 + gs).min(k) } else { k };
-        q4_i8_range(xq, &weight.data, &mut acc, j_start, n, t0, t1);
-        write_q4_i8_scales(
-            &acc,
-            out_chunk,
-            weight,
-            j_start,
-            num_groups,
-            g,
-            act_scale,
-            g > 0,
-        );
+    let mut strip_uninit = MaybeUninit::<[i32; STRIP_W]>::uninit();
+    let strip_acc = std::slice::from_raw_parts_mut(strip_uninit.as_mut_ptr() as *mut i32, STRIP_W);
+    let mut tail_acc = [0i32; 32];
+
+    let mut jj = 0usize;
+    while jj + 32 <= width {
+        let w32 = ((width - jj) & !31).min(STRIP_W);
+        let col = j_start + jj;
+        let out_tile = &mut out_chunk[jj..jj + w32];
+        for g in 0..num_groups {
+            let t0 = if gs > 0 { g * gs } else { 0 };
+            let t1 = if gs > 0 { (t0 + gs).min(k) } else { k };
+            q4_i8_strip_avx2(xq, &weight.data, &mut strip_acc[..w32], col, w32, n, t0, t1);
+            write_q4_i8_scales(
+                &strip_acc[..w32],
+                out_tile,
+                weight,
+                col,
+                num_groups,
+                g,
+                act_scale,
+                g > 0,
+            );
+        }
+        jj += w32;
+    }
+    if jj < width {
+        let rem = width - jj;
+        let col = j_start + jj;
+        let out_tile = &mut out_chunk[jj..width];
+        for g in 0..num_groups {
+            let t0 = if gs > 0 { g * gs } else { 0 };
+            let t1 = if gs > 0 { (t0 + gs).min(k) } else { k };
+            super::int8::q4_i8_dot_scalar(xq, &weight.data, &mut tail_acc[..rem], col, n, t0, t1);
+            write_q4_i8_scales(
+                &tail_acc[..rem],
+                out_tile,
+                weight,
+                col,
+                num_groups,
+                g,
+                act_scale,
+                g > 0,
+            );
+        }
     }
 }
 
@@ -242,258 +731,4 @@ unsafe fn gemm_rows(
             }
         }
     }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn ternary_i8_range(
-    xq: &[i8],
-    data: &[u8],
-    acc: &mut [i32],
-    j_start: usize,
-    n: usize,
-    t0: usize,
-    t1: usize,
-) {
-    acc.fill(0);
-    let width = acc.len();
-    let mut t = t0;
-    while t < t1 && !t.is_multiple_of(4) {
-        let q = t / 4;
-        let pos = t % 4;
-        let a = xq[t] as i32;
-        for (jj, slot) in acc.iter_mut().enumerate() {
-            let byte = data[q * n + j_start + jj];
-            *slot += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
-        }
-        t += 1;
-    }
-    let mut vnni_sum = 0i32;
-    while t + 4 <= t1 {
-        let a0 = xq[t];
-        let a1 = xq[t + 1];
-        let a2 = xq[t + 2];
-        let a3 = xq[t + 3];
-        vnni_sum += a0 as i32 + a1 as i32 + a2 as i32 + a3 as i32;
-        let row = data.as_ptr().add((t / 4) * n + j_start);
-        let mut jj = 0usize;
-        while jj + 8 <= width {
-            ternary_quad_u8_8(row.add(jj), acc.as_mut_ptr().add(jj), a0, a1, a2, a3);
-            jj += 8;
-        }
-        while jj < width {
-            let byte = *row.add(jj);
-            let w0 = tern_from_2bit(byte & 0b11) + TERNARY_ZP;
-            let w1 = tern_from_2bit((byte >> 2) & 0b11) + TERNARY_ZP;
-            let w2 = tern_from_2bit((byte >> 4) & 0b11) + TERNARY_ZP;
-            let w3 = tern_from_2bit((byte >> 6) & 0b11) + TERNARY_ZP;
-            acc[jj] += w0 * a0 as i32 + w1 * a1 as i32 + w2 * a2 as i32 + w3 * a3 as i32;
-            jj += 1;
-        }
-        t += 4;
-    }
-    let corr = TERNARY_ZP * vnni_sum;
-    if corr != 0 {
-        for slot in acc.iter_mut() {
-            *slot -= corr;
-        }
-    }
-    while t < t1 {
-        let q = t / 4;
-        let pos = t % 4;
-        let a = xq[t] as i32;
-        for (jj, slot) in acc.iter_mut().enumerate() {
-            let byte = data[q * n + j_start + jj];
-            *slot += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
-        }
-        t += 1;
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn q4_i8_range(
-    xq: &[i8],
-    data: &[u8],
-    acc: &mut [i32],
-    j_start: usize,
-    n: usize,
-    t0: usize,
-    t1: usize,
-) {
-    acc.fill(0);
-    let width = acc.len();
-    let mut t = t0;
-    let step_signed = |acc: &mut [i32], t: usize| {
-        let pair = t / 2;
-        let hi = !t.is_multiple_of(2);
-        let a = xq[t] as i32;
-        for (jj, slot) in acc.iter_mut().enumerate() {
-            let byte = data[pair * n + j_start + jj];
-            let nibble = if hi { (byte >> 4) & 0x0F } else { byte & 0x0F };
-            *slot += q4_from_nibble(nibble) * a;
-        }
-    };
-    if t < t1 && !t.is_multiple_of(2) {
-        step_signed(acc, t);
-        t += 1;
-    }
-    if t + 2 <= t1 && !t.is_multiple_of(4) {
-        let a0 = xq[t] as i32;
-        let a1 = xq[t + 1] as i32;
-        for jj in 0..width {
-            let byte = data[(t / 2) * n + j_start + jj];
-            acc[jj] += q4_from_nibble(byte & 0x0F) * a0 + q4_from_nibble((byte >> 4) & 0x0F) * a1;
-        }
-        t += 2;
-    }
-    let mut vnni_sum = 0i32;
-    while t + 4 <= t1 {
-        let a0 = xq[t];
-        let a1 = xq[t + 1];
-        let a2 = xq[t + 2];
-        let a3 = xq[t + 3];
-        vnni_sum += a0 as i32 + a1 as i32 + a2 as i32 + a3 as i32;
-        let row0 = data.as_ptr().add((t / 2) * n + j_start);
-        let row1 = data.as_ptr().add((t / 2 + 1) * n + j_start);
-        let mut jj = 0usize;
-        while jj + 8 <= width {
-            q4_quad_u8_8(
-                row0.add(jj),
-                row1.add(jj),
-                acc.as_mut_ptr().add(jj),
-                a0,
-                a1,
-                a2,
-                a3,
-            );
-            jj += 8;
-        }
-        while jj < width {
-            let b0 = *row0.add(jj);
-            let b1 = *row1.add(jj);
-            let w0 = q4_from_nibble(b0 & 0x0F) + Q4_ZP;
-            let w1 = q4_from_nibble((b0 >> 4) & 0x0F) + Q4_ZP;
-            let w2 = q4_from_nibble(b1 & 0x0F) + Q4_ZP;
-            let w3 = q4_from_nibble((b1 >> 4) & 0x0F) + Q4_ZP;
-            acc[jj] += w0 * a0 as i32 + w1 * a1 as i32 + w2 * a2 as i32 + w3 * a3 as i32;
-            jj += 1;
-        }
-        t += 4;
-    }
-    let corr = Q4_ZP * vnni_sum;
-    if corr != 0 {
-        for slot in acc.iter_mut() {
-            *slot -= corr;
-        }
-    }
-    while t + 2 <= t1 {
-        let a0 = xq[t] as i32;
-        let a1 = xq[t + 1] as i32;
-        for jj in 0..width {
-            let byte = data[(t / 2) * n + j_start + jj];
-            acc[jj] += q4_from_nibble(byte & 0x0F) * a0 + q4_from_nibble((byte >> 4) & 0x0F) * a1;
-        }
-        t += 2;
-    }
-    if t < t1 {
-        step_signed(acc, t);
-    }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn tern_lut_u8() -> __m256i {
-    let lane = _mm_setr_epi8(0, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    _mm256_broadcastsi128_si256(lane)
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn q4_lut_u8() -> __m256i {
-    let lane = _mm_setr_epi8(8, 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1);
-    _mm256_broadcastsi128_si256(lane)
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn unpack_ternary_u8_8(bytes: __m128i, pos: u32, lut: __m256i) -> __m128i {
-    let z = _mm256_castsi128_si256(bytes);
-    let shifted = match pos {
-        0 => z,
-        1 => _mm256_srli_epi16(z, 2),
-        2 => _mm256_srli_epi16(z, 4),
-        _ => _mm256_srli_epi16(z, 6),
-    };
-    let idx = _mm256_and_si256(shifted, _mm256_set1_epi8(0x03));
-    _mm256_castsi256_si128(_mm256_shuffle_epi8(lut, idx))
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn unpack_q4_u8_8(bytes: __m128i, hi: bool, lut: __m256i) -> __m128i {
-    let z = _mm256_castsi128_si256(bytes);
-    let idx = if hi {
-        _mm256_and_si256(_mm256_srli_epi16(z, 4), _mm256_set1_epi8(0x0F))
-    } else {
-        _mm256_and_si256(z, _mm256_set1_epi8(0x0F))
-    };
-    _mm256_castsi256_si128(_mm256_shuffle_epi8(lut, idx))
-}
-
-/// Interleave 8 columns × 4 k-weights into 32 bytes.
-#[target_feature(enable = "avx2")]
-unsafe fn interleave_4x8(w0: __m128i, w1: __m128i, w2: __m128i, w3: __m128i) -> __m256i {
-    let t0 = _mm_unpacklo_epi8(w0, w1);
-    let t1 = _mm_unpackhi_epi8(w0, w1);
-    let t2 = _mm_unpacklo_epi8(w2, w3);
-    let t3 = _mm_unpackhi_epi8(w2, w3);
-    let u0 = _mm_unpacklo_epi16(t0, t2);
-    let u1 = _mm_unpackhi_epi16(t0, t2);
-    let u2 = _mm_unpacklo_epi16(t1, t3);
-    let u3 = _mm_unpackhi_epi16(t1, t3);
-    // 8 columns: u0 has cols 0-3, u1 has cols 4-7.
-    let _ = (u2, u3);
-    _mm256_set_m128i(u1, u0)
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn maddubs_i32(w: __m256i, a: __m256i) -> __m256i {
-    let pairs = _mm256_maddubs_epi16(w, a);
-    _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn ternary_quad_u8_8(row: *const u8, acc: *mut i32, a0: i8, a1: i8, a2: i8, a3: i8) {
-    let bytes = _mm_loadl_epi64(row as *const __m128i);
-    let lut = tern_lut_u8();
-    let w0 = unpack_ternary_u8_8(bytes, 0, lut);
-    let w1 = unpack_ternary_u8_8(bytes, 1, lut);
-    let w2 = unpack_ternary_u8_8(bytes, 2, lut);
-    let w3 = unpack_ternary_u8_8(bytes, 3, lut);
-    let w = interleave_4x8(w0, w1, w2, w3);
-    let packed = i32::from_le_bytes([a0 as u8, a1 as u8, a2 as u8, a3 as u8]);
-    let a = _mm256_set1_epi32(packed);
-    let add = maddubs_i32(w, a);
-    let prev = _mm256_loadu_si256(acc as *const __m256i);
-    _mm256_storeu_si256(acc as *mut __m256i, _mm256_add_epi32(prev, add));
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn q4_quad_u8_8(
-    row0: *const u8,
-    row1: *const u8,
-    acc: *mut i32,
-    a0: i8,
-    a1: i8,
-    a2: i8,
-    a3: i8,
-) {
-    let b0 = _mm_loadl_epi64(row0 as *const __m128i);
-    let b1 = _mm_loadl_epi64(row1 as *const __m128i);
-    let lut = q4_lut_u8();
-    let w0 = unpack_q4_u8_8(b0, false, lut);
-    let w1 = unpack_q4_u8_8(b0, true, lut);
-    let w2 = unpack_q4_u8_8(b1, false, lut);
-    let w3 = unpack_q4_u8_8(b1, true, lut);
-    let w = interleave_4x8(w0, w1, w2, w3);
-    let packed = i32::from_le_bytes([a0 as u8, a1 as u8, a2 as u8, a3 as u8]);
-    let a = _mm256_set1_epi32(packed);
-    let add = maddubs_i32(w, a);
-    let prev = _mm256_loadu_si256(acc as *const __m256i);
-    _mm256_storeu_si256(acc as *mut __m256i, _mm256_add_epi32(prev, add));
 }

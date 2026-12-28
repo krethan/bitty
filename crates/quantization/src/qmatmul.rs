@@ -993,6 +993,84 @@ pub fn fused_ternary_int8_matmul(
 
 /// SIMD ternary A8 path: quantize each activation row once, then integer
 /// SIMD-accumulate over output-column chunks.
+/// Stack-buffered single-row INT8 quantization (zero heap allocation for `k <= 8192`).
+/// Returns `(act_scale, inv_scale)` matching `quantize_activations` (ternary) or
+/// `quantize_matmul_acts_q4` (Q4) bit-for-bit.
+fn with_single_row_i8<R>(row: &[f32], q4_scale: bool, f: impl FnOnce(&[i8], f32, f32) -> R) -> R {
+    let k = row.len();
+    let max_abs = crate::act_quant::absmax(row);
+    let (scale, inv) = if q4_scale {
+        let inv = if max_abs == 0.0 { 1.0 } else { 127.0 / max_abs };
+        let scale = if inv == 0.0 { 1.0 } else { 1.0 / inv };
+        (scale, inv)
+    } else {
+        let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+        let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        (scale, inv)
+    };
+    const STACK_K: usize = 8192;
+    if k <= STACK_K {
+        let mut buf = [0i8; STACK_K];
+        let xq = &mut buf[..k];
+        crate::act_quant::quantize_row(row, xq, inv);
+        f(xq, scale, inv)
+    } else {
+        let mut buf = vec![0i8; k];
+        crate::act_quant::quantize_row(row, &mut buf, inv);
+        f(&buf, scale, inv)
+    }
+}
+
+type MultiProjWork<'a, 'b> = (&'a QuantizedTensor, usize, usize, usize, &'b mut [f32]);
+
+/// Partition multiple projections' output columns into `<= threads` balanced
+/// worker buckets aligned to the active SIMD column tile. Each Rayon worker
+/// executes one bucket (1-2 long contiguous strips) behind a single barrier.
+fn partition_multi_proj_buckets<'a, 'b, 'c>(
+    projections: &'b mut [(&'a QuantizedTensor, &'c mut [f32])],
+    threads: usize,
+) -> Vec<Vec<MultiProjWork<'a, 'b>>> {
+    let total_n: usize = projections.iter().map(|(w, _)| w.shape[0]).sum();
+    let align = simd::simd_col_align().max(1);
+    let target = total_n
+        .div_ceil(threads)
+        .div_ceil(align)
+        .saturating_mul(align)
+        .max(align);
+
+    let mut buckets: Vec<Vec<MultiProjWork<'a, 'b>>> =
+        (0..threads).map(|_| Vec::with_capacity(2)).collect();
+    let mut b_idx = 0usize;
+    let mut b_rem = target;
+
+    for (weight, out) in projections.iter_mut() {
+        let w: &'a QuantizedTensor = weight;
+        let n = w.shape[0];
+        let mut j = 0usize;
+        let mut rem_slice: &'b mut [f32] = &mut out[..n];
+        while !rem_slice.is_empty() {
+            if b_rem == 0 && b_idx + 1 < threads {
+                b_idx += 1;
+                b_rem = target;
+            }
+            let take = if b_idx + 1 == threads {
+                rem_slice.len()
+            } else {
+                rem_slice.len().min(b_rem)
+            };
+            let (head, tail) = rem_slice.split_at_mut(take);
+            buckets[b_idx].push((w, j, j + take, n, head));
+            j += take;
+            b_rem = b_rem.saturating_sub(take);
+            rem_slice = tail;
+        }
+    }
+    buckets.retain(|b| !b.is_empty());
+    buckets
+}
+
+/// SIMD ternary A8 path: quantize each activation row once, then integer
+/// SIMD-accumulate over output-column chunks.
 fn fused_ternary_int8_matmul_simd(
     input: &[f32],
     weight: &QuantizedTensor,
@@ -1001,44 +1079,145 @@ fn fused_ternary_int8_matmul_simd(
     k: usize,
     n: usize,
 ) {
+    if m == 1 {
+        with_single_row_i8(&input[..k], false, |xq, act_scale, _inv| {
+            if parallel_over_output_cols(1, n) {
+                let chunk = output_col_chunk_len_simd(n);
+                out[..n]
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(ci, out_chunk)| {
+                        let j0 = ci * chunk;
+                        let j1 = j0 + out_chunk.len();
+                        let handled =
+                            simd::ternary_i8_cols(xq, act_scale, weight, out_chunk, j0, j1, k, n);
+                        debug_assert!(handled);
+                    });
+            } else {
+                let handled =
+                    simd::ternary_i8_cols(xq, act_scale, weight, &mut out[..n], 0, n, k, n);
+                debug_assert!(handled);
+            }
+        });
+        apply_int8_outlier_correction_rows(out, input, weight, 1, k, n);
+        return;
+    }
+
     let acts = quantize_matmul_acts(input, m, k, weight);
     if m > 1 {
         let handled = simd::ternary_i8_gemm(&acts.q, &acts.scales, weight, out, m, k, n);
         debug_assert!(handled);
         apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
+    }
+}
+
+/// Execute multiple ternary INT8 projections sharing the same input activations
+/// (`[m, k]`) with a single INT8 activation quantization and, for `m == 1`, a
+/// single Rayon parallel dispatch barrier across all output columns.
+pub fn fused_ternary_int8_matmul_multi(
+    input: &[f32],
+    projections: &mut [(&QuantizedTensor, &mut [f32])],
+    m: usize,
+    k: usize,
+) {
+    if projections.is_empty() {
+        return;
+    }
+    if projections.len() == 1 {
+        let n = projections[0].0.shape[0];
+        fused_ternary_int8_matmul(input, projections[0].0, projections[0].1, m, k, n);
+        return;
+    }
+    if !simd::simd_kernels_enabled() {
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            fused_ternary_int8_matmul(input, weight, out, m, k, n);
+        }
         return;
     }
 
-    if parallel_over_output_cols(m, n) {
-        let chunk = output_col_chunk_len_simd(n);
-        for i in 0..m {
-            let xq = acts.row(i);
-            let act_scale = acts.scale(i, 0);
-            let out_row = &mut out[i * n..i * n + n];
-            out_row
-                .par_chunks_mut(chunk)
-                .enumerate()
-                .for_each(|(ci, out_chunk)| {
-                    let j0 = ci * chunk;
-                    let j1 = j0 + out_chunk.len();
-                    let handled =
-                        simd::ternary_i8_cols(xq, act_scale, weight, out_chunk, j0, j1, k, n);
-                    debug_assert!(handled);
+    if m == 1 {
+        with_single_row_i8(&input[..k], false, |xq, act_scale, _inv| {
+            let total_n: usize = projections.iter().map(|(w, _)| w.shape[0]).sum();
+            let threads = rayon::current_num_threads().max(1);
+            if threads > 1 && total_n > 1 {
+                let buckets = partition_multi_proj_buckets(projections, threads);
+                buckets.into_par_iter().for_each(|bucket| {
+                    for (w, j0, j1, n, out_chunk) in bucket {
+                        let handled =
+                            simd::ternary_i8_cols(xq, act_scale, w, out_chunk, j0, j1, k, n);
+                        debug_assert!(handled);
+                    }
                 });
+            } else {
+                for (weight, out) in projections.iter_mut() {
+                    let n = weight.shape[0];
+                    let handled =
+                        simd::ternary_i8_cols(xq, act_scale, weight, &mut out[..n], 0, n, k, n);
+                    debug_assert!(handled);
+                }
+            }
+        });
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            apply_int8_outlier_correction_rows(out, input, weight, 1, k, n);
         }
-    } else {
-        acts.q
-            .par_chunks(k)
-            .zip(out.par_chunks_mut(n))
-            .enumerate()
-            .for_each(|(i, (xq, out_row))| {
-                let handled =
-                    simd::ternary_i8_cols(xq, acts.scale(i, 0), weight, out_row, 0, n, k, n);
-                debug_assert!(handled);
-            });
+        return;
     }
 
-    apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
+    let acts = quantize_matmul_acts(input, m, k, projections[0].0);
+    for (weight, out) in projections.iter_mut() {
+        let n = weight.shape[0];
+        let handled = simd::ternary_i8_gemm(&acts.q, &acts.scales, weight, out, m, k, n);
+        debug_assert!(handled);
+        apply_int8_outlier_correction_rows(out, input, weight, m, k, n);
+    }
+}
+
+/// Execute multiple ternary FP32-activation projections sharing `input` (`[m, k]`).
+/// For `m == 1` with SIMD enabled, co-schedules all projections behind a single
+/// Rayon parallel barrier.
+pub fn fused_ternary_matmul_multi(
+    input: &[f32],
+    projections: &mut [(&QuantizedTensor, &mut [f32])],
+    m: usize,
+    k: usize,
+) {
+    if projections.is_empty() {
+        return;
+    }
+    if projections.len() == 1 || m != 1 || !simd::simd_kernels_enabled() {
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            fused_ternary_matmul(input, weight, out, m, k, n);
+        }
+        return;
+    }
+
+    let in_row = &input[..k];
+    let total_n: usize = projections.iter().map(|(w, _)| w.shape[0]).sum();
+    let threads = rayon::current_num_threads().max(1);
+    if threads > 1 && total_n > 1 {
+        let buckets = partition_multi_proj_buckets(projections, threads);
+        buckets.into_par_iter().for_each(|bucket| {
+            for (w, j0, j1, n, out_chunk) in bucket {
+                let handled = simd::ternary_f32_cols(in_row, w, out_chunk, j0, j1, k, n);
+                debug_assert!(handled);
+            }
+        });
+    } else {
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            let handled = simd::ternary_f32_cols(in_row, weight, &mut out[..n], 0, n, k, n);
+            debug_assert!(handled);
+        }
+    }
+    for (weight, out) in projections.iter_mut() {
+        let n = weight.shape[0];
+        if weight.outliers.is_some() {
+            apply_outlier_correction(out, input, weight, 1, k, n, None, None);
+        }
+    }
 }
 
 /// Fast single-scale byte-LUT path (int8/A8) for
@@ -2313,37 +2492,44 @@ fn fused_q4_int8_matmul_simd(
     k: usize,
     n: usize,
 ) {
-    let acts = quantize_matmul_acts_q4(input, m, k, weight);
+    if m == 1 {
+        with_single_row_i8(&input[..k], true, |xq, act_scale, act_inv| {
+            if parallel_over_output_cols(1, n) {
+                let chunk = output_col_chunk_len_simd(n);
+                out[..n]
+                    .par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(ci, out_chunk)| {
+                        let j0 = ci * chunk;
+                        let j1 = j0 + out_chunk.len();
+                        let handled =
+                            simd::q4_i8_cols(xq, act_inv, weight, out_chunk, j0, j1, k, n);
+                        debug_assert!(handled);
+                    });
+            } else {
+                let handled = simd::q4_i8_cols(xq, act_inv, weight, &mut out[..n], 0, n, k, n);
+                debug_assert!(handled);
+            }
+            if weight.outliers.is_some() {
+                apply_outlier_correction(
+                    &mut out[..n],
+                    &input[..k],
+                    weight,
+                    1,
+                    k,
+                    n,
+                    Some(act_scale),
+                    Some(act_inv),
+                );
+            }
+        });
+        return;
+    }
 
+    let acts = quantize_matmul_acts_q4(input, m, k, weight);
     if m > 1 {
         let handled = simd::q4_i8_gemm(&acts.q, &acts.inv_scales, weight, out, m, k, n);
         debug_assert!(handled);
-    } else if parallel_over_output_cols(m, n) {
-        let chunk = output_col_chunk_len_simd(n);
-        for i in 0..m {
-            let xq = acts.row(i);
-            let act_inv = acts.inv_scale(i, 0);
-            let out_row = &mut out[i * n..i * n + n];
-            out_row
-                .par_chunks_mut(chunk)
-                .enumerate()
-                .for_each(|(ci, out_chunk)| {
-                    let j0 = ci * chunk;
-                    let j1 = j0 + out_chunk.len();
-                    let handled = simd::q4_i8_cols(xq, act_inv, weight, out_chunk, j0, j1, k, n);
-                    debug_assert!(handled);
-                });
-        }
-    } else {
-        acts.q
-            .par_chunks(k)
-            .zip(out.par_chunks_mut(n))
-            .enumerate()
-            .for_each(|(i, (xq, out_row))| {
-                let handled =
-                    simd::q4_i8_cols(xq, acts.inv_scale(i, 0), weight, out_row, 0, n, k, n);
-                debug_assert!(handled);
-            });
     }
 
     if weight.outliers.is_some() {
@@ -2362,6 +2548,137 @@ fn fused_q4_int8_matmul_simd(
                 Some(act_scale),
                 Some(inv_scale),
             );
+        }
+    }
+}
+
+/// Execute multiple Q4 INT8 projections sharing the same input activations
+/// (`[m, k]`) with a single INT8 activation quantization and, for `m == 1`, a
+/// single Rayon parallel dispatch barrier across all output columns.
+pub fn fused_q4_int8_matmul_multi(
+    input: &[f32],
+    projections: &mut [(&QuantizedTensor, &mut [f32])],
+    m: usize,
+    k: usize,
+) {
+    if projections.is_empty() {
+        return;
+    }
+    if projections.len() == 1 {
+        let n = projections[0].0.shape[0];
+        fused_q4_int8_matmul(input, projections[0].0, projections[0].1, m, k, n);
+        return;
+    }
+    if !simd::simd_kernels_enabled() {
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            fused_q4_int8_matmul(input, weight, out, m, k, n);
+        }
+        return;
+    }
+
+    if m == 1 {
+        with_single_row_i8(&input[..k], true, |xq, act_scale, act_inv| {
+            let total_n: usize = projections.iter().map(|(w, _)| w.shape[0]).sum();
+            let threads = rayon::current_num_threads().max(1);
+            if threads > 1 && total_n > 1 {
+                let buckets = partition_multi_proj_buckets(projections, threads);
+                buckets.into_par_iter().for_each(|bucket| {
+                    for (w, j0, j1, n, out_chunk) in bucket {
+                        let handled = simd::q4_i8_cols(xq, act_inv, w, out_chunk, j0, j1, k, n);
+                        debug_assert!(handled);
+                    }
+                });
+            } else {
+                for (weight, out) in projections.iter_mut() {
+                    let n = weight.shape[0];
+                    let handled = simd::q4_i8_cols(xq, act_inv, weight, &mut out[..n], 0, n, k, n);
+                    debug_assert!(handled);
+                }
+            }
+            for (weight, out) in projections.iter_mut() {
+                if weight.outliers.is_some() {
+                    let n = weight.shape[0];
+                    apply_outlier_correction(
+                        &mut out[..n],
+                        &input[..k],
+                        weight,
+                        1,
+                        k,
+                        n,
+                        Some(act_scale),
+                        Some(act_inv),
+                    );
+                }
+            }
+        });
+        return;
+    }
+
+    let acts = quantize_matmul_acts_q4(input, m, k, projections[0].0);
+    for (weight, out) in projections.iter_mut() {
+        let n = weight.shape[0];
+        let handled = simd::q4_i8_gemm(&acts.q, &acts.inv_scales, weight, out, m, k, n);
+        debug_assert!(handled);
+        if weight.outliers.is_some() {
+            for i in 0..m {
+                let in_row = &input[i * k..i * k + k];
+                let out_row = &mut out[i * n..i * n + n];
+                apply_outlier_correction(
+                    out_row,
+                    in_row,
+                    weight,
+                    1,
+                    k,
+                    n,
+                    Some(acts.scale(i, 0)),
+                    Some(acts.inv_scale(i, 0)),
+                );
+            }
+        }
+    }
+}
+
+/// Execute multiple Q4 FP32-activation projections sharing `input` (`[m, k]`).
+pub fn fused_q4_matmul_multi(
+    input: &[f32],
+    projections: &mut [(&QuantizedTensor, &mut [f32])],
+    m: usize,
+    k: usize,
+) {
+    if projections.is_empty() {
+        return;
+    }
+    if projections.len() == 1 || m != 1 || !simd::simd_kernels_enabled() {
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            fused_q4_matmul(input, weight, out, m, k, n);
+        }
+        return;
+    }
+
+    let in_row = &input[..k];
+    let total_n: usize = projections.iter().map(|(w, _)| w.shape[0]).sum();
+    let threads = rayon::current_num_threads().max(1);
+    if threads > 1 && total_n > 1 {
+        let buckets = partition_multi_proj_buckets(projections, threads);
+        buckets.into_par_iter().for_each(|bucket| {
+            for (w, j0, j1, n, out_chunk) in bucket {
+                let handled = simd::q4_f32_cols(in_row, w, out_chunk, j0, j1, k, n);
+                debug_assert!(handled);
+            }
+        });
+    } else {
+        for (weight, out) in projections.iter_mut() {
+            let n = weight.shape[0];
+            let handled = simd::q4_f32_cols(in_row, weight, &mut out[..n], 0, n, k, n);
+            debug_assert!(handled);
+        }
+    }
+    for (weight, out) in projections.iter_mut() {
+        let n = weight.shape[0];
+        if weight.outliers.is_some() {
+            apply_outlier_correction(out, input, weight, 1, k, n, None, None);
         }
     }
 }
