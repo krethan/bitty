@@ -1,12 +1,13 @@
-use crate::layers::{add_bias_1d, Linear};
+use crate::layers::Linear;
 use bitllm_quantization::QuantConfig;
 use bitllm_quantization::QuantScheme;
 use bitllm_quantization::QuantizedTensor;
 use bitllm_quantization::{
     binary_quantize, binary_quantize_per_neuron, fused_binary_matmul, fused_q4_int8_matmul,
-    fused_q4_matmul, fused_ternary_int8_matmul, fused_ternary_matmul,
+    fused_q4_int8_matmul_multi, fused_q4_matmul, fused_q4_matmul_multi, fused_ternary_int8_matmul,
+    fused_ternary_int8_matmul_multi, fused_ternary_matmul, fused_ternary_matmul_multi,
     quantize_per_neuron_with_threshold_and_scale, quantize_q4_grouped_with_threshold,
-    quantize_ternary_with_config,
+    quantize_ternary_with_config, QuantizedTensor as QT,
 };
 use bitllm_tensor::{DType, Tensor};
 
@@ -129,46 +130,169 @@ impl BitLinear {
         let m = input.shape()[0];
         let k = input.shape()[1];
         let n = self.weight_q.shape[0];
-        assert_eq!(k, self.weight_q.shape[1]);
-
-        let input_slice = input.as_f32_slice();
         let mut result = Tensor::zeros(&[m, n], DType::F32);
-        let out_slice = result.as_f32_slice_mut();
+        self.forward_into(input.as_f32_slice(), result.as_f32_slice_mut(), m, k);
+        result
+    }
 
-        // Scheme dispatch: each quantization format has its own kernel.
+    /// Forward pass writing directly into caller-provided `out` (`m * n` floats),
+    /// avoiding intermediate `Tensor` allocations in the decode loop.
+    pub fn forward_into(&self, input_slice: &[f32], out_slice: &mut [f32], m: usize, k: usize) {
+        let n = self.weight_q.shape[0];
+        assert_eq!(k, self.weight_q.shape[1]);
+        debug_assert!(out_slice.len() >= m * n);
+
         match self.weight_q.config.scheme {
             QuantScheme::Binary => {
-                fused_binary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                fused_binary_matmul(
+                    input_slice,
+                    &self.weight_q,
+                    &mut out_slice[..m * n],
+                    m,
+                    k,
+                    n,
+                );
             }
             QuantScheme::Q4 => {
                 if bitllm_quantization::use_int8_activations_for(self.a8, m) {
-                    fused_q4_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
-                    if let Some(ref bias) = self.bias {
-                        add_bias_1d(&mut result, bias);
-                    }
-                    return result;
+                    fused_q4_int8_matmul(
+                        input_slice,
+                        &self.weight_q,
+                        &mut out_slice[..m * n],
+                        m,
+                        k,
+                        n,
+                    );
                 } else {
-                    fused_q4_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                    fused_q4_matmul(
+                        input_slice,
+                        &self.weight_q,
+                        &mut out_slice[..m * n],
+                        m,
+                        k,
+                        n,
+                    );
                 }
             }
             QuantScheme::Ternary => {
                 if bitllm_quantization::use_int8_activations_for(self.a8, m) {
-                    fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
-                    if let Some(ref bias) = self.bias {
-                        add_bias_1d(&mut result, bias);
-                    }
-                    return result;
+                    fused_ternary_int8_matmul(
+                        input_slice,
+                        &self.weight_q,
+                        &mut out_slice[..m * n],
+                        m,
+                        k,
+                        n,
+                    );
                 } else {
-                    fused_ternary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
+                    fused_ternary_matmul(
+                        input_slice,
+                        &self.weight_q,
+                        &mut out_slice[..m * n],
+                        m,
+                        k,
+                        n,
+                    );
                 }
             }
         }
 
         if let Some(ref bias) = self.bias {
-            add_bias_1d(&mut result, bias);
+            add_bias_slice(&mut out_slice[..m * n], bias.as_f32_slice(), m, n);
+        }
+    }
+
+    /// Co-schedule multiple projections sharing the same input activations (`[m, k]`),
+    /// quantizing activations to INT8 once and using a single parallel dispatch
+    /// barrier across all output columns when all layers share scheme and `a8`.
+    pub fn forward_multi_into(
+        input_slice: &[f32],
+        layers: &[&BitLinear],
+        outs: &mut [&mut [f32]],
+        m: usize,
+        k: usize,
+    ) {
+        assert_eq!(layers.len(), outs.len());
+        if layers.is_empty() {
+            return;
+        }
+        if layers.len() == 1 {
+            layers[0].forward_into(input_slice, outs[0], m, k);
+            return;
+        }
+        let scheme = layers[0].weight_q.config.scheme;
+        let a8 = layers[0].a8;
+        let same = layers
+            .iter()
+            .all(|l| l.weight_q.config.scheme == scheme && l.a8 == a8 && l.weight_q.shape[1] == k);
+
+        if !same || scheme == QuantScheme::Binary {
+            for (layer, out) in layers.iter().zip(outs.iter_mut()) {
+                layer.forward_into(input_slice, out, m, k);
+            }
+            return;
         }
 
-        result
+        let mut projs: Vec<(&QT, &mut [f32])> = layers
+            .iter()
+            .zip(outs.iter_mut())
+            .map(|(l, out)| {
+                let n = l.weight_q.shape[0];
+                (&l.weight_q, &mut out[..m * n])
+            })
+            .collect();
+
+        match scheme {
+            QuantScheme::Ternary => {
+                if bitllm_quantization::use_int8_activations_for(a8, m) {
+                    fused_ternary_int8_matmul_multi(input_slice, &mut projs, m, k);
+                } else {
+                    fused_ternary_matmul_multi(input_slice, &mut projs, m, k);
+                }
+            }
+            QuantScheme::Q4 => {
+                if bitllm_quantization::use_int8_activations_for(a8, m) {
+                    fused_q4_int8_matmul_multi(input_slice, &mut projs, m, k);
+                } else {
+                    fused_q4_matmul_multi(input_slice, &mut projs, m, k);
+                }
+            }
+            QuantScheme::Binary => unreachable!(),
+        }
+
+        drop(projs);
+        for (layer, out) in layers.iter().zip(outs.iter_mut()) {
+            if let Some(ref bias) = layer.bias {
+                let n = layer.weight_q.shape[0];
+                add_bias_slice(&mut out[..m * n], bias.as_f32_slice(), m, n);
+            }
+        }
+    }
+
+    /// Convenience wrapper around [`Self::forward_multi_into`] returning one `Tensor`
+    /// per projection.
+    pub fn forward_multi(input: &Tensor, layers: &[&BitLinear]) -> Vec<Tensor> {
+        let m = input.shape()[0];
+        let k = input.shape()[1];
+        let mut results: Vec<Tensor> = layers
+            .iter()
+            .map(|l| Tensor::zeros(&[m, l.weight_q.shape[0]], DType::F32))
+            .collect();
+        let mut out_slices: Vec<&mut [f32]> =
+            results.iter_mut().map(|t| t.as_f32_slice_mut()).collect();
+        Self::forward_multi_into(input.as_f32_slice(), layers, &mut out_slices, m, k);
+        results
+    }
+}
+
+#[inline]
+fn add_bias_slice(out: &mut [f32], bias: &[f32], m: usize, n: usize) {
+    debug_assert_eq!(bias.len(), n);
+    for row in 0..m {
+        let base = row * n;
+        for j in 0..n {
+            out[base + j] += bias[j];
+        }
     }
 }
 

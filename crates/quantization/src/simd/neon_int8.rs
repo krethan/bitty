@@ -14,6 +14,9 @@ use super::{
 use crate::scheme::QuantizedTensor;
 use rayon::prelude::*;
 use std::arch::aarch64::*;
+use std::mem::MaybeUninit;
+
+const STRIP_W: usize = 2048;
 
 const NR: usize = 16;
 const MR: usize = 8;
@@ -181,10 +184,350 @@ unsafe fn gemm_rows(
     }
 }
 
-macro_rules! neon_cols {
-    ($name:ident, $range:ident, $feat:literal) => {
+macro_rules! neon_dot4_step {
+    (dotprod, $acc:expr, $w:expr, $a:expr) => {
+        vdotq_s32($acc, $w, $a)
+    };
+    (baseline, $acc:expr, $w:expr, $a:expr) => {
+        dot4_baseline($acc, $w, $a)
+    };
+}
+
+macro_rules! define_neon_int8_impl {
+    ($kind:ident, $feat:literal, $tern_cols:ident, $q4_cols:ident, $tern_strip:ident, $q4_strip:ident) => {
         #[target_feature(enable = $feat)]
-        unsafe fn $name(
+        unsafe fn $tern_strip(
+            xq: &[i8],
+            data: &[u8],
+            acc_buf: &mut [i32],
+            col_start: usize,
+            width16: usize,
+            n: usize,
+            t0: usize,
+            t1: usize,
+        ) {
+            let mut t = t0;
+            let mut has_leading = false;
+            while t < t1 && !t.is_multiple_of(4) {
+                if !has_leading {
+                    acc_buf[..width16].fill(0);
+                    has_leading = true;
+                }
+                let q = t / 4;
+                let pos = t % 4;
+                let a = xq[t] as i32;
+                let base = q * n + col_start;
+                for jj in 0..width16 {
+                    let byte = data[base + jj];
+                    acc_buf[jj] += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
+                }
+                t += 1;
+            }
+
+            let lut = tern_lut();
+            let mask3 = vdupq_n_u8(0x03);
+            let mut raw = MaybeUninit::<[i32; STRIP_W]>::uninit();
+            let raw_ptr = raw.as_mut_ptr() as *mut i32;
+            let data_ptr = data.as_ptr();
+            let xq_ptr = xq.as_ptr();
+
+            let mut q = t / 4;
+            let q_end = t1 / 4;
+            let mut first_block = true;
+
+            while q < q_end {
+                let q_blk = (q_end - q).min(8);
+                let mut avs = [vdupq_n_s8(0); 8];
+                let mut rptrs = [data_ptr; 8];
+                for bi in 0..q_blk {
+                    let tc = (q + bi) * 4;
+                    avs[bi] = broadcast_i8x4(
+                        *xq_ptr.add(tc),
+                        *xq_ptr.add(tc + 1),
+                        *xq_ptr.add(tc + 2),
+                        *xq_ptr.add(tc + 3),
+                    );
+                    rptrs[bi] = data_ptr.add((q + bi) * n + col_start);
+                }
+
+                let mut jj = 0usize;
+                while jj < width16 {
+                    let (mut acc0, mut acc1, mut acc2, mut acc3) = if first_block {
+                        (
+                            vdupq_n_s32(0),
+                            vdupq_n_s32(0),
+                            vdupq_n_s32(0),
+                            vdupq_n_s32(0),
+                        )
+                    } else {
+                        let ap = raw_ptr.add(jj);
+                        (
+                            vld1q_s32(ap),
+                            vld1q_s32(ap.add(4)),
+                            vld1q_s32(ap.add(8)),
+                            vld1q_s32(ap.add(12)),
+                        )
+                    };
+                    for bi in 0..q_blk {
+                        let b = vld1q_u8(rptrs[bi].add(jj));
+                        let av = avs[bi];
+                        let w0 = vreinterpretq_s8_u8(vqtbl1q_u8(lut, vandq_u8(b, mask3)));
+                        let w1 = vreinterpretq_s8_u8(vqtbl1q_u8(
+                            lut,
+                            vandq_u8(vshrq_n_u8::<2>(b), mask3),
+                        ));
+                        let w2 = vreinterpretq_s8_u8(vqtbl1q_u8(
+                            lut,
+                            vandq_u8(vshrq_n_u8::<4>(b), mask3),
+                        ));
+                        let w3 = vreinterpretq_s8_u8(vqtbl1q_u8(
+                            lut,
+                            vandq_u8(vshrq_n_u8::<6>(b), mask3),
+                        ));
+                        let z01_lo = vzip1q_s8(w0, w1);
+                        let z01_hi = vzip2q_s8(w0, w1);
+                        let z23_lo = vzip1q_s8(w2, w3);
+                        let z23_hi = vzip2q_s8(w2, w3);
+                        let u0 = vreinterpretq_s8_s16(vzip1q_s16(
+                            vreinterpretq_s16_s8(z01_lo),
+                            vreinterpretq_s16_s8(z23_lo),
+                        ));
+                        let u1 = vreinterpretq_s8_s16(vzip2q_s16(
+                            vreinterpretq_s16_s8(z01_lo),
+                            vreinterpretq_s16_s8(z23_lo),
+                        ));
+                        let u2 = vreinterpretq_s8_s16(vzip1q_s16(
+                            vreinterpretq_s16_s8(z01_hi),
+                            vreinterpretq_s16_s8(z23_hi),
+                        ));
+                        let u3 = vreinterpretq_s8_s16(vzip2q_s16(
+                            vreinterpretq_s16_s8(z01_hi),
+                            vreinterpretq_s16_s8(z23_hi),
+                        ));
+                        acc0 = neon_dot4_step!($kind, acc0, u0, av);
+                        acc1 = neon_dot4_step!($kind, acc1, u1, av);
+                        acc2 = neon_dot4_step!($kind, acc2, u2, av);
+                        acc3 = neon_dot4_step!($kind, acc3, u3, av);
+                    }
+                    let ap = raw_ptr.add(jj);
+                    vst1q_s32(ap, acc0);
+                    vst1q_s32(ap.add(4), acc1);
+                    vst1q_s32(ap.add(8), acc2);
+                    vst1q_s32(ap.add(12), acc3);
+                    jj += 16;
+                }
+                first_block = false;
+                q += q_blk;
+            }
+
+            let dst_base = acc_buf.as_mut_ptr();
+            if first_block {
+                if !has_leading {
+                    acc_buf[..width16].fill(0);
+                }
+            } else {
+                let mut jj = 0usize;
+                while jj < width16 {
+                    let ap = raw_ptr.add(jj);
+                    let dst = dst_base.add(jj);
+                    let mut o0 = vld1q_s32(ap);
+                    let mut o1 = vld1q_s32(ap.add(4));
+                    let mut o2 = vld1q_s32(ap.add(8));
+                    let mut o3 = vld1q_s32(ap.add(12));
+                    if has_leading {
+                        o0 = vaddq_s32(o0, vld1q_s32(dst));
+                        o1 = vaddq_s32(o1, vld1q_s32(dst.add(4)));
+                        o2 = vaddq_s32(o2, vld1q_s32(dst.add(8)));
+                        o3 = vaddq_s32(o3, vld1q_s32(dst.add(12)));
+                    }
+                    vst1q_s32(dst, o0);
+                    vst1q_s32(dst.add(4), o1);
+                    vst1q_s32(dst.add(8), o2);
+                    vst1q_s32(dst.add(12), o3);
+                    jj += 16;
+                }
+            }
+
+            t = q * 4;
+            while t < t1 {
+                let q_idx = t / 4;
+                let pos = t % 4;
+                let a = xq[t] as i32;
+                let base = q_idx * n + col_start;
+                for jj in 0..width16 {
+                    let byte = data[base + jj];
+                    acc_buf[jj] += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
+                }
+                t += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        unsafe fn $q4_strip(
+            xq: &[i8],
+            data: &[u8],
+            acc_buf: &mut [i32],
+            col_start: usize,
+            width16: usize,
+            n: usize,
+            t0: usize,
+            t1: usize,
+        ) {
+            let mut t = t0;
+            let mut has_leading = false;
+            while t < t1 && !t.is_multiple_of(4) {
+                if !has_leading {
+                    acc_buf[..width16].fill(0);
+                    has_leading = true;
+                }
+                let pair = t / 2;
+                let hi = !t.is_multiple_of(2);
+                let a = xq[t] as i32;
+                let base = pair * n + col_start;
+                for jj in 0..width16 {
+                    let byte = data[base + jj];
+                    let nib = if hi { (byte >> 4) & 0x0F } else { byte & 0x0F };
+                    acc_buf[jj] += q4_from_nibble(nib) * a;
+                }
+                t += 1;
+            }
+
+            let lut = q4_lut();
+            let mask_lo = vdupq_n_u8(0x0F);
+            let mut raw = MaybeUninit::<[i32; STRIP_W]>::uninit();
+            let raw_ptr = raw.as_mut_ptr() as *mut i32;
+            let data_ptr = data.as_ptr();
+            let xq_ptr = xq.as_ptr();
+
+            let mut first_block = true;
+            while t + 4 <= t1 {
+                let q_blk = ((t1 - t) / 4).min(4);
+                let mut avs = [vdupq_n_s8(0); 4];
+                let mut r0ptrs = [data_ptr; 4];
+                for bi in 0..q_blk {
+                    let tc = t + bi * 4;
+                    avs[bi] = broadcast_i8x4(
+                        *xq_ptr.add(tc),
+                        *xq_ptr.add(tc + 1),
+                        *xq_ptr.add(tc + 2),
+                        *xq_ptr.add(tc + 3),
+                    );
+                    r0ptrs[bi] = data_ptr.add((tc / 2) * n + col_start);
+                }
+
+                let mut jj = 0usize;
+                while jj < width16 {
+                    let (mut acc0, mut acc1, mut acc2, mut acc3) = if first_block {
+                        (
+                            vdupq_n_s32(0),
+                            vdupq_n_s32(0),
+                            vdupq_n_s32(0),
+                            vdupq_n_s32(0),
+                        )
+                    } else {
+                        let ap = raw_ptr.add(jj);
+                        (
+                            vld1q_s32(ap),
+                            vld1q_s32(ap.add(4)),
+                            vld1q_s32(ap.add(8)),
+                            vld1q_s32(ap.add(12)),
+                        )
+                    };
+                    for bi in 0..q_blk {
+                        let r0p = r0ptrs[bi].add(jj);
+                        let b0 = vld1q_u8(r0p);
+                        let b1 = vld1q_u8(r0p.add(n));
+                        let av = avs[bi];
+                        let w0 = vreinterpretq_s8_u8(vqtbl1q_u8(lut, vandq_u8(b0, mask_lo)));
+                        let w1 = vreinterpretq_s8_u8(vqtbl1q_u8(
+                            lut,
+                            vandq_u8(vshrq_n_u8::<4>(b0), mask_lo),
+                        ));
+                        let w2 = vreinterpretq_s8_u8(vqtbl1q_u8(lut, vandq_u8(b1, mask_lo)));
+                        let w3 = vreinterpretq_s8_u8(vqtbl1q_u8(
+                            lut,
+                            vandq_u8(vshrq_n_u8::<4>(b1), mask_lo),
+                        ));
+                        let z01_lo = vzip1q_s8(w0, w1);
+                        let z01_hi = vzip2q_s8(w0, w1);
+                        let z23_lo = vzip1q_s8(w2, w3);
+                        let z23_hi = vzip2q_s8(w2, w3);
+                        let u0 = vreinterpretq_s8_s16(vzip1q_s16(
+                            vreinterpretq_s16_s8(z01_lo),
+                            vreinterpretq_s16_s8(z23_lo),
+                        ));
+                        let u1 = vreinterpretq_s8_s16(vzip2q_s16(
+                            vreinterpretq_s16_s8(z01_lo),
+                            vreinterpretq_s16_s8(z23_lo),
+                        ));
+                        let u2 = vreinterpretq_s8_s16(vzip1q_s16(
+                            vreinterpretq_s16_s8(z01_hi),
+                            vreinterpretq_s16_s8(z23_hi),
+                        ));
+                        let u3 = vreinterpretq_s8_s16(vzip2q_s16(
+                            vreinterpretq_s16_s8(z01_hi),
+                            vreinterpretq_s16_s8(z23_hi),
+                        ));
+                        acc0 = neon_dot4_step!($kind, acc0, u0, av);
+                        acc1 = neon_dot4_step!($kind, acc1, u1, av);
+                        acc2 = neon_dot4_step!($kind, acc2, u2, av);
+                        acc3 = neon_dot4_step!($kind, acc3, u3, av);
+                    }
+                    let ap = raw_ptr.add(jj);
+                    vst1q_s32(ap, acc0);
+                    vst1q_s32(ap.add(4), acc1);
+                    vst1q_s32(ap.add(8), acc2);
+                    vst1q_s32(ap.add(12), acc3);
+                    jj += 16;
+                }
+                first_block = false;
+                t += q_blk * 4;
+            }
+
+            let dst_base = acc_buf.as_mut_ptr();
+            if first_block {
+                if !has_leading {
+                    acc_buf[..width16].fill(0);
+                }
+            } else {
+                let mut jj = 0usize;
+                while jj < width16 {
+                    let ap = raw_ptr.add(jj);
+                    let dst = dst_base.add(jj);
+                    let mut o0 = vld1q_s32(ap);
+                    let mut o1 = vld1q_s32(ap.add(4));
+                    let mut o2 = vld1q_s32(ap.add(8));
+                    let mut o3 = vld1q_s32(ap.add(12));
+                    if has_leading {
+                        o0 = vaddq_s32(o0, vld1q_s32(dst));
+                        o1 = vaddq_s32(o1, vld1q_s32(dst.add(4)));
+                        o2 = vaddq_s32(o2, vld1q_s32(dst.add(8)));
+                        o3 = vaddq_s32(o3, vld1q_s32(dst.add(12)));
+                    }
+                    vst1q_s32(dst, o0);
+                    vst1q_s32(dst.add(4), o1);
+                    vst1q_s32(dst.add(8), o2);
+                    vst1q_s32(dst.add(12), o3);
+                    jj += 16;
+                }
+            }
+
+            while t < t1 {
+                let pair = t / 2;
+                let hi = !t.is_multiple_of(2);
+                let a = xq[t] as i32;
+                let base = pair * n + col_start;
+                for jj in 0..width16 {
+                    let byte = data[base + jj];
+                    let nib = if hi { (byte >> 4) & 0x0F } else { byte & 0x0F };
+                    acc_buf[jj] += q4_from_nibble(nib) * a;
+                }
+                t += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        unsafe fn $tern_cols(
             xq: &[i8],
             act_scale: f32,
             weight: &QuantizedTensor,
@@ -195,55 +538,145 @@ macro_rules! neon_cols {
             n: usize,
         ) {
             let width = j_end - j_start;
-            let mut acc = vec![0i32; width];
-            match ternary_scale_mode(weight, n, k) {
+            let mode = ternary_scale_mode(weight, n, k);
+            let mut strip_uninit = MaybeUninit::<[i32; STRIP_W]>::uninit();
+            let strip_acc =
+                std::slice::from_raw_parts_mut(strip_uninit.as_mut_ptr() as *mut i32, STRIP_W);
+            let mut tail_acc = [0i32; 16];
+
+            match mode {
                 ScaleMode::Grouped | ScaleMode::GroupedShared => {
                     let gs = weight.config.group_size;
-                    out_chunk.fill(0.0);
-                    let mut t = 0usize;
-                    let mut first = true;
-                    while t < k {
-                        let g = t / gs;
-                        let t_end = ((g + 1) * gs).min(k);
-                        $range(xq, &weight.data, &mut acc, j_start, n, t, t_end);
-                        write_ternary_i8_scales(
-                            &acc,
-                            out_chunk,
-                            weight,
-                            j_start,
-                            n,
-                            k,
-                            act_scale,
-                            Some(g),
-                            !first,
-                        );
-                        first = false;
-                        t = t_end;
+                    let shared = matches!(mode, ScaleMode::GroupedShared);
+                    let mut jj = 0usize;
+                    while jj + 16 <= width {
+                        let w16 = ((width - jj) & !15).min(STRIP_W);
+                        let col = j_start + jj;
+                        let out_tile = &mut out_chunk[jj..jj + w16];
+                        let mut t = 0usize;
+                        let mut first = true;
+                        while t < k {
+                            let g = t / gs;
+                            let t_end = ((g + 1) * gs).min(k);
+                            $tern_strip(
+                                xq,
+                                &weight.data,
+                                &mut strip_acc[..w16],
+                                col,
+                                w16,
+                                n,
+                                t,
+                                t_end,
+                            );
+                            write_ternary_i8_scales(
+                                &strip_acc[..w16],
+                                out_tile,
+                                weight,
+                                col,
+                                n,
+                                k,
+                                act_scale,
+                                Some(g),
+                                !first,
+                            );
+                            first = false;
+                            t = t_end;
+                        }
+                        if !shared {
+                            for v in out_tile.iter_mut() {
+                                *v *= act_scale;
+                            }
+                        }
+                        jj += w16;
                     }
-                    if !matches!(ternary_scale_mode(weight, n, k), ScaleMode::GroupedShared) {
-                        for v in out_chunk.iter_mut() {
-                            *v *= act_scale;
+                    if jj < width {
+                        let rem = width - jj;
+                        let col = j_start + jj;
+                        let out_tile = &mut out_chunk[jj..width];
+                        let mut t = 0usize;
+                        let mut first = true;
+                        while t < k {
+                            let g = t / gs;
+                            let t_end = ((g + 1) * gs).min(k);
+                            super::int8::ternary_i8_dot_scalar(
+                                xq,
+                                &weight.data,
+                                &mut tail_acc[..rem],
+                                col,
+                                n,
+                                t,
+                                t_end,
+                            );
+                            write_ternary_i8_scales(
+                                &tail_acc[..rem],
+                                out_tile,
+                                weight,
+                                col,
+                                n,
+                                k,
+                                act_scale,
+                                Some(g),
+                                !first,
+                            );
+                            first = false;
+                            t = t_end;
+                        }
+                        if !shared {
+                            for v in out_tile.iter_mut() {
+                                *v *= act_scale;
+                            }
                         }
                     }
                 }
                 _ => {
-                    $range(xq, &weight.data, &mut acc, j_start, n, 0, k);
-                    write_ternary_i8_scales(
-                        &acc, out_chunk, weight, j_start, n, k, act_scale, None, false,
-                    );
+                    let mut jj = 0usize;
+                    while jj + 16 <= width {
+                        let w16 = ((width - jj) & !15).min(STRIP_W);
+                        let col = j_start + jj;
+                        $tern_strip(xq, &weight.data, &mut strip_acc[..w16], col, w16, n, 0, k);
+                        write_ternary_i8_scales(
+                            &strip_acc[..w16],
+                            &mut out_chunk[jj..jj + w16],
+                            weight,
+                            col,
+                            n,
+                            k,
+                            act_scale,
+                            None,
+                            false,
+                        );
+                        jj += w16;
+                    }
+                    if jj < width {
+                        let rem = width - jj;
+                        let col = j_start + jj;
+                        super::int8::ternary_i8_dot_scalar(
+                            xq,
+                            &weight.data,
+                            &mut tail_acc[..rem],
+                            col,
+                            n,
+                            0,
+                            k,
+                        );
+                        write_ternary_i8_scales(
+                            &tail_acc[..rem],
+                            &mut out_chunk[jj..width],
+                            weight,
+                            col,
+                            n,
+                            k,
+                            act_scale,
+                            None,
+                            false,
+                        );
+                    }
                 }
             }
         }
-    };
-}
 
-neon_cols!(ternary_i8_cols_neon, ternary_i8_range_neon, "neon");
-neon_cols!(ternary_i8_cols_dotprod, ternary_i8_range_dotprod, "dotprod");
-
-macro_rules! q4_cols {
-    ($name:ident, $range:ident, $feat:literal) => {
         #[target_feature(enable = $feat)]
-        unsafe fn $name(
+        unsafe fn $q4_cols(
             xq: &[i8],
             act_scale: f32,
             weight: &QuantizedTensor,
@@ -256,364 +689,110 @@ macro_rules! q4_cols {
             let gs = weight.config.group_size;
             let num_groups = if gs > 0 { k.div_ceil(gs) } else { 1 };
             let width = j_end - j_start;
-            let mut acc = vec![0i32; width];
-            out_chunk.fill(0.0);
-            for g in 0..num_groups {
-                let t0 = if gs > 0 { g * gs } else { 0 };
-                let t1 = if gs > 0 { (t0 + gs).min(k) } else { k };
-                $range(xq, &weight.data, &mut acc, j_start, n, t0, t1);
-                write_q4_i8_scales(
-                    &acc,
-                    out_chunk,
-                    weight,
-                    j_start,
-                    num_groups,
-                    g,
-                    act_scale,
-                    g > 0,
-                );
+            let mut strip_uninit = MaybeUninit::<[i32; STRIP_W]>::uninit();
+            let strip_acc =
+                std::slice::from_raw_parts_mut(strip_uninit.as_mut_ptr() as *mut i32, STRIP_W);
+            let mut tail_acc = [0i32; 16];
+
+            let mut jj = 0usize;
+            while jj + 16 <= width {
+                let w16 = ((width - jj) & !15).min(STRIP_W);
+                let col = j_start + jj;
+                let out_tile = &mut out_chunk[jj..jj + w16];
+                for g in 0..num_groups {
+                    let t0 = if gs > 0 { g * gs } else { 0 };
+                    let t1 = if gs > 0 { (t0 + gs).min(k) } else { k };
+                    $q4_strip(xq, &weight.data, &mut strip_acc[..w16], col, w16, n, t0, t1);
+                    write_q4_i8_scales(
+                        &strip_acc[..w16],
+                        out_tile,
+                        weight,
+                        col,
+                        num_groups,
+                        g,
+                        act_scale,
+                        g > 0,
+                    );
+                }
+                jj += w16;
+            }
+            if jj < width {
+                let rem = width - jj;
+                let col = j_start + jj;
+                let out_tile = &mut out_chunk[jj..width];
+                for g in 0..num_groups {
+                    let t0 = if gs > 0 { g * gs } else { 0 };
+                    let t1 = if gs > 0 { (t0 + gs).min(k) } else { k };
+                    super::int8::q4_i8_dot_scalar(
+                        xq,
+                        &weight.data,
+                        &mut tail_acc[..rem],
+                        col,
+                        n,
+                        t0,
+                        t1,
+                    );
+                    write_q4_i8_scales(
+                        &tail_acc[..rem],
+                        out_tile,
+                        weight,
+                        col,
+                        num_groups,
+                        g,
+                        act_scale,
+                        g > 0,
+                    );
+                }
             }
         }
     };
 }
 
-q4_cols!(q4_i8_cols_neon, q4_i8_range_neon, "neon");
-q4_cols!(q4_i8_cols_dotprod, q4_i8_range_dotprod, "dotprod");
+define_neon_int8_impl!(
+    baseline,
+    "neon",
+    ternary_i8_cols_neon,
+    q4_i8_cols_neon,
+    ternary_i8_strip_neon,
+    q4_i8_strip_neon
+);
+define_neon_int8_impl!(
+    dotprod,
+    "neon,dotprod",
+    ternary_i8_cols_dotprod,
+    q4_i8_cols_dotprod,
+    ternary_i8_strip_dotprod,
+    q4_i8_strip_dotprod
+);
 
 #[target_feature(enable = "neon")]
 unsafe fn tern_lut() -> uint8x16_t {
-    vld1q_u8(
-        [
-            0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00,
-        ]
-        .as_ptr(),
-    )
+    // Signed {-1, +1, 0, 0} as u8 bits: 00→-1 (0xFF), 01→+1, 10→0, 11→0.
+    let tbl: [u8; 16] = [0xFF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    vld1q_u8(tbl.as_ptr())
 }
 
 #[target_feature(enable = "neon")]
 unsafe fn q4_lut() -> uint8x16_t {
-    vld1q_u8(
-        [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0xff, 0xfe, 0xfd, 0xfc, 0xfb,
-            0xfa, 0xf9,
-        ]
-        .as_ptr(),
-    )
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn unpack_ternary(bytes: uint8x16_t, pos: u32, lut: uint8x16_t) -> int8x16_t {
-    let shifted = match pos {
-        0 => bytes,
-        1 => vshrq_n_u8::<2>(bytes),
-        2 => vshrq_n_u8::<4>(bytes),
-        _ => vshrq_n_u8::<6>(bytes),
-    };
-    let idx = vandq_u8(shifted, vdupq_n_u8(0x03));
-    vreinterpretq_s8_u8(vqtbl1q_u8(lut, idx))
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn unpack_q4(bytes: uint8x16_t, hi: bool, lut: uint8x16_t) -> int8x16_t {
-    let idx = if hi {
-        vandq_u8(vshrq_n_u8::<4>(bytes), vdupq_n_u8(0x0F))
-    } else {
-        vandq_u8(bytes, vdupq_n_u8(0x0F))
-    };
-    vreinterpretq_s8_u8(vqtbl1q_u8(lut, idx))
-}
-
-/// Interleave 4 columns of 4 weights into one `int8x16` for `sdot` / mull.
-#[target_feature(enable = "neon")]
-unsafe fn interleave_4x4(w0: int8x8_t, w1: int8x8_t, w2: int8x8_t, w3: int8x8_t) -> int8x16_t {
-    // w*[c] for c in 0..4 → [w0c0, w1c0, w2c0, w3c0, w0c1, ...]
-    let z01 = vzip_s8(w0, w1); // w0c0, w1c0, w0c1, w1c1, ...
-    let z23 = vzip_s8(w2, w3);
-    let lo = vzip_s16(vreinterpret_s16_s8(z01.0), vreinterpret_s16_s8(z23.0));
-    vcombine_s8(vreinterpret_s8_s16(lo.0), vreinterpret_s8_s16(lo.1))
+    let tbl: [u8; 16] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 0, 0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9,
+    ];
+    vld1q_u8(tbl.as_ptr())
 }
 
 #[target_feature(enable = "neon")]
 unsafe fn broadcast_i8x4(a0: i8, a1: i8, a2: i8, a3: i8) -> int8x16_t {
-    let bytes = [
-        a0, a1, a2, a3, a0, a1, a2, a3, a0, a1, a2, a3, a0, a1, a2, a3,
-    ];
-    vld1q_s8(bytes.as_ptr())
+    let packed = i32::from_le_bytes([a0 as u8, a1 as u8, a2 as u8, a3 as u8]);
+    vreinterpretq_s8_s32(vdupq_n_s32(packed))
 }
 
 #[target_feature(enable = "neon")]
 unsafe fn dot4_baseline(acc: int32x4_t, w: int8x16_t, a: int8x16_t) -> int32x4_t {
     let prod = vmull_s8(vget_low_s8(w), vget_low_s8(a));
-    let prod_hi = vmull_s8(vget_high_s8(w), vget_high_s8(a));
-    // Each 4 adjacent i16 products belong to one column; pairwise-add to i32.
+    let prod_hi = vmull_high_s8(w, a);
     let p0 = vpaddlq_s16(prod);
     let p1 = vpaddlq_s16(prod_hi);
-    // p0 lanes: col0 (k0+k1), col0 (k2+k3), col1 ...
     let s0 = vpadd_s32(vget_low_s32(p0), vget_high_s32(p0));
     let s1 = vpadd_s32(vget_low_s32(p1), vget_high_s32(p1));
     vaddq_s32(acc, vcombine_s32(s0, s1))
 }
-
-#[target_feature(enable = "neon")]
-unsafe fn ternary_quad_4(
-    row: *const u8,
-    acc: *mut i32,
-    a0: i8,
-    a1: i8,
-    a2: i8,
-    a3: i8,
-    dotprod: bool,
-) {
-    // Load 4 packed bytes.
-    let packed = [
-        *row,
-        *row.add(1),
-        *row.add(2),
-        *row.add(3),
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    let b = vld1q_u8(packed.as_ptr());
-    let lut = tern_lut();
-    let w0 = unpack_ternary(b, 0, lut);
-    let w1 = unpack_ternary(b, 1, lut);
-    let w2 = unpack_ternary(b, 2, lut);
-    let w3 = unpack_ternary(b, 3, lut);
-    let w = interleave_4x4(
-        vget_low_s8(w0),
-        vget_low_s8(w1),
-        vget_low_s8(w2),
-        vget_low_s8(w3),
-    );
-    let a = broadcast_i8x4(a0, a1, a2, a3);
-    let prev = vld1q_s32(acc);
-    let next = if dotprod {
-        ternary_sdot(prev, w, a)
-    } else {
-        dot4_baseline(prev, w, a)
-    };
-    vst1q_s32(acc, next);
-}
-
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn ternary_sdot(acc: int32x4_t, w: int8x16_t, a: int8x16_t) -> int32x4_t {
-    vdotq_s32(acc, w, a)
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn q4_quad_4(
-    row0: *const u8,
-    row1: *const u8,
-    acc: *mut i32,
-    a0: i8,
-    a1: i8,
-    a2: i8,
-    a3: i8,
-    dotprod: bool,
-) {
-    let p0 = [
-        *row0,
-        *row0.add(1),
-        *row0.add(2),
-        *row0.add(3),
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    let p1 = [
-        *row1,
-        *row1.add(1),
-        *row1.add(2),
-        *row1.add(3),
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    let b0 = vld1q_u8(p0.as_ptr());
-    let b1 = vld1q_u8(p1.as_ptr());
-    let lut = q4_lut();
-    let w0 = unpack_q4(b0, false, lut);
-    let w1 = unpack_q4(b0, true, lut);
-    let w2 = unpack_q4(b1, false, lut);
-    let w3 = unpack_q4(b1, true, lut);
-    let w = interleave_4x4(
-        vget_low_s8(w0),
-        vget_low_s8(w1),
-        vget_low_s8(w2),
-        vget_low_s8(w3),
-    );
-    let a = broadcast_i8x4(a0, a1, a2, a3);
-    let prev = vld1q_s32(acc);
-    let next = if dotprod {
-        ternary_sdot(prev, w, a)
-    } else {
-        dot4_baseline(prev, w, a)
-    };
-    vst1q_s32(acc, next);
-}
-
-macro_rules! ternary_range {
-    ($name:ident, $feat:literal, $dotprod:expr) => {
-        #[target_feature(enable = $feat)]
-        unsafe fn $name(
-            xq: &[i8],
-            data: &[u8],
-            acc: &mut [i32],
-            j_start: usize,
-            n: usize,
-            t0: usize,
-            t1: usize,
-        ) {
-            acc.fill(0);
-            let width = acc.len();
-            let mut t = t0;
-            while t < t1 && !t.is_multiple_of(4) {
-                let q = t / 4;
-                let pos = t % 4;
-                let a = xq[t] as i32;
-                for (jj, slot) in acc.iter_mut().enumerate() {
-                    let byte = data[q * n + j_start + jj];
-                    *slot += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
-                }
-                t += 1;
-            }
-            while t + 4 <= t1 {
-                let a0 = xq[t];
-                let a1 = xq[t + 1];
-                let a2 = xq[t + 2];
-                let a3 = xq[t + 3];
-                let row = data.as_ptr().add((t / 4) * n + j_start);
-                let mut jj = 0usize;
-                while jj + 4 <= width {
-                    ternary_quad_4(
-                        row.add(jj),
-                        acc.as_mut_ptr().add(jj),
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        $dotprod,
-                    );
-                    jj += 4;
-                }
-                while jj < width {
-                    let byte = *row.add(jj);
-                    acc[jj] += tern_from_2bit(byte & 0b11) * a0 as i32
-                        + tern_from_2bit((byte >> 2) & 0b11) * a1 as i32
-                        + tern_from_2bit((byte >> 4) & 0b11) * a2 as i32
-                        + tern_from_2bit((byte >> 6) & 0b11) * a3 as i32;
-                    jj += 1;
-                }
-                t += 4;
-            }
-            while t < t1 {
-                let q = t / 4;
-                let pos = t % 4;
-                let a = xq[t] as i32;
-                for (jj, slot) in acc.iter_mut().enumerate() {
-                    let byte = data[q * n + j_start + jj];
-                    *slot += tern_from_2bit((byte >> (2 * pos)) & 0b11) * a;
-                }
-                t += 1;
-            }
-        }
-    };
-}
-
-ternary_range!(ternary_i8_range_neon, "neon", false);
-ternary_range!(ternary_i8_range_dotprod, "dotprod", true);
-
-macro_rules! q4_range {
-    ($name:ident, $feat:literal, $dotprod:expr) => {
-        #[target_feature(enable = $feat)]
-        unsafe fn $name(
-            xq: &[i8],
-            data: &[u8],
-            acc: &mut [i32],
-            j_start: usize,
-            n: usize,
-            t0: usize,
-            t1: usize,
-        ) {
-            acc.fill(0);
-            let width = acc.len();
-            let mut t = t0;
-            while t < t1 {
-                if t + 4 <= t1 && t.is_multiple_of(4) {
-                    let a0 = xq[t];
-                    let a1 = xq[t + 1];
-                    let a2 = xq[t + 2];
-                    let a3 = xq[t + 3];
-                    let row0 = data.as_ptr().add((t / 2) * n + j_start);
-                    let row1 = data.as_ptr().add((t / 2 + 1) * n + j_start);
-                    let mut jj = 0usize;
-                    while jj + 4 <= width {
-                        q4_quad_4(
-                            row0.add(jj),
-                            row1.add(jj),
-                            acc.as_mut_ptr().add(jj),
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            $dotprod,
-                        );
-                        jj += 4;
-                    }
-                    while jj < width {
-                        let b0 = *row0.add(jj);
-                        let b1 = *row1.add(jj);
-                        acc[jj] += q4_from_nibble(b0 & 0x0F) * a0 as i32
-                            + q4_from_nibble((b0 >> 4) & 0x0F) * a1 as i32
-                            + q4_from_nibble(b1 & 0x0F) * a2 as i32
-                            + q4_from_nibble((b1 >> 4) & 0x0F) * a3 as i32;
-                        jj += 1;
-                    }
-                    t += 4;
-                } else {
-                    let pair = t / 2;
-                    let hi = !t.is_multiple_of(2);
-                    let a = xq[t] as i32;
-                    for (jj, slot) in acc.iter_mut().enumerate() {
-                        let byte = data[pair * n + j_start + jj];
-                        let nibble = if hi { (byte >> 4) & 0x0F } else { byte & 0x0F };
-                        *slot += q4_from_nibble(nibble) * a;
-                    }
-                    t += 1;
-                }
-            }
-        }
-    };
-}
-
-q4_range!(q4_i8_range_neon, "neon", false);
-q4_range!(q4_i8_range_dotprod, "dotprod", true);

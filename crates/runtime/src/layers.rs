@@ -191,6 +191,112 @@ impl RmsNorm {
         }
     }
 
+    /// Normalize `rows × hidden` values from `input` into `out` without
+    /// allocating an intermediate `Tensor`.
+    pub(crate) fn forward_slice(&self, input: &[f32], out: &mut [f32], rows: usize, hidden: usize) {
+        let w_slice = self.weight.as_f32_slice();
+        let eps = self.eps;
+        match self.kind {
+            NormKind::Rms => {
+                let w_row = &w_slice[..hidden];
+                for i in 0..rows {
+                    let row = &input[i * hidden..][..hidden];
+                    let out_row = &mut out[i * hidden..][..hidden];
+                    let sum_sq = bitllm_tensor::simd::f32_dot(row, row);
+                    let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
+                    if self.one_centered {
+                        for j in 0..hidden {
+                            out_row[j] = row[j] * (1.0 + w_row[j]) * inv_rms;
+                        }
+                    } else {
+                        bitllm_tensor::simd::f32_mul_scaled(row, w_row, inv_rms, out_row);
+                    }
+                }
+            }
+            NormKind::Layer => {
+                let b_slice = self.bias.as_ref().map(|b| b.as_f32_slice());
+                for i in 0..rows {
+                    let row = &input[i * hidden..][..hidden];
+                    let out_row = &mut out[i * hidden..][..hidden];
+                    let mean = bitllm_tensor::simd::f32_sum(row) / hidden as f32;
+                    let mut var = 0.0f64;
+                    for &x in row {
+                        let d = (x - mean) as f64;
+                        var += d * d;
+                    }
+                    var /= hidden as f64;
+                    let inv_std = 1.0 / (var as f32 + eps).sqrt();
+                    for (j, &x) in row.iter().enumerate() {
+                        out_row[j] = (x - mean) * inv_std * w_slice[j];
+                        if let Some(b) = b_slice {
+                            out_row[j] += b[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Normalize `rows × hidden` values in place without allocation.
+    pub(crate) fn forward_inplace(&self, data: &mut [f32], rows: usize, hidden: usize) {
+        let w_slice = self.weight.as_f32_slice();
+        let eps = self.eps;
+        match self.kind {
+            NormKind::Rms => {
+                let w_row = &w_slice[..hidden];
+                for i in 0..rows {
+                    let row = &mut data[i * hidden..][..hidden];
+                    let sum_sq = bitllm_tensor::simd::f32_dot(row, row);
+                    let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
+                    if self.one_centered {
+                        for j in 0..hidden {
+                            row[j] = row[j] * (1.0 + w_row[j]) * inv_rms;
+                        }
+                    } else {
+                        // Use f32_mul_scaled via a small stack buffer when possible so
+                        // in-place RMSNorm is bit-identical to forward_rms.
+                        const STACK_H: usize = 8192;
+                        if hidden <= STACK_H {
+                            let mut tmp = [0.0f32; STACK_H];
+                            bitllm_tensor::simd::f32_mul_scaled(
+                                row,
+                                w_row,
+                                inv_rms,
+                                &mut tmp[..hidden],
+                            );
+                            row.copy_from_slice(&tmp[..hidden]);
+                        } else {
+                            let mut tmp = vec![0.0f32; hidden];
+                            bitllm_tensor::simd::f32_mul_scaled(row, w_row, inv_rms, &mut tmp);
+                            row.copy_from_slice(&tmp);
+                        }
+                    }
+                }
+            }
+            NormKind::Layer => {
+                let b_slice = self.bias.as_ref().map(|b| b.as_f32_slice());
+                for i in 0..rows {
+                    let row = &mut data[i * hidden..][..hidden];
+                    let mean = bitllm_tensor::simd::f32_sum(row) / hidden as f32;
+                    let mut var = 0.0f64;
+                    for &x in row.iter() {
+                        let d = (x - mean) as f64;
+                        var += d * d;
+                    }
+                    var /= hidden as f64;
+                    let inv_std = 1.0 / (var as f32 + eps).sqrt();
+                    for j in 0..hidden {
+                        let mut v = (row[j] - mean) * inv_std * w_slice[j];
+                        if let Some(b) = b_slice {
+                            v += b[j];
+                        }
+                        row[j] = v;
+                    }
+                }
+            }
+        }
+    }
+
     fn forward_rms(&self, input: &Tensor) -> Tensor {
         let n = input.num_elements();
         let hidden = input.shape().last().copied().unwrap_or(n);
