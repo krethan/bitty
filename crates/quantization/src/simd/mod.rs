@@ -20,21 +20,29 @@ mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx2_int8;
 #[cfg(target_arch = "x86_64")]
+mod avx2_lut;
+#[cfg(target_arch = "x86_64")]
 mod avx512;
 #[cfg(target_arch = "x86_64")]
 mod avx512_int8;
+#[cfg(target_arch = "x86_64")]
+mod avx512_lut;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(target_arch = "aarch64")]
 mod neon_int8;
+#[cfg(target_arch = "aarch64")]
+mod neon_lut;
 
 pub use backend::{
     auto_simd_backend, available_simd_backends, avx2_enabled, avx512_enabled, avx512_int8_use_vnni,
-    cpu_has_avx2_fma, cpu_has_avx512, cpu_has_avx512vnni, cpu_has_neon, cpu_has_neon_dotprod,
-    neon_enabled, neon_int8_use_dotprod, set_backend_override, set_force_int8_nodotprod,
-    set_force_int8_novnni, set_force_scalar, simd_backend, simd_backend_name, simd_col_align,
-    simd_kernels_enabled, with_scalar_kernels, with_simd_backend, SimdBackend,
+    avx512_lut_use_vbmi_vnni, cpu_has_avx2_fma, cpu_has_avx512, cpu_has_avx512vbmi,
+    cpu_has_avx512vnni, cpu_has_neon, cpu_has_neon_dotprod, neon_enabled, neon_int8_use_dotprod,
+    set_backend_override, set_force_int8_nodotprod, set_force_int8_novnni, set_force_scalar,
+    simd_backend, simd_backend_name, simd_col_align, simd_kernels_enabled, with_scalar_kernels,
+    with_simd_backend, SimdBackend,
 };
+pub(crate) use int8::write_ternary_i8_scales;
 pub use int8::{
     q4_i8_cols_scalar, q4_i8_gemm_scalar, ternary_i8_cols_scalar, ternary_i8_gemm_scalar, Q4_ZP,
     TERNARY_ZP,
@@ -51,7 +59,7 @@ pub(crate) fn tern_from_2bit(v: u8) -> i32 {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ScaleMode {
+pub(crate) enum ScaleMode {
     Single,
     PerNeuron,
     Grouped,
@@ -59,7 +67,7 @@ pub(super) enum ScaleMode {
 }
 
 #[inline]
-pub(super) fn ternary_scale_mode(
+pub(crate) fn ternary_scale_mode(
     weight: &crate::scheme::QuantizedTensor,
     n: usize,
     k: usize,
@@ -278,6 +286,116 @@ pub(crate) fn q4_i8_gemm(
             return true;
         }
     }
+    false
+}
+
+/// Dispatch one prepacked LUT tile (`m == 1`) to AVX-512 / AVX2 / NEON.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lut_tile_m1(
+    luts_vbmi: Option<&[u8]>,
+    luts_signed: Option<&[i8]>,
+    act_scale: f32,
+    weight: &crate::scheme::QuantizedTensor,
+    packed: &crate::lut::LutPrepacked,
+    out_tile: &mut [f32],
+    tile_idx: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_lut::lut_tile_m1(
+            luts_vbmi,
+            luts_signed,
+            act_scale,
+            weight,
+            packed,
+            out_tile,
+            tile_idx,
+        ) {
+            return true;
+        }
+        if let Some(ls) = luts_signed {
+            if avx2_lut::lut_tile_m1(ls, act_scale, weight, packed, out_tile, tile_idx) {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = luts_vbmi;
+        if let Some(ls) = luts_signed {
+            if neon_lut::lut_tile_m1(ls, act_scale, weight, packed, out_tile, tile_idx) {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = (
+        luts_vbmi,
+        luts_signed,
+        act_scale,
+        weight,
+        packed,
+        out_tile,
+        tile_idx,
+    );
+    false
+}
+
+/// Dispatch one prepacked LUT tile (`m > 1`) to AVX-512 / AVX2 / NEON.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lut_tile_multi_m(
+    luts_vbmi: Option<&[u8]>,
+    luts_signed: Option<&[i8]>,
+    act_scales: &[f32],
+    weight: &crate::scheme::QuantizedTensor,
+    packed: &crate::lut::LutPrepacked,
+    out: &mut [f32],
+    m: usize,
+    n: usize,
+    tile_idx: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_lut::lut_tile_multi_m(
+            luts_vbmi,
+            luts_signed,
+            act_scales,
+            weight,
+            packed,
+            out,
+            m,
+            n,
+            tile_idx,
+        ) {
+            return true;
+        }
+        if let Some(ls) = luts_signed {
+            if avx2_lut::lut_tile_multi_m(ls, act_scales, weight, packed, out, m, n, tile_idx) {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = luts_vbmi;
+        if let Some(ls) = luts_signed {
+            if neon_lut::lut_tile_multi_m(ls, act_scales, weight, packed, out, m, n, tile_idx) {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = (
+        luts_vbmi,
+        luts_signed,
+        act_scales,
+        weight,
+        packed,
+        out,
+        m,
+        n,
+        tile_idx,
+    );
     false
 }
 

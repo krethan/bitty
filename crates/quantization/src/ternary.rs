@@ -268,6 +268,7 @@ fn quantize_ternary_impl(
         scales,
         config,
         outliers,
+        lut_packed: None,
     }
 }
 
@@ -380,6 +381,7 @@ pub fn quantize_per_neuron_with_threshold_and_scale(
         scales,
         config: c,
         outliers,
+        lut_packed: None,
     }
 }
 
@@ -445,6 +447,7 @@ pub fn binary_quantize(tensor: &Tensor) -> QuantizedTensor {
         scales: vec![scale],
         config: QuantConfig::binary(),
         outliers: None,
+        lut_packed: None,
     }
 }
 
@@ -495,6 +498,7 @@ pub fn binary_quantize_per_neuron(tensor: &Tensor) -> QuantizedTensor {
         scales,
         config: QuantConfig::binary(),
         outliers: None,
+        lut_packed: None,
     }
 }
 
@@ -505,6 +509,8 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
     if qtensor.config.scheme == crate::scheme::QuantScheme::Q4 {
         return crate::q4::q4_dequantize(qtensor);
     }
+    let data_cow = qtensor.canonical_data();
+    let raw_bytes: &[u8] = data_cow.as_ref();
     let n = qtensor.num_elements();
     let k = if qtensor.shape.len() >= 2 {
         qtensor.shape[1]
@@ -532,7 +538,7 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
                 } else {
                     qtensor.scales[0]
                 };
-                let byte = qtensor.data[q * num_neurons + j];
+                let byte = raw_bytes[q * num_neurons + j];
                 let sign_bit = (byte >> (2 * pos)) & 1;
                 let zero_bit = (byte >> (2 * pos + 1)) & 1;
                 *slot = if zero_bit == 1 {
@@ -548,7 +554,7 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
             for (i, slot) in out_slice.iter_mut().enumerate().take(n) {
                 let q = i / 4;
                 let pos = i % 4;
-                let byte = qtensor.data[q];
+                let byte = raw_bytes[q];
                 let sign_bit = (byte >> (2 * pos)) & 1;
                 let zero_bit = (byte >> (2 * pos + 1)) & 1;
                 *slot = if zero_bit == 1 {
@@ -571,7 +577,7 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
                 let scale = ternary_group_scale(&qtensor.scales, num_groups, j, g);
                 let q = col / 4;
                 let pos = col % 4;
-                let byte = qtensor.data[q * num_neurons + j];
+                let byte = raw_bytes[q * num_neurons + j];
                 let sign_bit = (byte >> (2 * pos)) & 1;
                 let zero_bit = (byte >> (2 * pos + 1)) & 1;
                 *slot = if zero_bit == 1 {
@@ -589,7 +595,7 @@ pub fn ternary_dequantize(qtensor: &QuantizedTensor) -> Tensor {
                 let scale = ternary_group_scale(&qtensor.scales, num_groups, 0, g);
                 let q = i / 4;
                 let pos = i % 4;
-                let byte = qtensor.data[q];
+                let byte = raw_bytes[q];
                 let sign_bit = (byte >> (2 * pos)) & 1;
                 let zero_bit = (byte >> (2 * pos + 1)) & 1;
                 *slot = if zero_bit == 1 {

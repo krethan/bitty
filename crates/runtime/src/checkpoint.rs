@@ -664,10 +664,11 @@ fn write_packed<W: Write>(
     let n = q.shape[0];
     let k = q.shape[1];
     let expect = expected_packed_len(q.config.scheme, n, k)?;
-    if q.data.len() != expect {
+    let raw_data = q.canonical_data();
+    if raw_data.len() != expect {
         return Err(invalid(format!(
             "packed tensor {name} data length {} != expected {expect} for shape [{n}, {k}]",
-            q.data.len()
+            raw_data.len()
         )));
     }
 
@@ -681,9 +682,9 @@ fn write_packed<W: Write>(
     w.u8(u8::from(lin.a8))?;
     w.f32(q.config.zero_threshold)?;
     w.u8(scale_mode_code(q.config.scale_mode))?;
-    w.u64(q.data.len() as u64)?;
+    w.u64(raw_data.len() as u64)?;
     w.pad_payload()?;
-    w.write_all(&q.data)?;
+    w.write_all(&raw_data)?;
     w.u32(q.scales.len() as u32)?;
     w.pad_payload()?;
     w.f32_slice(&q.scales)?;
@@ -1082,6 +1083,7 @@ fn bitlinear_from_saved(p: SavedPacked) -> BitLinear {
         scales: p.scales.clone(),
         config: p.config,
         outliers: p.outliers,
+        lut_packed: None,
     };
     let scale = if weight_q.scales.len() == 1 {
         Tensor::from_slice(&vec![weight_q.scales[0]; n], &[n])

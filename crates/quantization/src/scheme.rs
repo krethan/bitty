@@ -270,6 +270,9 @@ pub struct QuantizedTensor {
     pub config: QuantConfig,
     #[serde(default)]
     pub outliers: Option<OutlierMap>,
+    /// Optional load-time prepacked 2-weight LUT buffer for SIMD decode/GEMM.
+    #[serde(skip)]
+    pub lut_packed: Option<crate::lut::LutPrepacked>,
 }
 
 impl QuantizedTensor {
@@ -283,7 +286,30 @@ impl QuantizedTensor {
             .as_ref()
             .map(|o| o.indices.len() * (size_of::<u32>() + size_of::<f32>()))
             .unwrap_or(0);
-        self.data.len() + outlier_bytes
+        let weight_bytes = if !self.data.is_empty() {
+            self.data.len()
+        } else {
+            self.lut_packed.as_ref().map_or(0, |p| p.nbytes())
+        };
+        weight_bytes + outlier_bytes
+    }
+
+    /// Prepack ternary weights into the cache-friendly LUT layout and release
+    /// the raw packed buffer so peak RSS does not double.
+    pub fn prepack_lut(&mut self) {
+        crate::lut::prepack_ternary_tensor(self);
+    }
+
+    /// Borrow canonical `[k/4, n]` packed bytes, reconstructing them from
+    /// [`Self::lut_packed`] if the raw buffer was released.
+    pub fn canonical_data(&self) -> std::borrow::Cow<'_, [u8]> {
+        if !self.data.is_empty() {
+            std::borrow::Cow::Borrowed(self.data.as_slice())
+        } else if let Some(ref p) = self.lut_packed {
+            std::borrow::Cow::Owned(p.unpack_to_canonical())
+        } else {
+            std::borrow::Cow::Borrowed(&[])
+        }
     }
 
     pub fn compression_ratio(&self) -> f64 {

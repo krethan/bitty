@@ -801,7 +801,31 @@ impl Model {
     /// the head. `auto` picks `int8` for large tables on quantized models and
     /// otherwise leaves the head as loaded. A packed ternary/Q4 `lm_head_q`
     /// is never replaced.
+    /// Prepack all ternary `BitLinear` weights into the host CPU's cache-friendly
+    /// LUT format and release their raw packed buffers so peak RSS does not double.
+    /// Skipped when `BITTY_TERNARY_KERNEL=int8`.
+    pub fn prepare_lut_weights(&mut self) {
+        if !bitllm_quantization::lut_kernel_enabled() {
+            return;
+        }
+        if let Some(ref mut layers) = self.bit_layers {
+            for layer in layers.iter_mut() {
+                layer.attention.q_proj.weight_q.prepack_lut();
+                layer.attention.k_proj.weight_q.prepack_lut();
+                layer.attention.v_proj.weight_q.prepack_lut();
+                layer.attention.o_proj.weight_q.prepack_lut();
+                layer.ffn_up.weight_q.prepack_lut();
+                layer.ffn_gate.weight_q.prepack_lut();
+                layer.ffn_down.weight_q.prepack_lut();
+            }
+        }
+        if let Some(ref mut head) = self.lm_head_q {
+            head.weight_q.prepack_lut();
+        }
+    }
+
     pub fn apply_lm_head_quant(&mut self, mode: LmHeadQuant) -> Result<(), String> {
+        self.prepare_lut_weights();
         if self.lm_head_q.is_some() {
             return Ok(());
         }
