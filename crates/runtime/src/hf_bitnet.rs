@@ -195,6 +195,7 @@ pub fn hf_packed_to_quantized(
         scales: vec![scale],
         config: native_bitnet_quant_config(0),
         outliers: None,
+        lut_packed: None,
     })
 }
 

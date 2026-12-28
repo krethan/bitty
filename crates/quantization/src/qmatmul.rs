@@ -311,6 +311,22 @@ pub fn fused_ternary_matmul(
     k: usize,
     n: usize,
 ) {
+    if crate::lut::lut_kernel_enabled()
+        && weight.lut_packed.is_some()
+        && crate::act_quant_mode() != crate::ActQuantMode::Fp32
+    {
+        crate::lut::lut_matmul(input, weight, out, m, k, n);
+        return;
+    }
+    if weight.data.is_empty() {
+        if let Some(ref packed) = weight.lut_packed {
+            let mut tmp = weight.clone();
+            tmp.data = crate::storage::ByteStorage::from_vec(packed.unpack_to_canonical());
+            tmp.lut_packed = None;
+            fused_ternary_matmul(input, &tmp, out, m, k, n);
+            return;
+        }
+    }
     if simd::simd_kernels_enabled() {
         if m > 1 && simd::ternary_f32_gemm(input, weight, out, m, k, n) {
             apply_outlier_correction(out, input, weight, m, k, n, None, None);
@@ -967,6 +983,19 @@ pub fn fused_ternary_int8_matmul(
     k: usize,
     n: usize,
 ) {
+    if crate::lut::lut_kernel_enabled() && weight.lut_packed.is_some() {
+        crate::lut::lut_matmul(input, weight, out, m, k, n);
+        return;
+    }
+    if weight.data.is_empty() {
+        if let Some(ref packed) = weight.lut_packed {
+            let mut tmp = weight.clone();
+            tmp.data = crate::storage::ByteStorage::from_vec(packed.unpack_to_canonical());
+            tmp.lut_packed = None;
+            fused_ternary_int8_matmul(input, &tmp, out, m, k, n);
+            return;
+        }
+    }
     if simd::simd_kernels_enabled() {
         fused_ternary_int8_matmul_simd(input, weight, out, m, k, n);
         return;
@@ -1123,6 +1152,13 @@ pub fn fused_ternary_int8_matmul_multi(
     if projections.is_empty() {
         return;
     }
+    if crate::lut::lut_kernel_enabled() && projections.iter().all(|(w, _)| w.lut_packed.is_some()) {
+        crate::lut::lut_matmul_multi(input, projections, m, k);
+        return;
+    }
+    if projections.is_empty() {
+        return;
+    }
     if projections.len() == 1 {
         let n = projections[0].0.shape[0];
         fused_ternary_int8_matmul(input, projections[0].0, projections[0].1, m, k, n);
@@ -1183,6 +1219,16 @@ pub fn fused_ternary_matmul_multi(
     m: usize,
     k: usize,
 ) {
+    if projections.is_empty() {
+        return;
+    }
+    if crate::lut::lut_kernel_enabled()
+        && crate::act_quant_mode() != crate::ActQuantMode::Fp32
+        && projections.iter().all(|(w, _)| w.lut_packed.is_some())
+    {
+        crate::lut::lut_matmul_multi(input, projections, m, k);
+        return;
+    }
     if projections.is_empty() {
         return;
     }
@@ -1764,6 +1810,7 @@ pub fn quantize_binary(weight: &QuantizedTensor) -> QuantizedTensor {
         scales: weight.scales.clone(),
         config: QuantConfig::binary(),
         outliers: None,
+        lut_packed: None,
     }
 }
 

@@ -122,7 +122,25 @@ pub fn cpu_has_avx512() -> bool {
 }
 
 /// True when this CPU can run AVX-512 VNNI INT8 dots.
+/// True when this CPU can run AVX-512 VBMI (`vpermb`) + VNNI (`vpdpbusd`) LUT dots.
 #[inline]
+pub fn cpu_has_avx512vbmi() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        cpu_has_avx512vnni() && is_x86_feature_detected!("avx512vbmi")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// True when AVX-512 LUT kernels should use VBMI+VNNI (`vpermb` + `vpdpbusd`).
+#[inline]
+pub fn avx512_lut_use_vbmi_vnni() -> bool {
+    avx512_int8_use_vnni() && cpu_has_avx512vbmi()
+}
+
 pub fn cpu_has_avx512vnni() -> bool {
     #[cfg(target_arch = "x86_64")]
     {

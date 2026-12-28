@@ -1,4 +1,5 @@
 pub mod act_quant;
+pub mod lut;
 pub mod q4;
 pub mod qmatmul;
 pub mod scheme;
@@ -10,6 +11,10 @@ pub use act_quant::{
     act_quant_mode, act_quant_name, auto_int8_max_m, quantize_activations, set_act_quant_mode,
     use_int8_activations, use_int8_activations_for, with_act_quant_mode, ActQuantGranularity,
     ActQuantMode, QuantizedActs, AUTO_INT8_MAX_M,
+};
+pub use lut::{
+    lut_kernel_enabled, prepack_ternary_tensor, set_ternary_kernel_mode, ternary_kernel_mode,
+    with_ternary_kernel_mode, LutLayout, LutPrepacked, TernaryKernelMode,
 };
 pub use q4::{q4_dequantize, q4_encode, quantize_q4_grouped, quantize_q4_grouped_with_threshold};
 pub use qmatmul::{

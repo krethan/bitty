@@ -107,6 +107,7 @@ pub fn quantize_q4_grouped_with_threshold(
         scales,
         config,
         outliers: None,
+        lut_packed: None,
     }
 }
 

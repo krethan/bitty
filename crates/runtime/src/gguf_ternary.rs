@@ -309,6 +309,7 @@ pub fn tq_to_quantized(
         scales,
         config: tq_quant_config(),
         outliers: None,
+        lut_packed: None,
     })
 }
 
@@ -323,6 +324,7 @@ pub fn i2s_to_quantized(raw: &[u8], n: usize, k: usize) -> Result<QuantizedTenso
         scales: vec![scale],
         config: native_bitnet_quant_config(0),
         outliers: None,
+        lut_packed: None,
     })
 }
 
