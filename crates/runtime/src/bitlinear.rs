@@ -141,7 +141,7 @@ impl BitLinear {
                 fused_binary_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
             }
             QuantScheme::Q4 => {
-                if bitllm_quantization::use_int8_activations(self.a8) {
+                if bitllm_quantization::use_int8_activations_for(self.a8, m) {
                     fused_q4_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
                     if let Some(ref bias) = self.bias {
                         add_bias_1d(&mut result, bias);
@@ -152,7 +152,7 @@ impl BitLinear {
                 }
             }
             QuantScheme::Ternary => {
-                if bitllm_quantization::use_int8_activations(self.a8) {
+                if bitllm_quantization::use_int8_activations_for(self.a8, m) {
                     fused_ternary_int8_matmul(input_slice, &self.weight_q, out_slice, m, k, n);
                     if let Some(ref bias) = self.bias {
                         add_bias_1d(&mut result, bias);

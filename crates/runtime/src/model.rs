@@ -553,19 +553,68 @@ impl Model {
         self.is_quantized()
     }
 
-    /// Tie word embeddings: copy the embedding weight to lm_head.
-    /// Used by models like LLaMA-2 (7B), Gemma, and T5 where the embedding
-    /// and output projection share weights.
+    /// Tie word embeddings: share the embedding table with `lm_head`.
+    /// Used by models like LLaMA-2 (7B), Gemma, BitNet, and T5 where the
+    /// embedding and output projection share weights.
     ///
-    /// Compressed F16/Q8 tables are shared (`Arc`) rather than expanded.
+    /// Compressed F16/Q8 tables are shared (`Arc`). FP32 tables are also
+    /// shared: `lm_head.weight` is left empty and [`Self::head_logits`] reads
+    /// the embedding matrix, avoiding a second `[vocab, hidden]` copy.
     pub fn tie_embeddings(&mut self) {
         if let Some(ref table) = self.embedding.compressed {
             self.lm_head_c = Some(table.clone());
             self.lm_head.weight = empty_fp32_weight();
         } else {
             self.lm_head_c = None;
-            self.lm_head.weight = self.embedding.weight.clone();
+            self.lm_head.weight = empty_fp32_weight();
         }
+    }
+
+    /// FP32 `lm_head` table, falling back to tied embeddings when the head
+    /// weight was left empty by [`Self::tie_embeddings`].
+    pub fn fp32_lm_head_weight(&self) -> &Tensor {
+        if self.lm_head.weight.num_elements() == 0
+            && self.embedding.compressed.is_none()
+            && self.embedding.weight.num_elements() > 0
+        {
+            &self.embedding.weight
+        } else {
+            &self.lm_head.weight
+        }
+    }
+
+    /// FP32 bytes of the embedding / tied `lm_head` tables currently resident.
+    pub fn embed_lm_head_nbytes(&self) -> usize {
+        let embed = self.embedding.nbytes();
+        let head = if let Some(ref table) = self.lm_head_c {
+            let tied = self
+                .embedding
+                .compressed
+                .as_ref()
+                .is_some_and(|e| std::sync::Arc::ptr_eq(e, table));
+            if tied {
+                0
+            } else {
+                table.nbytes()
+            }
+        } else if self.lm_head.weight.num_elements() == 0 {
+            0
+        } else {
+            self.lm_head.weight.nbytes()
+        };
+        embed + head
+    }
+
+    /// Compress large FP32 embedding / `lm_head` tables to F16. Tables smaller
+    /// than `min_fp32_bytes` stay FP32 so tiny checkpoints keep exact weights.
+    pub fn compact_large_embeddings(&mut self, min_fp32_bytes: usize) -> Result<(), String> {
+        if self.embedding.compressed.is_some() {
+            return Ok(());
+        }
+        if self.embedding.nbytes() < min_fp32_bytes {
+            return Ok(());
+        }
+        self.compress_embed_lm_head(EmbedDType::F16, EmbedDType::F16)
     }
 
     /// Compress token embeddings and `lm_head` to F16 or Q8, dropping the
@@ -596,9 +645,7 @@ impl Model {
         }
 
         if tied {
-            if embed_dtype != EmbedDType::Fp32 {
-                self.tie_embeddings();
-            }
+            self.tie_embeddings();
             return Ok(());
         }
 
@@ -734,6 +781,9 @@ impl Model {
             head.forward(normed)
         } else if let Some(ref table) = self.lm_head_c {
             compressed_lm_head_tensor(normed, table, self.lm_head.bias.as_ref())
+        } else if self.lm_head.weight.num_elements() == 0 {
+            self.lm_head
+                .forward_with_weight(normed, self.fp32_lm_head_weight())
         } else {
             self.lm_head.forward_gpu(normed, gpu)
         }
@@ -1803,9 +1853,9 @@ mod tests {
         // Tie embeddings
         model.tie_embeddings();
 
-        // Verify lm_head weight matches embedding weight
-        assert_eq!(model.lm_head.weight.shape(), model.embedding.weight.shape());
-        let lm_data = model.lm_head.weight.as_f32_slice();
+        // Tied FP32 heads share the embedding table instead of cloning it.
+        assert_eq!(model.lm_head.weight.num_elements(), 0);
+        let lm_data = model.fp32_lm_head_weight().as_f32_slice();
         let emb_data = model.embedding.weight.as_f32_slice();
         assert_eq!(lm_data, emb_data);
 

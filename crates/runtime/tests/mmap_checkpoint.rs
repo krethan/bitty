@@ -221,7 +221,7 @@ fn mmap_vs_eager(
     }
     if tied && embed == EmbedDType::Fp32 {
         assert_eq!(
-            mapped.lm_head.weight.as_f32_slice(),
+            mapped.fp32_lm_head_weight().as_f32_slice(),
             mapped.embedding.weight.as_f32_slice()
         );
     }

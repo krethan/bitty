@@ -85,11 +85,10 @@ pub struct ModelSourceArgs {
     #[arg(long)]
     pub kv_q8: bool,
 
-    /// Token embedding storage in a packed checkpoint: `fp32` (default),
-    /// `f16`, or `q8`. Applied after `--quantize` or when rewriting a packed
-    /// `--model`. Packed `serve`/`generate` loads use the dtype stored in the
-    /// file and ignore this flag.
-    #[arg(long, default_value = "fp32")]
+    /// Token embedding storage: `auto` (default: F16 when the FP32 table is
+    /// at least 32 MiB), `fp32`, `f16`, or `q8`. Applied after `--quantize`,
+    /// native BitNet/GGUF load, or when rewriting a packed `--model`.
+    #[arg(long, default_value = "auto")]
     pub embed_dtype: String,
 
     /// Untied `lm_head` storage: `fp32`, `f16`, or `q8`. Defaults to
@@ -101,6 +100,11 @@ pub struct ModelSourceArgs {
     /// memory-mapping them. Packed `serve`/`generate` loads mmap by default.
     #[arg(long)]
     pub no_mmap: bool,
+
+    /// Activation kernel path: `auto` (hybrid INT8 decode / FP32 prefill),
+    /// `int8`, or `fp32`. Overrides `BITTY_ACT_QUANT`.
+    #[arg(long)]
+    pub act_quant: Option<String>,
 }
 
 impl ModelSourceArgs {
@@ -129,6 +133,20 @@ impl ModelSourceArgs {
             device,
         }
     }
+}
+
+/// Apply `--act-quant` / `BITTY_ACT_QUANT` before the first kernel dispatch.
+pub fn apply_act_quant(mode: Option<&str>) -> anyhow::Result<()> {
+    let raw = mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("BITTY_ACT_QUANT").ok());
+    if let Some(raw) = raw {
+        let parsed = bitllm_runtime::ActQuantMode::parse(&raw).map_err(|e| anyhow::anyhow!(e))?;
+        bitllm_runtime::set_act_quant_mode(parsed);
+    }
+    Ok(())
 }
 
 /// Speculative decoding flags shared by `generate` and `serve`.
@@ -367,7 +385,7 @@ pub enum Commands {
         quant_group_size: Option<usize>,
 
         /// Token embedding dtype written into the packed checkpoint.
-        #[arg(long, default_value = "fp32")]
+        #[arg(long, default_value = "auto")]
         embed_dtype: String,
 
         /// Untied `lm_head` dtype. Defaults to `--embed-dtype`.
@@ -447,6 +465,10 @@ pub enum Commands {
         /// Markdown table report.
         #[arg(long)]
         markdown: bool,
+
+        /// Activation kernel path: `auto` (hybrid), `int8`, or `fp32`.
+        #[arg(long)]
+        act_quant: Option<String>,
     },
 }
 
@@ -469,6 +491,7 @@ pub async fn run() -> anyhow::Result<()> {
             speculative,
         } => {
             let device = resolve_device(gpu);
+            apply_act_quant(source.act_quant.as_deref())?;
             let opts = source.to_load_options(device);
             let loaded = load_model(&opts)?;
             let architecture = loaded.model.config.architecture.clone();
@@ -546,6 +569,7 @@ pub async fn run() -> anyhow::Result<()> {
                 source.quantize.is_some() || already_packed || source.model.is_some() || source.gguf.is_some() || source.safetensors.is_some(),
                 "quantize/convert requires --quantize ternary|q4|binary, an already packed --model, or a BitNet/GGUF ternary checkpoint"
             );
+            apply_act_quant(source.act_quant.as_deref())?;
             let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
             let mut loaded = load_model(&opts)?;
             anyhow::ensure!(
@@ -642,6 +666,7 @@ pub async fn run() -> anyhow::Result<()> {
                     embed_dtype,
                     lm_head_dtype,
                     no_mmap: false,
+                    act_quant: None,
                 };
                 let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
                 let mut loaded = load_model(&opts)?;
@@ -694,6 +719,7 @@ pub async fn run() -> anyhow::Result<()> {
             prefix_cache_mb,
             speculative,
         } => {
+            apply_act_quant(source.act_quant.as_deref())?;
             let opts = source.to_load_options(bitllm_tensor::Device::Cpu);
             let loaded = load_model(&opts)?;
             let mut model = loaded.model;
@@ -811,6 +837,7 @@ pub async fn run() -> anyhow::Result<()> {
             threads,
             json,
             markdown,
+            act_quant,
         } => {
             run_bench(&BenchOptions {
                 model,
@@ -827,6 +854,7 @@ pub async fn run() -> anyhow::Result<()> {
                 threads,
                 json,
                 markdown,
+                act_quant,
             })?;
         }
     }

@@ -26,6 +26,7 @@ pub struct BenchOptions {
     pub threads: Option<usize>,
     pub json: bool,
     pub markdown: bool,
+    pub act_quant: Option<String>,
 }
 
 impl Default for BenchOptions {
@@ -45,6 +46,7 @@ impl Default for BenchOptions {
             threads: None,
             json: false,
             markdown: false,
+            act_quant: None,
         }
     }
 }
@@ -107,6 +109,7 @@ pub fn run_bench(opts: &BenchOptions) -> anyhow::Result<BenchReport> {
             .num_threads(n)
             .build_global();
     }
+    crate::cli::apply_act_quant(opts.act_quant.as_deref())?;
 
     let report = measure(opts)?;
     if opts.json {

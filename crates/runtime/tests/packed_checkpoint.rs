@@ -190,7 +190,7 @@ fn round_trip(config: ModelConfig, quant: &QuantConfig, label: &str, tied: bool)
     );
     if tied {
         assert_eq!(
-            loaded.lm_head.weight.as_f32_slice(),
+            loaded.fp32_lm_head_weight().as_f32_slice(),
             loaded.embedding.weight.as_f32_slice()
         );
     }

@@ -277,43 +277,47 @@ fn q4_kv_decode_matches_prefill_phi_gelu() {
 
 #[test]
 fn bitnet_ternary_a8_decode_is_finite_and_stable() {
-    let mut model = quantized_model(
-        llama_cfg(),
-        &QuantConfig::ternary_bitnet_grouped(8).with_a8(true),
-    );
-    model.clear_cache();
-    let full = model.forward(TOKENS);
-    assert!(full.as_f32_slice().iter().all(|v| v.is_finite()));
+    bitllm_runtime::with_act_quant_mode(bitllm_runtime::ActQuantMode::Int8, || {
+        let mut model = quantized_model(
+            llama_cfg(),
+            &QuantConfig::ternary_bitnet_grouped(8).with_a8(true),
+        );
+        model.clear_cache();
+        let full = model.forward(TOKENS);
+        assert!(full.as_f32_slice().iter().all(|v| v.is_finite()));
 
-    model.clear_cache();
-    let mut last = Vec::new();
-    for i in 0..TOKENS.len() {
-        last = last_row(&model.forward(&TOKENS[i..i + 1]));
-        assert!(last.iter().all(|v| v.is_finite()));
-    }
-    // A8 is per-row, so decode and prefill should still agree closely.
-    let diff = max_abs_diff(&last, &last_row(&full));
-    assert!(
-        diff < 5e-3,
-        "BitNet A8 decode diverged from prefill (max abs diff {diff})"
-    );
+        model.clear_cache();
+        let mut last = Vec::new();
+        for i in 0..TOKENS.len() {
+            last = last_row(&model.forward(&TOKENS[i..i + 1]));
+            assert!(last.iter().all(|v| v.is_finite()));
+        }
+        // A8 is per-row, so decode and prefill should still agree closely.
+        let diff = max_abs_diff(&last, &last_row(&full));
+        assert!(
+            diff < 5e-3,
+            "BitNet A8 decode diverged from prefill (max abs diff {diff})"
+        );
+    });
 }
 
 #[test]
 fn q4_a8_decode_is_finite_and_stable() {
-    let mut model = quantized_model(llama_cfg(), &QuantConfig::q4_grouped(8).with_a8(true));
-    model.clear_cache();
-    let full = model.forward(TOKENS);
-    model.clear_cache();
-    let mut last = Vec::new();
-    for i in 0..TOKENS.len() {
-        last = last_row(&model.forward(&TOKENS[i..i + 1]));
-    }
-    let diff = max_abs_diff(&last, &last_row(&full));
-    assert!(
-        diff < 5e-3,
-        "Q4 A8 decode diverged from prefill (max abs diff {diff})"
-    );
+    bitllm_runtime::with_act_quant_mode(bitllm_runtime::ActQuantMode::Int8, || {
+        let mut model = quantized_model(llama_cfg(), &QuantConfig::q4_grouped(8).with_a8(true));
+        model.clear_cache();
+        let full = model.forward(TOKENS);
+        model.clear_cache();
+        let mut last = Vec::new();
+        for i in 0..TOKENS.len() {
+            last = last_row(&model.forward(&TOKENS[i..i + 1]));
+        }
+        let diff = max_abs_diff(&last, &last_row(&full));
+        assert!(
+            diff < 5e-3,
+            "Q4 A8 decode diverged from prefill (max abs diff {diff})"
+        );
+    });
 }
 
 #[test]

@@ -94,6 +94,57 @@ struct Q8Layer {
     v_scale: Vec<f32>,
 }
 
+fn copy_fp32_kv(
+    src: &[f32],
+    dst: &mut [f32],
+    batch: usize,
+    heads: usize,
+    old_seq: usize,
+    new_seq: usize,
+    head_dim: usize,
+) {
+    for slot in 0..batch {
+        for head in 0..heads {
+            for pos in 0..old_seq {
+                let src_base = ((slot * heads + head) * old_seq + pos) * head_dim;
+                let dst_base = ((slot * heads + head) * new_seq + pos) * head_dim;
+                dst[dst_base..dst_base + head_dim]
+                    .copy_from_slice(&src[src_base..src_base + head_dim]);
+            }
+        }
+    }
+}
+
+struct KvCopyDims {
+    batch: usize,
+    heads: usize,
+    old_seq: usize,
+    new_seq: usize,
+    head_dim: usize,
+    n_blocks: usize,
+}
+
+fn copy_q8_kv(src: &Q8Layer, dst: &mut Q8Layer, dims: KvCopyDims) {
+    for slot in 0..dims.batch {
+        for head in 0..dims.heads {
+            for pos in 0..dims.old_seq {
+                let src_kv = ((slot * dims.heads + head) * dims.old_seq + pos) * dims.head_dim;
+                let dst_kv = ((slot * dims.heads + head) * dims.new_seq + pos) * dims.head_dim;
+                dst.k[dst_kv..dst_kv + dims.head_dim]
+                    .copy_from_slice(&src.k[src_kv..src_kv + dims.head_dim]);
+                dst.v[dst_kv..dst_kv + dims.head_dim]
+                    .copy_from_slice(&src.v[src_kv..src_kv + dims.head_dim]);
+                let src_sc = ((slot * dims.heads + head) * dims.old_seq + pos) * dims.n_blocks;
+                let dst_sc = ((slot * dims.heads + head) * dims.new_seq + pos) * dims.n_blocks;
+                dst.k_scale[dst_sc..dst_sc + dims.n_blocks]
+                    .copy_from_slice(&src.k_scale[src_sc..src_sc + dims.n_blocks]);
+                dst.v_scale[dst_sc..dst_sc + dims.n_blocks]
+                    .copy_from_slice(&src.v_scale[src_sc..src_sc + dims.n_blocks]);
+            }
+        }
+    }
+}
+
 /// KV cache with a leading batch (slot) dimension.
 ///
 /// FP32 tensors are laid out as `[batch, num_kv_heads, max_seq_len, head_dim]`.
@@ -114,9 +165,17 @@ pub struct KvCache {
     num_layers: usize,
     num_kv_heads: usize,
     max_seq_len: usize,
+    /// Hard cap from the model config. [`Self::max_seq_len`] is the currently
+    /// allocated capacity and may grow up to this limit.
+    seq_limit: usize,
     head_dim: usize,
     n_blocks: usize,
 }
+
+/// Initial KV allocation for long-context models. Capacity grows on demand
+/// up to the config `max_seq_len` so a 4k-context 2B model does not commit
+/// hundreds of MiB before the first token.
+pub const INITIAL_KV_SEQ: usize = 256;
 
 impl Clone for KvCache {
     fn clone(&self) -> Self {
@@ -130,6 +189,7 @@ impl Clone for KvCache {
             num_layers: self.num_layers,
             num_kv_heads: self.num_kv_heads,
             max_seq_len: self.max_seq_len,
+            seq_limit: self.seq_limit,
             head_dim: self.head_dim,
             n_blocks: self.n_blocks,
         }
@@ -162,8 +222,37 @@ impl KvCache {
         head_dim: usize,
         dtype: KvCacheDType,
     ) -> Self {
+        let seq_limit = max_seq_len.max(1);
+        let alloc_seq = seq_limit.clamp(1, INITIAL_KV_SEQ);
         let n_blocks = q8_n_blocks(head_dim);
-        let (k, v, q8) = match dtype {
+        let (k, v, q8) =
+            Self::allocate(num_layers, batch, alloc_seq, num_kv_heads, head_dim, dtype);
+        Self {
+            k,
+            v,
+            q8,
+            batch,
+            seq_lens: vec![0; batch],
+            dtype,
+            num_layers,
+            num_kv_heads,
+            max_seq_len: alloc_seq,
+            seq_limit,
+            head_dim,
+            n_blocks,
+        }
+    }
+
+    fn allocate(
+        num_layers: usize,
+        batch: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        dtype: KvCacheDType,
+    ) -> (Vec<Tensor>, Vec<Tensor>, Vec<Q8Layer>) {
+        let n_blocks = q8_n_blocks(head_dim);
+        match dtype {
             KvCacheDType::Fp32 => {
                 let k = (0..num_layers)
                     .map(|_| {
@@ -190,20 +279,79 @@ impl KvCache {
                     .collect();
                 (Vec::new(), Vec::new(), q8)
             }
-        };
-        Self {
-            k,
-            v,
-            q8,
-            batch,
-            seq_lens: vec![0; batch],
-            dtype,
-            num_layers,
-            num_kv_heads,
-            max_seq_len,
-            head_dim,
-            n_blocks,
         }
+    }
+
+    /// Grow allocated capacity so positions `[0, needed)` fit, up to [`Self::seq_limit`].
+    pub fn ensure_seq(&mut self, needed: usize) {
+        if needed <= self.max_seq_len {
+            return;
+        }
+        let mut new_seq = self.max_seq_len.max(1);
+        while new_seq < needed {
+            new_seq = new_seq.saturating_mul(2);
+        }
+        new_seq = new_seq.min(self.seq_limit).max(needed.min(self.seq_limit));
+        if new_seq <= self.max_seq_len {
+            return;
+        }
+        self.grow_to(new_seq);
+    }
+
+    fn grow_to(&mut self, new_seq: usize) {
+        let old_seq = self.max_seq_len;
+        let (mut k, mut v, mut q8) = Self::allocate(
+            self.num_layers,
+            self.batch,
+            new_seq,
+            self.num_kv_heads,
+            self.head_dim,
+            self.dtype,
+        );
+        match self.dtype {
+            KvCacheDType::Fp32 => {
+                for layer in 0..self.num_layers {
+                    copy_fp32_kv(
+                        self.k[layer].as_f32_slice(),
+                        k[layer].as_f32_slice_mut(),
+                        self.batch,
+                        self.num_kv_heads,
+                        old_seq,
+                        new_seq,
+                        self.head_dim,
+                    );
+                    copy_fp32_kv(
+                        self.v[layer].as_f32_slice(),
+                        v[layer].as_f32_slice_mut(),
+                        self.batch,
+                        self.num_kv_heads,
+                        old_seq,
+                        new_seq,
+                        self.head_dim,
+                    );
+                }
+                self.k = k;
+                self.v = v;
+            }
+            KvCacheDType::Q8 => {
+                for layer in 0..self.num_layers {
+                    copy_q8_kv(
+                        &self.q8[layer],
+                        &mut q8[layer],
+                        KvCopyDims {
+                            batch: self.batch,
+                            heads: self.num_kv_heads,
+                            old_seq,
+                            new_seq,
+                            head_dim: self.head_dim,
+                            n_blocks: self.n_blocks,
+                        },
+                    );
+                }
+                self.q8 = q8;
+            }
+        }
+        self.max_seq_len = new_seq;
     }
 
     pub fn num_layers(&self) -> usize {
@@ -443,6 +591,7 @@ impl KvCache {
     /// Mark `len` positions starting at `position` as populated for a slot.
     /// Call before running a forward so attention sees the full written range.
     pub fn reserve(&mut self, slot: usize, position: usize, len: usize) {
+        self.ensure_seq(position + len);
         self.seq_lens[slot] = position + len;
     }
 
@@ -763,6 +912,23 @@ pub use sdpa::{attention_avx2_enabled, set_force_scalar, with_scalar_attention};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_cache_grows_on_reserve_and_preserves_prefix() {
+        let mut cache = KvCache::new(1, 1, 1024, 1, 4);
+        assert_eq!(cache.max_seq_len(), INITIAL_KV_SEQ);
+        let mut k = Tensor::zeros(&[1, 1, 4], DType::F32);
+        let mut v = Tensor::zeros(&[1, 1, 4], DType::F32);
+        k.as_f32_slice_mut().copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        v.as_f32_slice_mut().copy_from_slice(&[5.0, 6.0, 7.0, 8.0]);
+        cache.reserve(0, 0, 1);
+        cache.update(0, 0, &k, &v, 0);
+        cache.reserve(0, 300, 1);
+        assert!(cache.max_seq_len() >= 301);
+        let stored = cache.k[0].as_f32_slice();
+        assert_eq!(&stored[0..4], &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(cache.seq_len(0), 301);
+    }
 
     #[test]
     fn q8_roundtrip_reconstructs_within_scale() {
