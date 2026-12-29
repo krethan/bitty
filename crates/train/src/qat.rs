@@ -1579,6 +1579,10 @@ pub struct QATModel {
     /// Eval-window (MSE, top-1) history from the most recent [`train`](Self::train)
     /// call, one entry per logged step when an eval window is configured.
     pub eval_trace: Vec<(usize, f32, f32)>,
+    /// Optional observer invoked after every optimizer step with the 1-based
+    /// step number and the current latent (un-deployed) model. Used by the
+    /// benchmark harness for periodic latent checkpointing / held-out eval.
+    pub step_hook: Option<Box<dyn FnMut(usize, &Model)>>,
 }
 
 impl QATModel {
@@ -1591,6 +1595,7 @@ impl QATModel {
             config,
             model,
             eval_trace: Vec::new(),
+            step_hook: None,
         }
     }
 
@@ -1937,6 +1942,9 @@ impl QATModel {
                         }
                     }
                 }
+            }
+            if let Some(hook) = self.step_hook.as_mut() {
+                hook(step + 1, &self.model);
             }
         }
 
