@@ -837,8 +837,9 @@ impl Model {
                 if !self.is_quantized() || fp32_bytes < AUTO_INT8_LM_HEAD_BYTES {
                     return Ok(());
                 }
-                EmbedDType::Q8
+                EmbedDType::Q4
             }
+            LmHeadQuant::Q4 => EmbedDType::Q4,
             LmHeadQuant::Int8 => EmbedDType::Q8,
             LmHeadQuant::F16 => EmbedDType::F16,
             LmHeadQuant::Fp32 => EmbedDType::Fp32,
@@ -865,15 +866,21 @@ impl Model {
             return Ok(());
         }
 
-        let int8 = target == EmbedDType::Q8;
+        let int8 = matches!(target, EmbedDType::Q8 | EmbedDType::Q4);
         if current == target {
             if let Some(table) = self.lm_head_c.as_ref() {
                 table.set_int8_acts(int8);
             }
             return Ok(());
         }
+        let keep_mapped_embed = tied
+            && target == EmbedDType::Q4
+            && self
+                .lm_head_c
+                .as_ref()
+                .is_some_and(|t| t.payload_is_mapped());
         let table = if let Some(old) = self.lm_head_c.take() {
-            if tied {
+            if tied && !keep_mapped_embed {
                 self.embedding.compressed = None;
             }
             old.transcode(target).with_int8_acts(int8)
@@ -890,7 +897,7 @@ impl Model {
             t.with_int8_acts(int8)
         };
         let table = std::sync::Arc::new(table);
-        if tied {
+        if tied && !keep_mapped_embed {
             self.embedding = Embedding::from_compressed(table.clone());
         }
         self.lm_head_c = Some(table);
@@ -1043,6 +1050,43 @@ impl Model {
         let mut hidden = self.embedding.forward(token_ids);
         self.scale_embeddings_inplace(&mut hidden);
         self.add_position_embedding_inplace(&mut hidden, pos);
+
+        if seq_len == 1 && gpu.is_none() {
+            if let Some(ref bit_layers) = self.bit_layers {
+                let h_dim = hidden.shape()[1];
+                let mut cur = hidden.as_f32_slice().to_vec();
+                let mut next = vec![0.0f32; h_dim];
+                if let Some(ref mut cache) = self.cache {
+                    for (i, layer) in bit_layers.iter().enumerate() {
+                        layer.forward_single_token_slices(
+                            &cur,
+                            &mut next,
+                            Some(cache),
+                            i,
+                            slot,
+                            pos,
+                            self.rope_cache.as_ref(),
+                        );
+                        std::mem::swap(&mut cur, &mut next);
+                    }
+                } else {
+                    for (i, layer) in bit_layers.iter().enumerate() {
+                        layer.forward_single_token_slices(
+                            &cur,
+                            &mut next,
+                            None,
+                            i,
+                            slot,
+                            pos,
+                            self.rope_cache.as_ref(),
+                        );
+                        std::mem::swap(&mut cur, &mut next);
+                    }
+                }
+                self.norm.forward_slice(&cur, &mut next, 1, h_dim);
+                return Tensor::from_slice(&next, &[1, h_dim]);
+            }
+        }
 
         if let Some(ref mut cache) = self.cache {
             if let Some(ref bit_layers) = self.bit_layers {

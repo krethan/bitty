@@ -265,3 +265,29 @@ pub fn xnor_popcount_2bit(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
 pub fn detect_simd_info() -> &'static str {
     "scalar"
 }
+
+pub fn f32_mul_scaled_inplace(data: &mut [f32], w: &[f32], scale: f32) {
+    assert_eq!(data.len(), w.len());
+    for i in 0..data.len() {
+        data[i] = data[i] * w[i] * scale;
+    }
+}
+
+pub fn f32_relu2_mul_sum_sq(gate: &[f32], up: &mut [f32]) -> f32 {
+    assert_eq!(gate.len(), up.len());
+    let mut sum = 0.0f32;
+    for i in 0..gate.len() {
+        let r = gate[i].max(0.0);
+        let v = up[i] * (r * r);
+        up[i] = v;
+        sum += v * v;
+    }
+    sum
+}
+
+pub fn f32_add_inplace(dst: &mut [f32], src: &[f32]) {
+    assert_eq!(dst.len(), src.len());
+    for i in 0..dst.len() {
+        dst[i] += src[i];
+    }
+}

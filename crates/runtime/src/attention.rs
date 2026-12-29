@@ -498,6 +498,87 @@ pub(crate) fn reshape_for_attention(tensor: &Tensor, num_heads: usize, head_dim:
     result
 }
 
+/// Apply per-head RMSNorm in place to a single-token `[num_heads, head_dim]` slice.
+pub(crate) fn apply_qk_norm_slice(
+    x: &mut [f32],
+    norm: &crate::layers::RmsNorm,
+    num_heads: usize,
+    head_dim: usize,
+) {
+    let w = norm.weight.as_f32_slice();
+    let eps = norm.eps;
+    for h in 0..num_heads {
+        let row = &mut x[h * head_dim..(h + 1) * head_dim];
+        let sum_sq = bitllm_tensor::simd::f32_dot(row, row);
+        let inv_rms = 1.0 / (sum_sq / head_dim as f32 + eps).sqrt();
+        let w_row = &w[h * head_dim..(h + 1) * head_dim];
+        if norm.one_centered {
+            for j in 0..head_dim {
+                row[j] = row[j] * inv_rms * (1.0 + w_row[j]);
+            }
+        } else {
+            bitllm_tensor::simd::f32_mul_scaled_inplace(row, w_row, inv_rms);
+        }
+    }
+}
+
+/// Apply RoPE in place to single-token `q` (`[num_heads, head_dim]`) and `k`
+/// (`[num_kv_heads, head_dim]`) slices with zero heap allocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_rotary_emb_single_token(
+    q: &mut [f32],
+    k: &mut [f32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    position: usize,
+    theta: f32,
+    cache: Option<&RoPECache>,
+) {
+    let half = head_dim / 2;
+    let cached = cache
+        .filter(|c| {
+            c.head_dim == head_dim && c.theta == theta && (position + 1) * half <= c.cos.len()
+        })
+        .map(|c| {
+            (
+                &c.cos[position * half..(position + 1) * half],
+                &c.sin[position * half..(position + 1) * half],
+            )
+        });
+
+    let apply = |buf: &mut [f32], heads: usize| {
+        if let Some((cos_row, sin_row)) = cached {
+            for h in 0..heads {
+                let (lo, hi) = buf[h * head_dim..(h + 1) * head_dim].split_at_mut(half);
+                for i in 0..half {
+                    let c = cos_row[i];
+                    let s = sin_row[i];
+                    let x0 = lo[i];
+                    let x1 = hi[i];
+                    lo[i] = x0 * c - x1 * s;
+                    hi[i] = x0 * s + x1 * c;
+                }
+            }
+        } else {
+            for h in 0..heads {
+                let (lo, hi) = buf[h * head_dim..(h + 1) * head_dim].split_at_mut(half);
+                for i in 0..half {
+                    let freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
+                    let angle = position as f32 * freq;
+                    let (s, c) = angle.sin_cos();
+                    let x0 = lo[i];
+                    let x1 = hi[i];
+                    lo[i] = x0 * c - x1 * s;
+                    hi[i] = x0 * s + x1 * c;
+                }
+            }
+        }
+    };
+    apply(q, num_heads);
+    apply(k, num_kv_heads);
+}
+
 /// Apply per-head RMSNorm to a reshaped `[num_heads, seq_len, head_dim]`
 /// tensor (Gemma QK-norm). `norm.weight` is `[num_heads, head_dim]`.
 pub(crate) fn apply_qk_norm(

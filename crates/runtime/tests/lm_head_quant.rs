@@ -357,3 +357,110 @@ fn lm_head_quant_round_trips_v1_v2_v3() {
         }
     }
 }
+
+#[test]
+fn q4_lm_head_parse_and_roundtrip() {
+    assert_eq!(LmHeadQuant::parse("q4").unwrap(), LmHeadQuant::Q4);
+    assert_eq!(LmHeadQuant::parse("int4").unwrap(), LmHeadQuant::Q4);
+    assert_eq!(LmHeadQuant::parse("q4_0").unwrap(), LmHeadQuant::Q4);
+    assert_eq!(LmHeadQuant::Q4.as_str(), "q4");
+
+    for cols in [17usize, 32, 64, 77, 128, 256] {
+        let src: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.23).sin()) * 0.8).collect();
+        let nb = bitllm_runtime::kv_cache::q8_n_blocks(cols);
+        let rb = bitllm_runtime::embed_quant::q4_row_bytes(cols);
+        let mut q = vec![0u8; rb];
+        let mut sc = vec![0u16; nb];
+        let mut back = vec![0.0f32; cols];
+        bitllm_runtime::embed_quant::quantize_q4_row(&src, &mut q, &mut sc);
+        bitllm_runtime::embed_quant::dequantize_q4_row(&q, &sc, &mut back);
+        let max_err = src
+            .iter()
+            .zip(back.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.12, "cols={cols} roundtrip max_err={max_err}");
+    }
+}
+
+#[test]
+fn q4_lm_head_simd_matches_scalar_and_fused_argmax() {
+    use bitllm_runtime::embed_quant::{
+        compressed_lm_head, with_scalar_embed, CompressedMatrix, EmbedDType,
+    };
+    use bitllm_runtime::lm_head::{compressed_lm_head_argmax, compressed_lm_head_argmax_batch};
+
+    for (rows, cols) in [(32usize, 64usize), (48, 77), (64, 256)] {
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32 * 0.0173).sin()) * 0.6)
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|i| (i as f32 * 0.11).cos() * 0.1).collect();
+        let cm = CompressedMatrix::from_f32(&w, rows, cols, EmbedDType::Q4).with_int8_acts(true);
+
+        // m = 1 and m = 4 (exercises q4_dot_vnni_fast, q4_dot4_vnni, AVX2, NEON, scalar)
+        for m in [1usize, 4usize] {
+            let x: Vec<f32> = (0..m * cols)
+                .map(|i| ((i as f32 * 0.0317).cos()) * 1.1)
+                .collect();
+            let mut out_simd = vec![0.0f32; m * rows];
+            let mut out_scalar = vec![0.0f32; m * rows];
+            compressed_lm_head(&x, m, cols, &cm, Some(&bias), &mut out_simd);
+            with_scalar_embed(|| {
+                compressed_lm_head(&x, m, cols, &cm, Some(&bias), &mut out_scalar);
+            });
+            let max_err = out_simd
+                .iter()
+                .zip(out_scalar.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-3,
+                "Q4 INT8 SIMD vs scalar mismatch for rows={rows} cols={cols} m={m}: {max_err}"
+            );
+
+            // Fused argmax parity
+            if m == 1 {
+                let expected = out_simd
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                    .unwrap()
+                    .0 as u32;
+                let got = compressed_lm_head_argmax(&x, &cm, Some(&bias), 0.0);
+                assert_eq!(got, expected, "Q4 fused argmax mismatch");
+            } else {
+                let mut got = vec![0u32; m];
+                compressed_lm_head_argmax_batch(&x, m, &cm, Some(&bias), 0.0, &mut got);
+                for r in 0..m {
+                    let row = &out_simd[r * rows..(r + 1) * rows];
+                    let expected = row
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                        .unwrap()
+                        .0 as u32;
+                    assert_eq!(got[r], expected, "Q4 batch argmax mismatch row {r}");
+                }
+            }
+        }
+
+        // Also test FP32-activation Q4 path (int8_acts = false)
+        let cm_f32 = CompressedMatrix::from_f32(&w, rows, cols, EmbedDType::Q4);
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.041).sin()).collect();
+        let mut out_simd = vec![0.0f32; rows];
+        let mut out_scalar = vec![0.0f32; rows];
+        compressed_lm_head(&x, 1, cols, &cm_f32, None, &mut out_simd);
+        with_scalar_embed(|| {
+            compressed_lm_head(&x, 1, cols, &cm_f32, None, &mut out_scalar);
+        });
+        let max_err = out_simd
+            .iter()
+            .zip(out_scalar.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-3,
+            "Q4 F32-act SIMD vs scalar mismatch for rows={rows} cols={cols}: {max_err}"
+        );
+    }
+}

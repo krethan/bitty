@@ -1,6 +1,7 @@
 use crate::attention::{
-    apply_qk_norm, apply_rotary_emb_batch, apply_rotary_emb_inplace_with_cache,
-    reshape_for_attention, scaled_dot_product_attention, scaled_dot_product_attention_batched,
+    apply_qk_norm, apply_qk_norm_slice, apply_rotary_emb_batch,
+    apply_rotary_emb_inplace_with_cache, apply_rotary_emb_single_token, reshape_for_attention,
+    scaled_dot_product_attention, scaled_dot_product_attention_batched,
     sdp_batched_output_to_hidden, sdp_output_to_hidden, KvCache, RoPECache,
 };
 use crate::bitlinear::BitLinear;
@@ -9,6 +10,7 @@ use crate::layers::RmsNorm;
 use crate::model::{activate_ffn, TransformerLayer};
 use crate::sdpa::{
     scaled_dot_product_attention_batched_cached_slots, scaled_dot_product_attention_cached,
+    scaled_dot_product_attention_cached_into,
 };
 use crate::GpuContext;
 use bitllm_quantization::QuantConfig;
@@ -21,6 +23,10 @@ use std::cell::RefCell;
 struct DecodeScratch {
     normed: Vec<f32>,
     attn_out: Vec<f32>,
+    q_buf: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    attn_head_out: Vec<f32>,
     up: Vec<f32>,
     gate: Vec<f32>,
     act: Vec<f32>,
@@ -134,6 +140,10 @@ impl BitAttention {
                     slot,
                     position,
                     rope_cache,
+                    &mut sc.q_buf,
+                    &mut sc.k_buf,
+                    &mut sc.v_buf,
+                    &mut sc.attn_head_out,
                     &mut sc.scores,
                     &mut sc.acc,
                 );
@@ -241,6 +251,10 @@ impl BitAttention {
         slot: usize,
         position: usize,
         rope_cache: Option<&RoPECache>,
+        q_buf: &mut Vec<f32>,
+        k_buf: &mut Vec<f32>,
+        v_buf: &mut Vec<f32>,
+        attn_head_out: &mut Vec<f32>,
         scores: &mut Vec<f32>,
         acc: &mut Vec<f32>,
     ) {
@@ -248,101 +262,109 @@ impl BitAttention {
         let num_heads = self.config.num_heads;
         let num_kv_heads = self.config.num_kv_heads();
         let head_dim = self.config.head_dim();
+        let q_len = num_heads * head_dim;
+        let kv_len = num_kv_heads * head_dim;
 
-        let mut q_reshaped = Tensor::zeros(&[num_heads, 1, head_dim], DType::F32);
-        let mut k_reshaped = Tensor::zeros(&[num_kv_heads, 1, head_dim], DType::F32);
-        let mut v_reshaped = Tensor::zeros(&[num_kv_heads, 1, head_dim], DType::F32);
+        if q_buf.len() < q_len {
+            q_buf.resize(q_len, 0.0);
+        }
+        if k_buf.len() < kv_len {
+            k_buf.resize(kv_len, 0.0);
+        }
+        if v_buf.len() < kv_len {
+            v_buf.resize(kv_len, 0.0);
+        }
+        if attn_head_out.len() < q_len {
+            attn_head_out.resize(q_len, 0.0);
+        }
+
+        let q_slice = &mut q_buf[..q_len];
+        let k_slice = &mut k_buf[..kv_len];
+        let v_slice = &mut v_buf[..kv_len];
 
         BitLinear::forward_multi_into(
             input_slice,
             &[&self.q_proj, &self.k_proj, &self.v_proj],
-            &mut [
-                q_reshaped.as_f32_slice_mut(),
-                k_reshaped.as_f32_slice_mut(),
-                v_reshaped.as_f32_slice_mut(),
-            ],
+            &mut [q_slice, k_slice, v_slice],
             1,
             hidden_size,
         );
 
         if let Some(ref q_norm) = self.q_norm {
-            apply_qk_norm(&mut q_reshaped, q_norm, num_heads, head_dim);
+            apply_qk_norm_slice(q_slice, q_norm, num_heads, head_dim);
         }
         if let Some(ref k_norm) = self.k_norm {
-            apply_qk_norm(&mut k_reshaped, k_norm, num_kv_heads, head_dim);
+            apply_qk_norm_slice(k_slice, k_norm, num_kv_heads, head_dim);
         }
 
         if self.config.use_rope {
-            apply_rotary_emb_inplace_with_cache(
-                &mut q_reshaped,
-                &mut k_reshaped,
-                position,
+            apply_rotary_emb_single_token(
+                q_slice,
+                k_slice,
+                num_heads,
+                num_kv_heads,
                 head_dim,
+                position,
                 self.config.rope_theta,
                 rope_cache,
             );
         }
 
+        let head_out = &mut attn_head_out[..q_len];
         if let Some(c) = cache.as_mut() {
-            c.update(layer_idx, slot, &k_reshaped, &v_reshaped, position);
-        }
-        let kv_seq_len = match cache.as_ref() {
-            Some(c) => c.seq_len(slot).max(1),
-            None => k_reshaped.shape()[1],
-        };
-
-        let window = self.config.layer_sliding_window(layer_idx);
-        let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
-        if scores.len() < kv_seq_len {
-            scores.resize(kv_seq_len, 0.0);
-        }
-        if acc.len() < head_dim {
-            acc.resize(head_dim, 0.0);
-        }
-        let mut output = match cache.as_ref() {
-            Some(c) => scaled_dot_product_attention_cached(
-                &q_reshaped,
+            c.update_single_token(layer_idx, slot, k_slice, v_slice, position);
+            let kv_seq_len = c.seq_len(slot).max(1);
+            let window = self.config.layer_sliding_window(layer_idx);
+            let kv_start = window.map_or(0, |w| kv_seq_len.saturating_sub(w));
+            scaled_dot_product_attention_cached_into(
+                q_slice,
                 c,
                 layer_idx,
                 num_heads,
                 num_kv_heads,
                 head_dim,
-                1,
                 kv_seq_len,
                 kv_start,
                 slot,
                 position,
-                &mut scores[..kv_seq_len],
-                &mut acc[..head_dim],
                 self.config.attn_logit_scale(),
                 self.config.attn_logit_softcap(),
-            ),
-            None => scaled_dot_product_attention(
-                &q_reshaped,
-                &k_reshaped,
-                &v_reshaped,
+                head_out,
+            );
+        } else {
+            let q_t = Tensor::from_slice(q_slice, &[num_heads, 1, head_dim]);
+            let k_t = Tensor::from_slice(k_slice, &[num_kv_heads, 1, head_dim]);
+            let v_t = Tensor::from_slice(v_slice, &[num_kv_heads, 1, head_dim]);
+            if scores.is_empty() {
+                scores.resize(1, 0.0);
+            }
+            if acc.len() < head_dim {
+                acc.resize(head_dim, 0.0);
+            }
+            let out_t = scaled_dot_product_attention(
+                &q_t,
+                &k_t,
+                &v_t,
                 num_heads,
                 num_kv_heads,
                 head_dim,
                 1,
-                kv_seq_len,
-                kv_start,
+                1,
+                0,
                 slot,
                 position,
-                &mut scores[..kv_seq_len],
+                &mut scores[..1],
                 &mut acc[..head_dim],
                 self.config.attn_logit_scale(),
                 self.config.attn_logit_softcap(),
-            ),
-        };
-
-        // For seq_len == 1, [num_heads, 1, head_dim] is already contiguous [1, num_heads * head_dim].
-        let attn_hidden_dim = num_heads * head_dim;
-        if let Some(ref sub) = self.attn_sub_norm {
-            sub.forward_inplace(output.as_f32_slice_mut(), 1, attn_hidden_dim);
+            );
+            head_out.copy_from_slice(out_t.as_f32_slice());
         }
-        self.o_proj
-            .forward_into(output.as_f32_slice(), out_slice, 1, attn_hidden_dim);
+
+        if let Some(ref sub) = self.attn_sub_norm {
+            sub.forward_inplace(head_out, 1, q_len);
+        }
+        self.o_proj.forward_into(head_out, out_slice, 1, q_len);
     }
 
     /// Batched decode: `input` is `[batch, hidden_size]` with one current token
@@ -526,21 +548,20 @@ impl BitTransformerLayer {
         gpu_add(&h, &ffn_out, gpu)
     }
 
+    /// Zero-allocation single-token CPU decode writing directly into `h`.
     #[allow(clippy::too_many_arguments)]
-    fn forward_single_token_cpu(
+    pub(crate) fn forward_single_token_slices(
         &self,
-        input: &Tensor,
+        in_slice: &[f32],
+        h: &mut [f32],
         cache: Option<&mut KvCache>,
         layer_idx: usize,
         slot: usize,
         position: usize,
         rope_cache: Option<&RoPECache>,
-    ) -> Tensor {
-        let hidden = input.shape()[1];
+    ) {
+        let hidden = in_slice.len();
         let ff_dim = self.ffn_up.weight_q.shape[0];
-        let in_slice = input.as_f32_slice();
-        let mut h_tensor = Tensor::zeros(&[1, hidden], DType::F32);
-        let h = h_tensor.as_f32_slice_mut();
 
         DECODE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
@@ -575,20 +596,23 @@ impl BitTransformerLayer {
                 slot,
                 position,
                 rope_cache,
+                &mut sc.q_buf,
+                &mut sc.k_buf,
+                &mut sc.v_buf,
+                &mut sc.attn_head_out,
                 &mut sc.scores,
                 &mut sc.acc,
             );
             if let Some(ref post) = self.post_attn_norm {
                 post.forward_inplace(&mut sc.attn_out[..hidden], 1, hidden);
             }
-            for i in 0..hidden {
-                h[i] = in_slice[i] + sc.attn_out[i];
-            }
+            bitllm_tensor::simd::f32_add(in_slice, &sc.attn_out[..hidden], h);
 
-            // 2. FFN block (co-scheduled gate + up, in-place activation + optional SubLN)
+            // 2. FFN block (co-scheduled gate + up, fused relu2 + SubLN)
             self.ffn_norm
                 .forward_slice(h, &mut sc.normed[..hidden], 1, hidden);
             let act_kind = self.config.default_activation();
+            let mut fused_subln_sum_sq: Option<f32> = None;
             if act_kind.is_gated() {
                 BitLinear::forward_multi_into(
                     &sc.normed[..hidden],
@@ -599,10 +623,11 @@ impl BitTransformerLayer {
                 );
                 match act_kind {
                     Activation::Relu2Gated => {
-                        for i in 0..ff_dim {
-                            let r = sc.gate[i].max(0.0);
-                            sc.up[i] *= r * r;
-                        }
+                        let sum_sq = bitllm_tensor::simd::f32_relu2_mul_sum_sq(
+                            &sc.gate[..ff_dim],
+                            &mut sc.up[..ff_dim],
+                        );
+                        fused_subln_sum_sq = Some(sum_sq);
                     }
                     Activation::SiluGated => {
                         bitllm_tensor::simd::f32_silu_mul(
@@ -613,10 +638,12 @@ impl BitTransformerLayer {
                         sc.up[..ff_dim].copy_from_slice(&sc.act[..ff_dim]);
                     }
                     Activation::GeluGated => {
-                        let mut gate_gelu = vec![0.0f32; ff_dim];
-                        bitllm_tensor::simd::f32_gelu_tanh(&sc.gate[..ff_dim], &mut gate_gelu);
+                        bitllm_tensor::simd::f32_gelu_tanh(
+                            &sc.gate[..ff_dim],
+                            &mut sc.act[..ff_dim],
+                        );
                         for i in 0..ff_dim {
-                            sc.up[i] *= gate_gelu[i];
+                            sc.up[i] *= sc.act[i];
                         }
                     }
                     Activation::Gelu => unreachable!(),
@@ -624,24 +651,46 @@ impl BitTransformerLayer {
             } else {
                 self.ffn_up
                     .forward_into(&sc.normed[..hidden], &mut sc.up[..ff_dim], 1, hidden);
-                let mut gelu_out = vec![0.0f32; ff_dim];
-                bitllm_tensor::simd::f32_gelu(&sc.up[..ff_dim], &mut gelu_out);
-                sc.up[..ff_dim].copy_from_slice(&gelu_out);
+                bitllm_tensor::simd::f32_gelu(&sc.up[..ff_dim], &mut sc.act[..ff_dim]);
+                sc.up[..ff_dim].copy_from_slice(&sc.act[..ff_dim]);
             }
 
             if let Some(ref sub) = self.ffn_sub_norm {
-                sub.forward_inplace(&mut sc.up[..ff_dim], 1, ff_dim);
+                if let Some(sum_sq) = fused_subln_sum_sq {
+                    sub.forward_inplace_with_sum_sq(&mut sc.up[..ff_dim], ff_dim, sum_sq);
+                } else {
+                    sub.forward_inplace(&mut sc.up[..ff_dim], 1, ff_dim);
+                }
             }
             self.ffn_down
                 .forward_into(&sc.up[..ff_dim], &mut sc.ffn_out[..hidden], 1, ff_dim);
             if let Some(ref post) = self.post_ffn_norm {
                 post.forward_inplace(&mut sc.ffn_out[..hidden], 1, hidden);
             }
-            for i in 0..hidden {
-                h[i] += sc.ffn_out[i];
-            }
+            bitllm_tensor::simd::f32_add_inplace(h, &sc.ffn_out[..hidden]);
         });
+    }
 
+    fn forward_single_token_cpu(
+        &self,
+        input: &Tensor,
+        cache: Option<&mut KvCache>,
+        layer_idx: usize,
+        slot: usize,
+        position: usize,
+        rope_cache: Option<&RoPECache>,
+    ) -> Tensor {
+        let hidden = input.shape()[1];
+        let mut h_tensor = Tensor::zeros(&[1, hidden], DType::F32);
+        self.forward_single_token_slices(
+            input.as_f32_slice(),
+            h_tensor.as_f32_slice_mut(),
+            cache,
+            layer_idx,
+            slot,
+            position,
+            rope_cache,
+        );
         h_tensor
     }
 

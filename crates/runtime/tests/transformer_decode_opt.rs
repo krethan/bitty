@@ -121,3 +121,50 @@ fn single_token_decode_matches_batched_slot_decode_across_activations() {
         );
     }
 }
+
+#[test]
+fn simd_relu2_mul_sum_sq_and_inplace_norm_helpers_match_scalar() {
+    for n in [1usize, 7, 15, 16, 31, 32, 33, 128, 257, 6912] {
+        let gate: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin() * 1.5).collect();
+        let up_init: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).cos() * 1.2).collect();
+        let w: Vec<f32> = (0..n)
+            .map(|i| 0.5 + ((i as f32) * 0.05).sin() * 0.3)
+            .collect();
+
+        // Scalar reference
+        let mut up_ref = up_init.clone();
+        let mut sum_sq_ref = 0.0f32;
+        for i in 0..n {
+            let r = gate[i].max(0.0);
+            let v = up_ref[i] * (r * r);
+            up_ref[i] = v;
+            sum_sq_ref += v * v;
+        }
+        let inv_rms = 1.0 / (sum_sq_ref / n as f32 + 1e-5).sqrt();
+        for i in 0..n {
+            up_ref[i] = up_ref[i] * w[i] * inv_rms;
+        }
+
+        // SIMD fused path
+        let mut up_simd = up_init.clone();
+        let sum_sq_simd = bitllm_tensor::simd::f32_relu2_mul_sum_sq(&gate, &mut up_simd);
+        let rel_sum = (sum_sq_simd - sum_sq_ref).abs() / sum_sq_ref.abs().max(1.0);
+        assert!(rel_sum < 1e-5, "n={n} sum_sq rel_err={rel_sum}");
+        let inv_rms_simd = 1.0 / (sum_sq_simd / n as f32 + 1e-5).sqrt();
+        bitllm_tensor::simd::f32_mul_scaled_inplace(&mut up_simd, &w, inv_rms_simd);
+
+        let max_err = up_simd
+            .iter()
+            .zip(up_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "n={n} fused relu2+subln max_err={max_err}");
+
+        // f32_add_inplace parity
+        let mut acc = up_init.clone();
+        bitllm_tensor::simd::f32_add_inplace(&mut acc, &w);
+        for i in 0..n {
+            assert!((acc[i] - (up_init[i] + w[i])).abs() < 1e-6);
+        }
+    }
+}

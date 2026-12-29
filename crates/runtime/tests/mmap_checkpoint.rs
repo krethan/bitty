@@ -206,7 +206,7 @@ fn mmap_vs_eager(
                 eager.embedding.compressed.as_ref().unwrap().f16_bits(),
                 table.f16_bits()
             ),
-            EmbedDType::Q8 => {
+            EmbedDType::Q8 | EmbedDType::Q4 => {
                 assert_eq!(
                     eager.embedding.compressed.as_ref().unwrap().q8_data(),
                     table.q8_data()

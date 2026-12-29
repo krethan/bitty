@@ -2,9 +2,7 @@
 
 use crate::hub::resolve_model_arg;
 use crate::loader::{load_model, ModelLoadOptions};
-use bitllm_runtime::{
-    act_quant_name, simd_backend_name, KvCacheDType, Model, ModelConfig, PrefixCacheConfig,
-};
+use bitllm_runtime::{act_quant_name, simd_backend_name, Model, ModelConfig, PrefixCacheConfig};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Instant;
@@ -16,7 +14,7 @@ pub struct BenchOptions {
     pub prompt_len: usize,
     pub decode_len: usize,
     pub batch_sizes: Vec<usize>,
-    pub kv_cache: String,
+    pub kv_cache: Option<String>,
     pub mmap: bool,
     pub quantize: Option<String>,
     pub quant_group_size: Option<usize>,
@@ -37,7 +35,7 @@ impl Default for BenchOptions {
             prompt_len: 128,
             decode_len: 64,
             batch_sizes: vec![1, 4],
-            kv_cache: "fp32".into(),
+            kv_cache: None,
             mmap: true,
             quantize: None,
             quant_group_size: None,
@@ -129,7 +127,9 @@ fn measure(opts: &BenchOptions) -> anyhow::Result<BenchReport> {
     let (mut model, summary_base) = load_for_bench(opts)?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1e3;
 
-    let dtype = KvCacheDType::parse(&opts.kv_cache).map_err(|e| anyhow::anyhow!(e))?;
+    let dtype = bitllm_runtime::KvCacheQuant::resolve(opts.kv_cache.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?
+        .to_dtype_for_config(&model.config);
     model.set_kv_cache_dtype(dtype);
 
     let max_seq = model.config.max_seq_len.max(2);
@@ -239,7 +239,7 @@ fn load_for_bench(opts: &BenchOptions) -> anyhow::Result<(Model, ModelSummary)> 
                 model: Some(resolved.clone()),
                 quantize: opts.quantize.clone(),
                 quant_group_size: opts.quant_group_size,
-                kv_cache: Some(opts.kv_cache.clone()),
+                kv_cache: opts.kv_cache.clone(),
                 mmap: opts.mmap,
                 lm_head_quant: opts.lm_head_quant.clone(),
                 ..Default::default()
@@ -275,7 +275,9 @@ fn summarize_loaded(
         format: format.to_string(),
         quantization,
         embed_dtype: model.embed_dtype().as_str().to_string(),
-        lm_head_dtype: if model.lm_head_int8_acts() {
+        lm_head_dtype: if model.lm_head_dtype() == bitllm_runtime::EmbedDType::Q4 {
+            "q4".to_string()
+        } else if model.lm_head_int8_acts() {
             "int8".to_string()
         } else {
             model.lm_head_dtype().as_str().to_string()

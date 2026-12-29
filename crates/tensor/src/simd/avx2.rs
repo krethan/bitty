@@ -1345,3 +1345,145 @@ pub fn xnor_popcount_2bit(a: &[u8], b: &[u8], out: &mut [u8], n: usize) {
         out[n / 8] &= mask;
     }
 }
+
+#[target_feature(enable = "avx512f")]
+unsafe fn f32_mul_scaled_inplace_avx512(data: *mut f32, w: *const f32, scale: f32, n: usize) {
+    let vs = _mm512_set1_ps(scale);
+    let mut i = 0;
+    while i + 16 <= n {
+        let vd = _mm512_loadu_ps(data.add(i));
+        let vw = _mm512_loadu_ps(w.add(i));
+        _mm512_storeu_ps(data.add(i), _mm512_mul_ps(_mm512_mul_ps(vd, vw), vs));
+        i += 16;
+    }
+    while i < n {
+        *data.add(i) = *data.add(i) * *w.add(i) * scale;
+        i += 1;
+    }
+}
+
+pub fn f32_mul_scaled_inplace(data: &mut [f32], w: &[f32], scale: f32) {
+    assert_eq!(data.len(), w.len());
+    let n = data.len();
+    if is_x86_feature_detected!("avx512f") && n >= 16 {
+        unsafe { f32_mul_scaled_inplace_avx512(data.as_mut_ptr(), w.as_ptr(), scale, n) };
+    } else if is_x86_feature_detected!("avx2") && n >= 8 {
+        unsafe { f32_mul_scaled_avx2(data.as_ptr(), w.as_ptr(), scale, data.as_mut_ptr(), n) };
+    } else {
+        for i in 0..n {
+            data[i] = data[i] * w[i] * scale;
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn f32_relu2_mul_sum_sq_avx512(gate: *const f32, up: *mut f32, n: usize) -> f32 {
+    let zero = _mm512_setzero_ps();
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        let g0 = _mm512_max_ps(_mm512_loadu_ps(gate.add(i)), zero);
+        let g1 = _mm512_max_ps(_mm512_loadu_ps(gate.add(i + 16)), zero);
+        let u0 = _mm512_mul_ps(_mm512_loadu_ps(up.add(i)), _mm512_mul_ps(g0, g0));
+        let u1 = _mm512_mul_ps(_mm512_loadu_ps(up.add(i + 16)), _mm512_mul_ps(g1, g1));
+        _mm512_storeu_ps(up.add(i), u0);
+        _mm512_storeu_ps(up.add(i + 16), u1);
+        acc0 = _mm512_fmadd_ps(u0, u0, acc0);
+        acc1 = _mm512_fmadd_ps(u1, u1, acc1);
+        i += 32;
+    }
+    while i + 16 <= n {
+        let g0 = _mm512_max_ps(_mm512_loadu_ps(gate.add(i)), zero);
+        let u0 = _mm512_mul_ps(_mm512_loadu_ps(up.add(i)), _mm512_mul_ps(g0, g0));
+        _mm512_storeu_ps(up.add(i), u0);
+        acc0 = _mm512_fmadd_ps(u0, u0, acc0);
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    while i < n {
+        let r = (*gate.add(i)).max(0.0);
+        let v = *up.add(i) * (r * r);
+        *up.add(i) = v;
+        sum += v * v;
+        i += 1;
+    }
+    sum
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_relu2_mul_sum_sq_avx2(gate: *const f32, up: *mut f32, n: usize) -> f32 {
+    let zero = _mm256_setzero_ps();
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let g = _mm256_max_ps(_mm256_loadu_ps(gate.add(i)), zero);
+        let u = _mm256_mul_ps(_mm256_loadu_ps(up.add(i)), _mm256_mul_ps(g, g));
+        _mm256_storeu_ps(up.add(i), u);
+        acc = _mm256_fmadd_ps(u, u, acc);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s4 = _mm_add_ps(hi, lo);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+    while i < n {
+        let r = (*gate.add(i)).max(0.0);
+        let v = *up.add(i) * (r * r);
+        *up.add(i) = v;
+        sum += v * v;
+        i += 1;
+    }
+    sum
+}
+
+/// Fused squared-ReLU gated multiply (`up[i] *= max(gate[i], 0)^2`) returning
+/// `sum_i up[i]^2` for a fused subsequent SubLN RMSNorm.
+pub fn f32_relu2_mul_sum_sq(gate: &[f32], up: &mut [f32]) -> f32 {
+    assert_eq!(gate.len(), up.len());
+    let n = gate.len();
+    if is_x86_feature_detected!("avx512f") && n >= 16 {
+        unsafe { f32_relu2_mul_sum_sq_avx512(gate.as_ptr(), up.as_mut_ptr(), n) }
+    } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && n >= 8 {
+        unsafe { f32_relu2_mul_sum_sq_avx2(gate.as_ptr(), up.as_mut_ptr(), n) }
+    } else {
+        let mut sum = 0.0f32;
+        for i in 0..n {
+            let r = gate[i].max(0.0);
+            let v = up[i] * (r * r);
+            up[i] = v;
+            sum += v * v;
+        }
+        sum
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn f32_add_inplace_avx512(dst: *mut f32, src: *const f32, n: usize) {
+    let mut i = 0;
+    while i + 16 <= n {
+        let a = _mm512_loadu_ps(dst.add(i));
+        let b = _mm512_loadu_ps(src.add(i));
+        _mm512_storeu_ps(dst.add(i), _mm512_add_ps(a, b));
+        i += 16;
+    }
+    while i < n {
+        *dst.add(i) += *src.add(i);
+        i += 1;
+    }
+}
+
+pub fn f32_add_inplace(dst: &mut [f32], src: &[f32]) {
+    assert_eq!(dst.len(), src.len());
+    let n = dst.len();
+    if is_x86_feature_detected!("avx512f") && n >= 16 {
+        unsafe { f32_add_inplace_avx512(dst.as_mut_ptr(), src.as_ptr(), n) };
+    } else if is_x86_feature_detected!("avx2") && n >= 8 {
+        unsafe { f32_add_avx2(dst.as_ptr(), src.as_ptr(), dst.as_mut_ptr(), n) };
+    } else {
+        for i in 0..n {
+            dst[i] += src[i];
+        }
+    }
+}

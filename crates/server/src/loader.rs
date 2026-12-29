@@ -379,10 +379,9 @@ fn apply_kv_cache(
     model: &mut bitllm_runtime::Model,
     opts: &ModelLoadOptions,
 ) -> anyhow::Result<()> {
-    let dtype = match opts.kv_cache.as_deref() {
-        None | Some("") => bitllm_runtime::KvCacheDType::Fp32,
-        Some(s) => bitllm_runtime::KvCacheDType::parse(s).map_err(|e| anyhow::anyhow!(e))?,
-    };
+    let quant = bitllm_runtime::KvCacheQuant::resolve(opts.kv_cache.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let dtype = quant.to_dtype_for_config(&model.config);
     if dtype != bitllm_runtime::KvCacheDType::Fp32 {
         model.set_kv_cache_dtype(dtype);
         log::info!("KV cache dtype: {}", dtype.as_str());
