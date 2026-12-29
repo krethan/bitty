@@ -1026,7 +1026,7 @@ fn student_forward(model: &Model, layers: &[LayerProj], tokens: &[u32]) -> Tenso
         h = h_out;
     }
     let (normed, _) = rmsnorm_forward(&h, &model.norm.weight, cfg.norm_eps);
-    model.lm_head.forward(&normed)
+    model.lm_head_logits(&normed)
 }
 
 /// Run one window through the student graph and backprop the logit MSE against
@@ -1053,7 +1053,7 @@ fn forward_backward_window(
         h = h_out;
     }
     let (normed, inv_rms_final) = rmsnorm_forward(&h, &model.norm.weight, cfg.norm_eps);
-    let mut logits = model.lm_head.forward(&normed);
+    let mut logits = model.lm_head_logits(&normed);
 
     let loss = match loss_kind {
         QATLoss::Mse => mse_grad_inplace(&mut logits, teacher, top_k),
@@ -1085,7 +1085,7 @@ fn forward_backward_window(
     // The lost function above has replaced the student logits slice with the
     // per-position gradient. Backprop that gradient through head and decoder.
     let g_logits = logits;
-    let g_normed = g_logits.dot(&model.lm_head.weight).unwrap();
+    let g_normed = g_logits.dot(model.fp32_lm_head_weight()).unwrap();
     let mut g_h = rmsnorm_backward(&h, &model.norm.weight, &g_normed, &inv_rms_final);
     for i in (0..layers.len()).rev() {
         g_h = layer_backward(&mut layers[i], &saveds[i], &g_h, cfg);
@@ -1521,7 +1521,7 @@ fn eval_window_metrics(
         h = h_out;
     }
     let (normed, _) = rmsnorm_forward(&h, &model.norm.weight, cfg.norm_eps);
-    let logits = model.lm_head.forward(&normed);
+    let logits = model.lm_head_logits(&normed);
 
     let v = model.config.vocab_size;
     let mse = mean_sq_error(&logits, teacher);
@@ -2789,6 +2789,39 @@ mod tests {
                 "cached teacher logits must be bit-identical at {i}"
             );
         }
+    }
+
+    #[test]
+    fn qat_trains_tied_embedding_lm_head() {
+        // Tied checkpoints leave `lm_head.weight` empty and project through the
+        // embedding table. QAT must follow that path instead of panicking on
+        // the empty head (regression: SmolLM2-135M real-qat crashed on step 1).
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let mut untied = random_model(&config, 7);
+        untied.embedding.weight = untied.lm_head.weight.clone();
+        let mut tied = untied.deep_clone();
+        tied.tie_embeddings();
+        assert_eq!(tied.lm_head.weight.num_elements(), 0);
+
+        let windows: Vec<Vec<u32>> = (0..3)
+            .map(|w| {
+                (0..16)
+                    .map(|i| ((i * 5 + w * 3) % config.vocab_size) as u32)
+                    .collect()
+            })
+            .collect();
+        let cfg = || QATConfig::new().with_steps(3).with_lr(0.01);
+        let (u0, u1) = QATModel::new(untied, cfg()).train(&windows);
+        let (t0, t1) = QATModel::new(tied, cfg()).train(&windows);
+        assert!(
+            t0.is_finite() && t1.is_finite(),
+            "tied QAT loss must be finite"
+        );
+        assert!(
+            (u0 - t0).abs() <= 1e-5,
+            "start loss untied {u0} vs tied {t0}"
+        );
+        assert!((u1 - t1).abs() <= 1e-5, "end loss untied {u1} vs tied {t1}");
     }
 
     #[test]
