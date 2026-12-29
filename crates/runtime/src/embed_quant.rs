@@ -8,7 +8,7 @@
 //! against compressed rows with AVX-512, AVX2+FMA, or NEON when available.
 
 use crate::kv_cache::{dequantize_q8_row, q8_n_blocks, quantize_q8_row, Q8_BLOCK};
-use bitllm_quantization::{F32Storage, I8Storage, U16Storage};
+use bitllm_quantization::{ByteStorage, F32Storage, I8Storage, U16Storage};
 use bitllm_tensor::{DType, Tensor};
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -38,6 +38,8 @@ pub enum EmbedDType {
     F16,
     /// Symmetric int8 with per-row, per-32-dim-block `f32` scales.
     Q8,
+    /// Symmetric 4-bit (`[-7, +7]`) with per-row, per-32-dim-block IEEE F16 scales.
+    Q4,
 }
 
 impl EmbedDType {
@@ -47,8 +49,9 @@ impl EmbedDType {
             "fp32" | "f32" => Ok(Self::Fp32),
             "f16" | "fp16" | "float16" | "half" => Ok(Self::F16),
             "q8" | "int8" | "q8_0" => Ok(Self::Q8),
+            "q4" | "int4" | "i4" | "q4_0" => Ok(Self::Q4),
             other => Err(format!(
-                "unknown embed dtype '{other}' (expected fp32, f16, or q8)"
+                "unknown embed dtype '{other}' (expected fp32, f16, q8, or q4)"
             )),
         }
     }
@@ -58,6 +61,7 @@ impl EmbedDType {
             Self::Fp32 => "fp32",
             Self::F16 => "f16",
             Self::Q8 => "q8",
+            Self::Q4 => "q4",
         }
     }
 }
@@ -209,6 +213,108 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
     sign | (half_exp << 10) | (half_mant as u16)
 }
 
+/// Elements per symmetric Q4 weight block (matches `Q8_BLOCK`).
+pub const Q4_BLOCK: usize = Q8_BLOCK;
+
+/// Packed byte length for one Q4 row of `cols` elements (16 bytes per 32-element block).
+#[inline]
+pub const fn q4_row_bytes(cols: usize) -> usize {
+    cols.div_ceil(Q4_BLOCK) * (Q4_BLOCK / 2)
+}
+
+/// Quantize one FP32 row into symmetric 4-bit split-half nibbles (`u = q + 8`,
+/// `q ∈ [-7, +7]`) with one IEEE F16 scale per `Q4_BLOCK` elements.
+///
+/// Within each 16-byte block, byte `k` (`0..16`) stores element `k` in the low
+/// nibble and element `k + 16` in the high nibble. Padding lanes past `src.len()`
+/// are encoded as `8` (signed 0).
+pub fn quantize_q4_row(src: &[f32], dst: &mut [u8], scales: &mut [u16]) {
+    let cols = src.len();
+    let n_blocks = q8_n_blocks(cols);
+    debug_assert_eq!(dst.len(), n_blocks * (Q4_BLOCK / 2));
+    debug_assert_eq!(scales.len(), n_blocks);
+    for (b, scale_slot) in scales.iter_mut().enumerate().take(n_blocks) {
+        let start = b * Q4_BLOCK;
+        let end = (start + Q4_BLOCK).min(cols);
+        let mut absmax = 0.0f32;
+        let mut max_v = 0.0f32;
+        for &v in &src[start..end] {
+            let a = v.abs();
+            if a > absmax {
+                absmax = a;
+                max_v = v;
+            }
+        }
+        // Standard Q4_0 signed scale: maps the max-magnitude element to -8 so
+        // all 16 codes [-8, +7] (nibbles 0..=15) are utilized.
+        let scale_bits = f32_to_f16_bits(if absmax > 0.0 { max_v / -8.0 } else { 0.0 });
+        *scale_slot = scale_bits;
+        let scale = f16_bits_to_f32(scale_bits);
+        let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+        let out = &mut dst[b * 16..(b + 1) * 16];
+        for k in 0..16 {
+            let lo = if start + k < end {
+                ((src[start + k] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+            } else {
+                8
+            };
+            let hi = if start + 16 + k < end {
+                ((src[start + 16 + k] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+            } else {
+                8
+            };
+            out[k] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+        }
+    }
+}
+
+/// Dequantize one Q4 row back to FP32.
+pub fn dequantize_q4_row(src: &[u8], scales: &[u16], dst: &mut [f32]) {
+    let cols = dst.len();
+    let n_blocks = q8_n_blocks(cols);
+    debug_assert_eq!(src.len(), n_blocks * (Q4_BLOCK / 2));
+    debug_assert_eq!(scales.len(), n_blocks);
+    for (b, &scale_bits) in scales.iter().enumerate().take(n_blocks) {
+        let scale = f16_bits_to_f32(scale_bits);
+        let start = b * Q4_BLOCK;
+        let end = (start + Q4_BLOCK).min(cols);
+        let blk = &src[b * 16..(b + 1) * 16];
+        for (k, &byte) in blk.iter().enumerate() {
+            if start + k < end {
+                let lo = ((byte & 0x0f) as i32) - 8;
+                dst[start + k] = (lo as f32) * scale;
+            }
+            if start + 16 + k < end {
+                let hi = ((byte >> 4) as i32) - 8;
+                dst[start + 16 + k] = (hi as f32) * scale;
+            }
+        }
+    }
+}
+
+/// Scalar FP32 · Q4 row dot.
+pub(crate) fn q4_dot_row_scalar(x: &[f32], q: &[u8], scales: &[u16], n_blocks: usize) -> f32 {
+    let len = x.len();
+    let mut total = 0.0f32;
+    for (b, &scale_bits) in scales.iter().enumerate().take(n_blocks) {
+        let scale = f16_bits_to_f32(scale_bits);
+        let start = b * Q4_BLOCK;
+        let end = (start + Q4_BLOCK).min(len);
+        let blk = &q[b * 16..(b + 1) * 16];
+        let mut block = 0.0f32;
+        for (k, &byte) in blk.iter().enumerate() {
+            if start + k < end {
+                block += x[start + k] * (((byte & 0x0f) as i32 - 8) as f32);
+            }
+            if start + 16 + k < end {
+                block += x[start + 16 + k] * (((byte >> 4) as i32 - 8) as f32);
+            }
+        }
+        total += block * scale;
+    }
+    total
+}
+
 /// Compressed `[rows, cols]` matrix kept packed in memory.
 #[derive(Debug)]
 pub struct CompressedMatrix {
@@ -218,6 +324,8 @@ pub struct CompressedMatrix {
     f16: U16Storage,
     q8: I8Storage,
     q8_scales: F32Storage,
+    q4: ByteStorage,
+    q4_scales: U16Storage,
     /// Dot Q8 rows against block-quantized INT8 activations. Runtime-only;
     /// never serialized.
     int8_acts: std::sync::atomic::AtomicBool,
@@ -232,6 +340,8 @@ impl Clone for CompressedMatrix {
             f16: self.f16.clone(),
             q8: self.q8.clone(),
             q8_scales: self.q8_scales.clone(),
+            q4: self.q4.clone(),
+            q4_scales: self.q4_scales.clone(),
             int8_acts: std::sync::atomic::AtomicBool::new(self.int8_acts()),
         }
     }
@@ -280,6 +390,8 @@ impl CompressedMatrix {
                     f16: U16Storage::from_vec(f16),
                     q8: I8Storage::default(),
                     q8_scales: F32Storage::default(),
+                    q4: ByteStorage::default(),
+                    q4_scales: U16Storage::default(),
                     int8_acts: std::sync::atomic::AtomicBool::new(false),
                 }
             }
@@ -300,8 +412,23 @@ impl CompressedMatrix {
                     f16: U16Storage::default(),
                     q8: I8Storage::from_vec(q8),
                     q8_scales: F32Storage::from_vec(q8_scales),
+                    q4: ByteStorage::default(),
+                    q4_scales: U16Storage::default(),
                     int8_acts: std::sync::atomic::AtomicBool::new(false),
                 }
+            }
+            EmbedDType::Q4 => {
+                let n_blocks = q8_n_blocks(cols);
+                let rb = q4_row_bytes(cols);
+                let mut q4 = vec![0u8; rows * rb];
+                let mut q4_scales = vec![0u16; rows * n_blocks];
+                for r in 0..rows {
+                    let src = &data[r * cols..(r + 1) * cols];
+                    let dst = &mut q4[r * rb..(r + 1) * rb];
+                    let scales = &mut q4_scales[r * n_blocks..(r + 1) * n_blocks];
+                    quantize_q4_row(src, dst, scales);
+                }
+                Self::from_q4(q4, q4_scales, rows, cols)
             }
         }
     }
@@ -321,6 +448,8 @@ impl CompressedMatrix {
             f16: bits,
             q8: I8Storage::default(),
             q8_scales: F32Storage::default(),
+            q4: ByteStorage::default(),
+            q4_scales: U16Storage::default(),
             int8_acts: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -346,6 +475,40 @@ impl CompressedMatrix {
             f16: U16Storage::default(),
             q8: data,
             q8_scales: scales,
+            q4: ByteStorage::default(),
+            q4_scales: U16Storage::default(),
+            int8_acts: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Reconstruct a Q4 matrix from packed nibble payloads and per-block F16 scales.
+    pub fn from_q4(data: Vec<u8>, scales: Vec<u16>, rows: usize, cols: usize) -> Self {
+        Self::from_q4_storage(
+            ByteStorage::from_vec(data),
+            U16Storage::from_vec(scales),
+            rows,
+            cols,
+        )
+    }
+
+    /// Reconstruct a Q4 matrix from owned or mapped payloads.
+    pub fn from_q4_storage(
+        data: ByteStorage,
+        scales: U16Storage,
+        rows: usize,
+        cols: usize,
+    ) -> Self {
+        assert_eq!(data.len(), rows * q4_row_bytes(cols));
+        assert_eq!(scales.len(), rows * q8_n_blocks(cols));
+        Self {
+            rows,
+            cols,
+            dtype: EmbedDType::Q4,
+            f16: U16Storage::default(),
+            q8: I8Storage::default(),
+            q8_scales: F32Storage::default(),
+            q4: data,
+            q4_scales: scales,
             int8_acts: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -356,6 +519,7 @@ impl CompressedMatrix {
             EmbedDType::Fp32 => false,
             EmbedDType::F16 => self.f16.is_mapped(),
             EmbedDType::Q8 => self.q8.is_mapped(),
+            EmbedDType::Q4 => self.q4.is_mapped(),
         }
     }
 
@@ -364,6 +528,7 @@ impl CompressedMatrix {
             EmbedDType::Fp32 => self.rows * self.cols * 4,
             EmbedDType::F16 => self.f16.len() * 2,
             EmbedDType::Q8 => self.q8.len() + self.q8_scales.len() * 4,
+            EmbedDType::Q4 => self.q4.len() + self.q4_scales.len() * 2,
         }
     }
 
@@ -377,6 +542,14 @@ impl CompressedMatrix {
 
     pub fn q8_scales(&self) -> &[f32] {
         self.q8_scales.as_slice()
+    }
+
+    pub fn q4_data(&self) -> &[u8] {
+        self.q4.as_slice()
+    }
+
+    pub fn q4_scales(&self) -> &[u16] {
+        self.q4_scales.as_slice()
     }
 
     pub fn n_blocks(&self) -> usize {
@@ -401,6 +574,13 @@ impl CompressedMatrix {
                 let scales = &self.q8_scales[row * n_blocks..(row + 1) * n_blocks];
                 dequantize_q8_row(src, scales, dst);
             }
+            EmbedDType::Q4 => {
+                let n_blocks = self.n_blocks();
+                let rb = q4_row_bytes(self.cols);
+                let src = &self.q4[row * rb..(row + 1) * rb];
+                let scales = &self.q4_scales[row * n_blocks..(row + 1) * n_blocks];
+                dequantize_q4_row(src, scales, dst);
+            }
         }
     }
 
@@ -409,10 +589,10 @@ impl CompressedMatrix {
         self.int8_acts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Enable or disable the INT8-activation dot path for Q8 tables.
+    /// Enable or disable the INT8-activation dot path for Q8 / Q4 tables.
     pub fn set_int8_acts(&self, enabled: bool) {
         self.int8_acts.store(
-            enabled && self.dtype == EmbedDType::Q8,
+            enabled && matches!(self.dtype, EmbedDType::Q8 | EmbedDType::Q4),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -433,6 +613,7 @@ impl CompressedMatrix {
             self.q8.release_mapped_pages(r0 * cols, r1 * cols);
             let nb = self.n_blocks();
             self.q8_scales.release_mapped_pages(r0 * nb, r1 * nb);
+            self.q4_scales.release_mapped_pages(r0 * nb, r1 * nb);
         };
         Self::build(rows, cols, dtype, fill, release)
     }
@@ -498,6 +679,30 @@ impl CompressedMatrix {
                     r0 = r1;
                 }
                 Self::from_q8(q8, scales, rows, cols)
+            }
+            EmbedDType::Q4 => {
+                let nb = q8_n_blocks(cols);
+                let rb = q4_row_bytes(cols);
+                let mut q4 = vec![0u8; rows * rb];
+                let mut scales = vec![0u16; rows * nb];
+                let mut r0 = 0;
+                while r0 < rows {
+                    let r1 = (r0 + CHUNK).min(rows);
+                    q4[r0 * rb..r1 * rb]
+                        .par_chunks_mut(rb.max(1))
+                        .zip(scales[r0 * nb..r1 * nb].par_chunks_mut(nb.max(1)))
+                        .enumerate()
+                        .for_each_init(
+                            || vec![0f32; cols],
+                            |buf, (i, (d, s))| {
+                                fill(r0 + i, buf);
+                                quantize_q4_row(buf, d, s);
+                            },
+                        );
+                    release(r0, r1);
+                    r0 = r1;
+                }
+                Self::from_q4(q4, scales, rows, cols)
             }
         }
     }

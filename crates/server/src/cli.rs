@@ -77,9 +77,10 @@ pub struct ModelSourceArgs {
     #[arg(long)]
     pub latent: Option<String>,
 
-    /// KV-cache storage: `fp32` (default) or `q8` (symmetric int8).
-    #[arg(long, default_value = "fp32")]
-    pub kv_cache: String,
+    /// KV-cache quantization: `auto` (default, symmetric int8), `int8`/`q8`,
+    /// or `fp32`. Overrides `BITTY_KV_CACHE_QUANT`.
+    #[arg(long = "kv-cache-quant", alias = "kv-cache")]
+    pub kv_cache: Option<String>,
 
     /// Shorthand for `--kv-cache q8`.
     #[arg(long)]
@@ -128,11 +129,11 @@ impl ModelSourceArgs {
             quant_zero_threshold: self.quant_zero_threshold,
             quant_outlier_frac: self.quant_outlier_frac,
             latent: self.latent.clone(),
-            kv_cache: Some(if self.kv_q8 {
-                "q8".to_string()
+            kv_cache: if self.kv_q8 {
+                Some("q8".to_string())
             } else {
                 self.kv_cache.clone()
-            }),
+            },
             embed_dtype: Some(self.embed_dtype.clone()),
             lm_head_dtype: self.lm_head_dtype.clone(),
             lm_head_quant: self.lm_head_quant.clone(),
@@ -425,9 +426,10 @@ pub enum Commands {
         #[arg(long, default_value = "1,4")]
         batch_sizes: String,
 
-        /// KV-cache storage: `fp32` (default) or `q8`.
-        #[arg(long, default_value = "fp32")]
-        kv_cache: String,
+        /// KV-cache quantization: `auto` (default, symmetric int8), `int8`/`q8`,
+        /// or `fp32`. Overrides `BITTY_KV_CACHE_QUANT`.
+        #[arg(long = "kv-cache-quant", alias = "kv-cache")]
+        kv_cache: Option<String>,
 
         /// Shorthand for `--kv-cache q8`.
         #[arg(long)]
@@ -477,7 +479,7 @@ pub enum Commands {
         #[arg(long)]
         act_quant: Option<String>,
 
-        /// Runtime `lm_head` path: `auto`, `int8`, `f16`, or `fp32`.
+        /// Runtime `lm_head` path: `auto`, `q4`, `int8`, `f16`, or `fp32`.
         #[arg(long)]
         lm_head_quant: Option<String>,
     },
@@ -685,7 +687,7 @@ pub async fn run() -> anyhow::Result<()> {
                     quant_zero_threshold: None,
                     quant_outlier_frac: None,
                     latent: None,
-                    kv_cache: "fp32".into(),
+                    kv_cache: None,
                     kv_q8: false,
                     embed_dtype,
                     lm_head_dtype,
@@ -870,7 +872,7 @@ pub async fn run() -> anyhow::Result<()> {
                 prompt_len,
                 decode_len,
                 batch_sizes: parse_batch_sizes(&batch_sizes)?,
-                kv_cache: if kv_q8 { "q8".into() } else { kv_cache },
+                kv_cache: if kv_q8 { Some("q8".into()) } else { kv_cache },
                 mmap: !no_mmap,
                 quantize,
                 quant_group_size,

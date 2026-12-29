@@ -147,3 +147,228 @@ pub unsafe fn q8_axpy(
         }
     }
 }
+
+/// GQA-grouped Q8 Q·K scores on AVX2+FMA.
+///
+/// # Safety
+/// Same pointer contracts as AVX-512 `q8_qk_group`.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+pub unsafe fn q8_qk_group(
+    q: *const f32,
+    q_head_stride: usize,
+    kv_groups: usize,
+    k: *const i8,
+    k_scales: *const f32,
+    attn_len: usize,
+    head_dim: usize,
+    n_blocks: usize,
+    attn_scale: f32,
+    softcap: f32,
+    scores: *mut f32,
+) {
+    let full = head_dim / Q8_BLOCK;
+    let has_tail = full < n_blocks;
+    for t in 0..attn_len {
+        let k_row = k.add(t * head_dim);
+        let ks_row = k_scales.add(t * n_blocks);
+        if kv_groups <= 8 {
+            let mut acc = [_mm256_setzero_ps(); 8];
+            for b in 0..full {
+                let s = b * Q8_BLOCK;
+                let sc = _mm256_set1_ps(*ks_row.add(b) * attn_scale);
+                let vk0 = _mm256_mul_ps(load_i8x8_as_f32(k_row.add(s)), sc);
+                let vk1 = _mm256_mul_ps(load_i8x8_as_f32(k_row.add(s + 8)), sc);
+                let vk2 = _mm256_mul_ps(load_i8x8_as_f32(k_row.add(s + 16)), sc);
+                let vk3 = _mm256_mul_ps(load_i8x8_as_f32(k_row.add(s + 24)), sc);
+                for g in 0..kv_groups {
+                    let qg = q.add(g * q_head_stride + s);
+                    acc[g] = _mm256_fmadd_ps(_mm256_loadu_ps(qg), vk0, acc[g]);
+                    acc[g] = _mm256_fmadd_ps(_mm256_loadu_ps(qg.add(8)), vk1, acc[g]);
+                    acc[g] = _mm256_fmadd_ps(_mm256_loadu_ps(qg.add(16)), vk2, acc[g]);
+                    acc[g] = _mm256_fmadd_ps(_mm256_loadu_ps(qg.add(24)), vk3, acc[g]);
+                }
+            }
+            for g in 0..kv_groups {
+                let mut val = hsum256(acc[g]);
+                if has_tail {
+                    let start = full * Q8_BLOCK;
+                    let sc = *ks_row.add(full) * attn_scale;
+                    let qg = q.add(g * q_head_stride);
+                    let mut blk = 0.0f32;
+                    for i in start..head_dim {
+                        blk += *qg.add(i) * (*k_row.add(i) as f32);
+                    }
+                    val += blk * sc;
+                }
+                if softcap > 0.0 {
+                    val = softcap * (val / softcap).tanh();
+                }
+                *scores.add(g * attn_len + t) = val;
+            }
+        } else {
+            for g in 0..kv_groups {
+                let mut val = q8_dot(q.add(g * q_head_stride), k_row, ks_row, head_dim, n_blocks)
+                    * attn_scale;
+                if softcap > 0.0 {
+                    val = softcap * (val / softcap).tanh();
+                }
+                *scores.add(g * attn_len + t) = val;
+            }
+        }
+    }
+}
+
+/// GQA-grouped Q8 P·V accumulation on AVX2+FMA.
+///
+/// # Safety
+/// Same pointer contracts as AVX-512 `q8_pv_group`.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q8_pv_group(
+    scores: *const f32,
+    kv_groups: usize,
+    v: *const i8,
+    v_scales: *const f32,
+    attn_len: usize,
+    head_dim: usize,
+    n_blocks: usize,
+    out: *mut f32,
+) {
+    let full = head_dim / Q8_BLOCK;
+    let has_tail = full < n_blocks;
+    for t in 0..attn_len {
+        let v_row = v.add(t * head_dim);
+        let vs_row = v_scales.add(t * n_blocks);
+        for b in 0..full {
+            let s = b * Q8_BLOCK;
+            let vsc = _mm256_set1_ps(*vs_row.add(b));
+            let vv0 = _mm256_mul_ps(load_i8x8_as_f32(v_row.add(s)), vsc);
+            let vv1 = _mm256_mul_ps(load_i8x8_as_f32(v_row.add(s + 8)), vsc);
+            let vv2 = _mm256_mul_ps(load_i8x8_as_f32(v_row.add(s + 16)), vsc);
+            let vv3 = _mm256_mul_ps(load_i8x8_as_f32(v_row.add(s + 24)), vsc);
+            for g in 0..kv_groups {
+                let p = _mm256_set1_ps(*scores.add(g * attn_len + t));
+                let og = out.add(g * head_dim + s);
+                _mm256_storeu_ps(og, _mm256_fmadd_ps(vv0, p, _mm256_loadu_ps(og)));
+                _mm256_storeu_ps(
+                    og.add(8),
+                    _mm256_fmadd_ps(vv1, p, _mm256_loadu_ps(og.add(8))),
+                );
+                _mm256_storeu_ps(
+                    og.add(16),
+                    _mm256_fmadd_ps(vv2, p, _mm256_loadu_ps(og.add(16))),
+                );
+                _mm256_storeu_ps(
+                    og.add(24),
+                    _mm256_fmadd_ps(vv3, p, _mm256_loadu_ps(og.add(24))),
+                );
+            }
+        }
+        if has_tail {
+            let start = full * Q8_BLOCK;
+            let vsc = *vs_row.add(full);
+            for g in 0..kv_groups {
+                let sc = *scores.add(g * attn_len + t) * vsc;
+                let og = out.add(g * head_dim);
+                for i in start..head_dim {
+                    *og.add(i) += (*v_row.add(i) as f32) * sc;
+                }
+            }
+        }
+    }
+}
+
+/// GQA-grouped FP32 Q·K scores on AVX2+FMA.
+///
+/// # Safety
+/// Same pointer contracts as AVX-512 `f32_qk_group`.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+pub unsafe fn f32_qk_group(
+    q: *const f32,
+    q_head_stride: usize,
+    kv_groups: usize,
+    k: *const f32,
+    attn_len: usize,
+    head_dim: usize,
+    attn_scale: f32,
+    softcap: f32,
+    scores: *mut f32,
+) {
+    let chunks = head_dim / 8;
+    let tail_start = chunks * 8;
+    for t in 0..attn_len {
+        let k_row = k.add(t * head_dim);
+        if kv_groups <= 8 {
+            let mut acc = [_mm256_setzero_ps(); 8];
+            for c in 0..chunks {
+                let base = c * 8;
+                let vk = _mm256_loadu_ps(k_row.add(base));
+                for g in 0..kv_groups {
+                    acc[g] = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(q.add(g * q_head_stride + base)),
+                        vk,
+                        acc[g],
+                    );
+                }
+            }
+            for g in 0..kv_groups {
+                let mut val = hsum256(acc[g]);
+                let qg = q.add(g * q_head_stride);
+                for i in tail_start..head_dim {
+                    val += *qg.add(i) * *k_row.add(i);
+                }
+                val *= attn_scale;
+                if softcap > 0.0 {
+                    val = softcap * (val / softcap).tanh();
+                }
+                *scores.add(g * attn_len + t) = val;
+            }
+        } else {
+            for g in 0..kv_groups {
+                let mut val = f32_dot(q.add(g * q_head_stride), k_row, head_dim) * attn_scale;
+                if softcap > 0.0 {
+                    val = softcap * (val / softcap).tanh();
+                }
+                *scores.add(g * attn_len + t) = val;
+            }
+        }
+    }
+}
+
+/// GQA-grouped FP32 P·V accumulation on AVX2+FMA.
+///
+/// # Safety
+/// Same pointer contracts as AVX-512 `f32_pv_group`.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn f32_pv_group(
+    scores: *const f32,
+    kv_groups: usize,
+    v: *const f32,
+    attn_len: usize,
+    head_dim: usize,
+    out: *mut f32,
+) {
+    let chunks = head_dim / 8;
+    let tail_start = chunks * 8;
+    for t in 0..attn_len {
+        let v_row = v.add(t * head_dim);
+        for c in 0..chunks {
+            let base = c * 8;
+            let vv = _mm256_loadu_ps(v_row.add(base));
+            for g in 0..kv_groups {
+                let p = _mm256_set1_ps(*scores.add(g * attn_len + t));
+                let og = out.add(g * head_dim + base);
+                _mm256_storeu_ps(og, _mm256_fmadd_ps(vv, p, _mm256_loadu_ps(og)));
+            }
+        }
+        for i in tail_start..head_dim {
+            let vv = *v_row.add(i);
+            for g in 0..kv_groups {
+                *out.add(g * head_dim + i) += vv * *scores.add(g * attn_len + t);
+            }
+        }
+    }
+}

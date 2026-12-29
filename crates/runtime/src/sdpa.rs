@@ -385,23 +385,143 @@ fn attend_head(job: &HeadJob<'_>, h: usize, scores: &mut [f32], acc: &mut [f32],
         };
         let attn_len = k_end.saturating_sub(k_start);
 
-        for (t, s) in scores.iter_mut().enumerate().take(attn_len) {
-            let pos_k = k_start + t;
-            let dot = qk_dot(job.kv, job.slot, kv_h, pos_k, q_row, kv_stride, head_dim);
-            *s = scale_softcap(dot * job.attn_scale, job.softcap);
-        }
-
-        softmax_inplace(&mut scores[..attn_len]);
-
-        acc[..head_dim].fill(0.0);
-        for (t, &score) in scores[..attn_len].iter().enumerate() {
-            let pos_k = k_start + t;
-            v_axpy(
-                job.kv, job.slot, kv_h, pos_k, score, acc, kv_stride, head_dim,
-            );
-        }
         let out_base = pos_q * head_dim;
-        out[out_base..out_base + head_dim].copy_from_slice(&acc[..head_dim]);
+        let out_row = &mut out[out_base..out_base + head_dim];
+        if attn_len == 0 {
+            out_row.fill(0.0);
+            continue;
+        }
+        let mut fast_done = false;
+        if let KvView::Q8 {
+            k,
+            v,
+            k_scale,
+            v_scale,
+            num_kv_heads,
+            n_blocks,
+            ..
+        } = job.kv
+        {
+            let head_base = (job.slot * num_kv_heads + kv_h) * kv_stride * head_dim;
+            let scale_base = (job.slot * num_kv_heads + kv_h) * kv_stride * n_blocks;
+            let k_ptr = unsafe { k.as_ptr().add(head_base + k_start * head_dim) };
+            let ks_ptr = unsafe { k_scale.as_ptr().add(scale_base + k_start * n_blocks) };
+            let v_ptr = unsafe { v.as_ptr().add(head_base + k_start * head_dim) };
+            let vs_ptr = unsafe { v_scale.as_ptr().add(scale_base + k_start * n_blocks) };
+            #[cfg(target_arch = "x86_64")]
+            if attention_avx512_enabled() {
+                unsafe {
+                    avx512::q8_qk_group(
+                        q_row.as_ptr(),
+                        head_dim,
+                        1,
+                        k_ptr,
+                        ks_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        job.attn_scale,
+                        job.softcap,
+                        scores.as_mut_ptr(),
+                    );
+                }
+                softmax_inplace(&mut scores[..attn_len]);
+                out_row.fill(0.0);
+                unsafe {
+                    avx512::q8_pv_group(
+                        scores.as_ptr(),
+                        1,
+                        v_ptr,
+                        vs_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        out_row.as_mut_ptr(),
+                    );
+                }
+                fast_done = true;
+            } else if attention_avx2_enabled() {
+                unsafe {
+                    avx2::q8_qk_group(
+                        q_row.as_ptr(),
+                        head_dim,
+                        1,
+                        k_ptr,
+                        ks_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        job.attn_scale,
+                        job.softcap,
+                        scores.as_mut_ptr(),
+                    );
+                }
+                softmax_inplace(&mut scores[..attn_len]);
+                out_row.fill(0.0);
+                unsafe {
+                    avx2::q8_pv_group(
+                        scores.as_ptr(),
+                        1,
+                        v_ptr,
+                        vs_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        out_row.as_mut_ptr(),
+                    );
+                }
+                fast_done = true;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if attention_neon_enabled() {
+                unsafe {
+                    neon::q8_qk_group(
+                        q_row.as_ptr(),
+                        head_dim,
+                        1,
+                        k_ptr,
+                        ks_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        job.attn_scale,
+                        job.softcap,
+                        scores.as_mut_ptr(),
+                    );
+                }
+                softmax_inplace(&mut scores[..attn_len]);
+                out_row.fill(0.0);
+                unsafe {
+                    neon::q8_pv_group(
+                        scores.as_ptr(),
+                        1,
+                        v_ptr,
+                        vs_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        out_row.as_mut_ptr(),
+                    );
+                }
+                fast_done = true;
+            }
+        }
+        if !fast_done {
+            for (t, s) in scores.iter_mut().enumerate().take(attn_len) {
+                let pos_k = k_start + t;
+                let dot = qk_dot(job.kv, job.slot, kv_h, pos_k, q_row, kv_stride, head_dim);
+                *s = scale_softcap(dot * job.attn_scale, job.softcap);
+            }
+            softmax_inplace(&mut scores[..attn_len]);
+            acc[..head_dim].fill(0.0);
+            for (t, &score) in scores[..attn_len].iter().enumerate() {
+                let pos_k = k_start + t;
+                v_axpy(
+                    job.kv, job.slot, kv_h, pos_k, score, acc, kv_stride, head_dim,
+                );
+            }
+            out_row.copy_from_slice(&acc[..head_dim]);
+        }
     }
 }
 
@@ -487,7 +607,395 @@ fn v_axpy(
     }
 }
 
+fn should_parallel_kv_groups(
+    num_kv_heads: usize,
+    num_heads: usize,
+    attn_len: usize,
+    head_dim: usize,
+) -> bool {
+    num_kv_heads >= 2
+        && rayon::current_num_threads() > 1
+        && attn_len.saturating_mul(num_heads).saturating_mul(head_dim) >= 65_536
+}
+
+fn attend_kv_group_decode(
+    job: &HeadJob<'_>,
+    kv_h: usize,
+    k_start: usize,
+    attn_len: usize,
+    scores_buf: &mut [f32],
+    out_group: &mut [f32],
+) {
+    let kv_groups = job.num_heads / job.num_kv_heads;
+    let h0 = kv_h * kv_groups;
+    let head_dim = job.head_dim;
+    let kv_stride = job.kv.kv_stride();
+    let q_base = h0 * job.q_head_stride;
+    let q_ptr = unsafe { job.q.as_ptr().add(q_base) };
+
+    if attn_len == 0 {
+        out_group.fill(0.0);
+        return;
+    }
+
+    match job.kv {
+        KvView::Q8 {
+            k,
+            v,
+            k_scale,
+            v_scale,
+            num_kv_heads,
+            n_blocks,
+            ..
+        } => {
+            let head_base = (job.slot * num_kv_heads + kv_h) * kv_stride * head_dim;
+            let scale_base = (job.slot * num_kv_heads + kv_h) * kv_stride * n_blocks;
+            let k_ptr = unsafe { k.as_ptr().add(head_base + k_start * head_dim) };
+            let ks_ptr = unsafe { k_scale.as_ptr().add(scale_base + k_start * n_blocks) };
+            let v_ptr = unsafe { v.as_ptr().add(head_base + k_start * head_dim) };
+            let vs_ptr = unsafe { v_scale.as_ptr().add(scale_base + k_start * n_blocks) };
+
+            let mut ran_simd = false;
+            #[cfg(target_arch = "x86_64")]
+            {
+                if attention_avx512_enabled() {
+                    unsafe {
+                        avx512::q8_qk_group(
+                            q_ptr,
+                            job.q_head_stride,
+                            kv_groups,
+                            k_ptr,
+                            ks_ptr,
+                            attn_len,
+                            head_dim,
+                            n_blocks,
+                            job.attn_scale,
+                            job.softcap,
+                            scores_buf.as_mut_ptr(),
+                        );
+                    }
+                    ran_simd = true;
+                } else if attention_avx2_enabled() {
+                    unsafe {
+                        avx2::q8_qk_group(
+                            q_ptr,
+                            job.q_head_stride,
+                            kv_groups,
+                            k_ptr,
+                            ks_ptr,
+                            attn_len,
+                            head_dim,
+                            n_blocks,
+                            job.attn_scale,
+                            job.softcap,
+                            scores_buf.as_mut_ptr(),
+                        );
+                    }
+                    ran_simd = true;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if attention_neon_enabled() {
+                unsafe {
+                    neon::q8_qk_group(
+                        q_ptr,
+                        job.q_head_stride,
+                        kv_groups,
+                        k_ptr,
+                        ks_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        job.attn_scale,
+                        job.softcap,
+                        scores_buf.as_mut_ptr(),
+                    );
+                }
+                ran_simd = true;
+            }
+            if !ran_simd {
+                for g in 0..kv_groups {
+                    let q_row = &job.q[(h0 + g) * job.q_head_stride..][..head_dim];
+                    let s_row = &mut scores_buf[g * attn_len..(g + 1) * attn_len];
+                    for (t, s) in s_row.iter_mut().enumerate() {
+                        let pos_k = k_start + t;
+                        let k_row = &k[head_base + pos_k * head_dim..][..head_dim];
+                        let scales = &k_scale[scale_base + pos_k * n_blocks..][..n_blocks];
+                        let dot = q8_dot_scalar(q_row, k_row, scales, n_blocks);
+                        *s = scale_softcap(dot * job.attn_scale, job.softcap);
+                    }
+                }
+            }
+
+            for g in 0..kv_groups {
+                softmax_inplace(&mut scores_buf[g * attn_len..(g + 1) * attn_len]);
+            }
+
+            out_group.fill(0.0);
+            let mut ran_pv = false;
+            #[cfg(target_arch = "x86_64")]
+            {
+                if attention_avx512_enabled() {
+                    unsafe {
+                        avx512::q8_pv_group(
+                            scores_buf.as_ptr(),
+                            kv_groups,
+                            v_ptr,
+                            vs_ptr,
+                            attn_len,
+                            head_dim,
+                            n_blocks,
+                            out_group.as_mut_ptr(),
+                        );
+                    }
+                    ran_pv = true;
+                } else if attention_avx2_enabled() {
+                    unsafe {
+                        avx2::q8_pv_group(
+                            scores_buf.as_ptr(),
+                            kv_groups,
+                            v_ptr,
+                            vs_ptr,
+                            attn_len,
+                            head_dim,
+                            n_blocks,
+                            out_group.as_mut_ptr(),
+                        );
+                    }
+                    ran_pv = true;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if attention_neon_enabled() {
+                unsafe {
+                    neon::q8_pv_group(
+                        scores_buf.as_ptr(),
+                        kv_groups,
+                        v_ptr,
+                        vs_ptr,
+                        attn_len,
+                        head_dim,
+                        n_blocks,
+                        out_group.as_mut_ptr(),
+                    );
+                }
+                ran_pv = true;
+            }
+            if !ran_pv {
+                for g in 0..kv_groups {
+                    let s_row = &scores_buf[g * attn_len..(g + 1) * attn_len];
+                    let og = &mut out_group[g * head_dim..(g + 1) * head_dim];
+                    for (t, &score) in s_row.iter().enumerate() {
+                        let pos_k = k_start + t;
+                        let v_row = &v[head_base + pos_k * head_dim..][..head_dim];
+                        let scales = &v_scale[scale_base + pos_k * n_blocks..][..n_blocks];
+                        q8_axpy_scalar(v_row, scales, score, og, n_blocks);
+                    }
+                }
+            }
+        }
+        KvView::Fp32 {
+            k,
+            v,
+            batch_layout,
+            num_kv_heads,
+            ..
+        } => {
+            let head_base = if batch_layout {
+                (job.slot * num_kv_heads + kv_h) * kv_stride * head_dim
+            } else {
+                kv_h * kv_stride * head_dim
+            };
+            let k_ptr = unsafe { k.as_ptr().add(head_base + k_start * head_dim) };
+            let v_ptr = unsafe { v.as_ptr().add(head_base + k_start * head_dim) };
+
+            let mut ran_simd = false;
+            #[cfg(target_arch = "x86_64")]
+            {
+                if attention_avx512_enabled() {
+                    unsafe {
+                        avx512::f32_qk_group(
+                            q_ptr,
+                            job.q_head_stride,
+                            kv_groups,
+                            k_ptr,
+                            attn_len,
+                            head_dim,
+                            job.attn_scale,
+                            job.softcap,
+                            scores_buf.as_mut_ptr(),
+                        );
+                    }
+                    ran_simd = true;
+                } else if attention_avx2_enabled() {
+                    unsafe {
+                        avx2::f32_qk_group(
+                            q_ptr,
+                            job.q_head_stride,
+                            kv_groups,
+                            k_ptr,
+                            attn_len,
+                            head_dim,
+                            job.attn_scale,
+                            job.softcap,
+                            scores_buf.as_mut_ptr(),
+                        );
+                    }
+                    ran_simd = true;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if attention_neon_enabled() {
+                unsafe {
+                    neon::f32_qk_group(
+                        q_ptr,
+                        job.q_head_stride,
+                        kv_groups,
+                        k_ptr,
+                        attn_len,
+                        head_dim,
+                        job.attn_scale,
+                        job.softcap,
+                        scores_buf.as_mut_ptr(),
+                    );
+                }
+                ran_simd = true;
+            }
+            if !ran_simd {
+                for g in 0..kv_groups {
+                    let q_row = &job.q[(h0 + g) * job.q_head_stride..][..head_dim];
+                    let s_row = &mut scores_buf[g * attn_len..(g + 1) * attn_len];
+                    for (t, s) in s_row.iter_mut().enumerate() {
+                        let pos_k = k_start + t;
+                        let k_row = &k[head_base + pos_k * head_dim..][..head_dim];
+                        let dot: f32 = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum();
+                        *s = scale_softcap(dot * job.attn_scale, job.softcap);
+                    }
+                }
+            }
+
+            for g in 0..kv_groups {
+                softmax_inplace(&mut scores_buf[g * attn_len..(g + 1) * attn_len]);
+            }
+
+            out_group.fill(0.0);
+            let mut ran_pv = false;
+            #[cfg(target_arch = "x86_64")]
+            {
+                if attention_avx512_enabled() {
+                    unsafe {
+                        avx512::f32_pv_group(
+                            scores_buf.as_ptr(),
+                            kv_groups,
+                            v_ptr,
+                            attn_len,
+                            head_dim,
+                            out_group.as_mut_ptr(),
+                        );
+                    }
+                    ran_pv = true;
+                } else if attention_avx2_enabled() {
+                    unsafe {
+                        avx2::f32_pv_group(
+                            scores_buf.as_ptr(),
+                            kv_groups,
+                            v_ptr,
+                            attn_len,
+                            head_dim,
+                            out_group.as_mut_ptr(),
+                        );
+                    }
+                    ran_pv = true;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if attention_neon_enabled() {
+                unsafe {
+                    neon::f32_pv_group(
+                        scores_buf.as_ptr(),
+                        kv_groups,
+                        v_ptr,
+                        attn_len,
+                        head_dim,
+                        out_group.as_mut_ptr(),
+                    );
+                }
+                ran_pv = true;
+            }
+            if !ran_pv {
+                for g in 0..kv_groups {
+                    let s_row = &scores_buf[g * attn_len..(g + 1) * attn_len];
+                    let og = &mut out_group[g * head_dim..(g + 1) * head_dim];
+                    for (t, &score) in s_row.iter().enumerate() {
+                        let pos_k = k_start + t;
+                        let v_row = &v[head_base + pos_k * head_dim..][..head_dim];
+                        for (a, &b) in og.iter_mut().zip(v_row) {
+                            *a += score * b;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_decode_kv_groups(job: &HeadJob<'_>, out: &mut [f32]) {
+    let kv_groups = job.num_heads / job.num_kv_heads;
+    let max_k = if job.kv.batch_layout() {
+        job.position
+    } else {
+        0
+    };
+    let k_end = (max_k + 1).min(job.kv_seq_len);
+    let k_start = if job.kv_start == 0 {
+        0
+    } else {
+        let window = job.kv_seq_len.saturating_sub(job.kv_start).max(1);
+        k_end.saturating_sub(window)
+    };
+    let attn_len = k_end.saturating_sub(k_start);
+    let group_out_len = kv_groups * job.head_dim;
+    let need_scores = kv_groups * attn_len;
+
+    if should_parallel_kv_groups(job.num_kv_heads, job.num_heads, attn_len, job.head_dim) {
+        out.par_chunks_mut(group_out_len)
+            .enumerate()
+            .for_each(|(kv_h, out_g)| {
+                SCORES_SCRATCH.with(|s| {
+                    let mut sc = s.borrow_mut();
+                    if sc.len() < need_scores {
+                        sc.resize(need_scores, 0.0);
+                    }
+                    attend_kv_group_decode(
+                        job,
+                        kv_h,
+                        k_start,
+                        attn_len,
+                        &mut sc[..need_scores],
+                        out_g,
+                    );
+                });
+            });
+    } else {
+        SCORES_SCRATCH.with(|s| {
+            let mut sc = s.borrow_mut();
+            if sc.len() < need_scores {
+                sc.resize(need_scores, 0.0);
+            }
+            for kv_h in 0..job.num_kv_heads {
+                let out_g = &mut out[kv_h * group_out_len..(kv_h + 1) * group_out_len];
+                attend_kv_group_decode(job, kv_h, k_start, attn_len, &mut sc[..need_scores], out_g);
+            }
+        });
+    }
+}
+
 fn run_heads(job: &HeadJob<'_>, scores: &mut [f32], acc: &mut [f32], out: &mut [f32]) {
+    if job.seq_len == 1 {
+        let _ = (scores, acc);
+        run_decode_kv_groups(job, out);
+        return;
+    }
     if should_parallel_heads(job.num_heads, job.seq_len, job.kv_seq_len, job.head_dim) {
         let kv_seq_len = job.kv_seq_len;
         let head_dim = job.head_dim;
@@ -546,6 +1054,43 @@ pub fn scaled_dot_product_attention(
         seq_len * head_dim,
         &[num_heads, seq_len, head_dim],
     )
+}
+
+/// Zero-allocation single-token causal SDPA reading K/V from a [`KvCache`]
+/// and writing directly into `out` (`num_heads * head_dim` floats).
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_cached_into(
+    q: &[f32],
+    cache: &KvCache,
+    layer_idx: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_seq_len: usize,
+    kv_start: usize,
+    slot: usize,
+    position: usize,
+    attn_scale: f32,
+    softcap: f32,
+    out: &mut [f32],
+) {
+    let job = HeadJob {
+        q,
+        kv: cache.kv_view(layer_idx),
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len: 1,
+        kv_seq_len,
+        kv_start,
+        slot,
+        position,
+        attn_scale,
+        softcap,
+        q_seq_stride: head_dim,
+        q_head_stride: head_dim,
+    };
+    run_decode_kv_groups(&job, out);
 }
 
 /// Causal SDPA reading K/V from a [`KvCache`] (FP32 or Q8).

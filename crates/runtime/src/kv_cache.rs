@@ -27,9 +27,9 @@ impl KvCacheDType {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "fp32" | "f32" => Ok(Self::Fp32),
-            "q8" | "int8" | "q8_0" => Ok(Self::Q8),
+            "q8" | "int8" | "i8" | "q8_0" | "auto" => Ok(Self::Q8),
             other => Err(format!(
-                "unknown kv-cache dtype '{other}' (expected fp32 or q8)"
+                "unknown kv-cache dtype '{other}' (expected auto, int8, fp32 or q8)"
             )),
         }
     }
@@ -43,6 +43,81 @@ impl KvCacheDType {
 }
 
 /// Number of Q8 blocks covering `head_dim`.
+/// Runtime KV-cache quantization mode (`--kv-cache-quant`, `BITTY_KV_CACHE_QUANT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvCacheQuant {
+    /// Automatic selection (symmetric INT8).
+    #[default]
+    Auto,
+    /// Symmetric per-block INT8 KV cache (~3.6x smaller than FP32).
+    Int8,
+    /// Uncompressed FP32 KV cache.
+    Fp32,
+}
+
+impl KvCacheQuant {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "int8" | "i8" | "q8" | "q8_0" => Ok(Self::Int8),
+            "fp32" | "f32" => Ok(Self::Fp32),
+            other => Err(format!(
+                "unknown kv-cache dtype '{other}' (expected auto, int8, fp32 or q8)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Int8 => "int8",
+            Self::Fp32 => "fp32",
+        }
+    }
+
+    /// Resolve a CLI override, falling back to `BITTY_KV_CACHE_QUANT`.
+    pub fn resolve(cli: Option<&str>) -> Result<Self, String> {
+        if let Some(v) = cli.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::parse(v);
+        }
+        match std::env::var("BITTY_KV_CACHE_QUANT") {
+            Ok(v) => Self::parse(&v),
+            Err(_) => Ok(Self::Auto),
+        }
+    }
+
+    /// Minimum per-layer KV width (`num_kv_heads * head_dim`) at which `auto`
+    /// enables symmetric INT8 KV cache. Smaller models (e.g. SmolLM2-135M with
+    /// 3 × 64 = 192) keep their tiny KV cache in L2-resident FP32.
+    pub const AUTO_INT8_KV_WIDTH: usize = 512;
+
+    /// Resolve to the concrete storage dtype (defaults `Auto` to `Q8`).
+    #[inline]
+    pub fn to_dtype(self) -> KvCacheDType {
+        match self {
+            Self::Auto | Self::Int8 => KvCacheDType::Q8,
+            Self::Fp32 => KvCacheDType::Fp32,
+        }
+    }
+
+    /// Resolve to the concrete storage dtype for a given model configuration.
+    #[inline]
+    pub fn to_dtype_for_config(self, cfg: &crate::config::ModelConfig) -> KvCacheDType {
+        match self {
+            Self::Int8 => KvCacheDType::Q8,
+            Self::Fp32 => KvCacheDType::Fp32,
+            Self::Auto => {
+                let kv_width = cfg.num_kv_heads().saturating_mul(cfg.head_dim());
+                if kv_width >= Self::AUTO_INT8_KV_WIDTH {
+                    KvCacheDType::Q8
+                } else {
+                    KvCacheDType::Fp32
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 pub fn q8_n_blocks(head_dim: usize) -> usize {
     head_dim.div_ceil(Q8_BLOCK)
@@ -52,11 +127,64 @@ pub fn q8_n_blocks(head_dim: usize) -> usize {
 ///
 /// Each block stores `scale = absmax / 127` and
 /// `q = clamp(round(x / scale), -127, 127)`. A zero block stores scale 0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn quantize_q8_full_blocks_avx512(
+    src: *const f32,
+    dst: *mut i8,
+    scales: *mut f32,
+    full_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let sign_mask = _mm512_set1_ps(-0.0);
+    let lo = _mm512_set1_ps(-127.0);
+    let hi = _mm512_set1_ps(127.0);
+    for b in 0..full_blocks {
+        let o = b * Q8_BLOCK;
+        let v0 = _mm512_loadu_ps(src.add(o));
+        let v1 = _mm512_loadu_ps(src.add(o + 16));
+        let a0 = _mm512_andnot_ps(sign_mask, v0);
+        let a1 = _mm512_andnot_ps(sign_mask, v1);
+        let absmax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        if absmax == 0.0 {
+            *scales.add(b) = 0.0;
+            _mm256_storeu_si256(dst.add(o) as *mut __m256i, _mm256_setzero_si256());
+        } else {
+            *scales.add(b) = absmax / 127.0;
+            let inv = _mm512_set1_ps(127.0 / absmax);
+            let q0 =
+                _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v0, inv), lo), hi));
+            let q1 =
+                _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v1, inv), lo), hi));
+            _mm_storeu_si128(dst.add(o) as *mut __m128i, _mm512_cvtsepi32_epi8(q0));
+            _mm_storeu_si128(dst.add(o + 16) as *mut __m128i, _mm512_cvtsepi32_epi8(q1));
+        }
+    }
+}
+
 pub fn quantize_q8_row(src: &[f32], dst: &mut [i8], scales: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert_eq!(scales.len(), q8_n_blocks(src.len()));
     let n = src.len();
-    for (b, scale_out) in scales.iter_mut().enumerate() {
+    #[cfg(target_arch = "x86_64")]
+    let full = n / Q8_BLOCK;
+    #[cfg(target_arch = "x86_64")]
+    let start_b = if full > 0 && crate::sdpa::attention_avx512_enabled() {
+        unsafe {
+            quantize_q8_full_blocks_avx512(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                scales.as_mut_ptr(),
+                full,
+            );
+        }
+        full
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let start_b = 0;
+    for (b, scale_out) in scales.iter_mut().enumerate().skip(start_b) {
         let start = b * Q8_BLOCK;
         let end = (start + Q8_BLOCK).min(n);
         let mut amax = 0.0f32;
@@ -451,6 +579,57 @@ impl KvCache {
                             &mut layer.v_scale[sc..sc + self.n_blocks],
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation single-token KV update from contiguous `[num_kv_heads, head_dim]` slices.
+    pub fn update_single_token(
+        &mut self,
+        layer_idx: usize,
+        slot: usize,
+        k_data: &[f32],
+        v_data: &[f32],
+        position: usize,
+    ) {
+        let num_heads = self.num_kv_heads;
+        let head_dim = self.head_dim;
+        debug_assert_eq!(k_data.len(), num_heads * head_dim);
+        debug_assert_eq!(v_data.len(), num_heads * head_dim);
+        match self.dtype {
+            KvCacheDType::Fp32 => {
+                let cache_num_kv_heads = self.k[layer_idx].shape()[1];
+                let cache_seq_len = self.k[layer_idx].shape()[2];
+                let cache_k = self.k[layer_idx].as_f32_slice_mut();
+                let cache_v = self.v[layer_idx].as_f32_slice_mut();
+                for h in 0..num_heads {
+                    let src_base = h * head_dim;
+                    let dst_base = (slot * cache_num_kv_heads + h) * cache_seq_len * head_dim
+                        + position * head_dim;
+                    cache_k[dst_base..dst_base + head_dim]
+                        .copy_from_slice(&k_data[src_base..src_base + head_dim]);
+                    cache_v[dst_base..dst_base + head_dim]
+                        .copy_from_slice(&v_data[src_base..src_base + head_dim]);
+                }
+            }
+            KvCacheDType::Q8 => {
+                let n_blocks = self.n_blocks;
+                for h in 0..num_heads {
+                    let src_base = h * head_dim;
+                    let dst = self.kv_offset(slot, h, position);
+                    let sc = self.scale_offset(slot, h, position);
+                    let layer = &mut self.q8[layer_idx];
+                    quantize_q8_row(
+                        &k_data[src_base..src_base + head_dim],
+                        &mut layer.k[dst..dst + head_dim],
+                        &mut layer.k_scale[sc..sc + n_blocks],
+                    );
+                    quantize_q8_row(
+                        &v_data[src_base..src_base + head_dim],
+                        &mut layer.v[dst..dst + head_dim],
+                        &mut layer.v_scale[sc..sc + n_blocks],
+                    );
                 }
             }
         }

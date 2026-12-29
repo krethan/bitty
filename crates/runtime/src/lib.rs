@@ -65,7 +65,7 @@ pub use continuous::{
 pub use embed_quant::{
     compressed_lm_head, embed_avx2_enabled, with_scalar_embed, CompressedMatrix, EmbedDType,
 };
-pub use kv_cache::{KvCache, KvPrefixSnapshot};
+pub use kv_cache::{KvCache, KvCacheQuant, KvPrefixSnapshot};
 pub use lm_head::{compressed_lm_head_argmax, compressed_lm_head_argmax_batch, LmHeadQuant};
 pub use loader::{
     apply_weight_target, load_safetensors_archive_weights, load_safetensors_weights,

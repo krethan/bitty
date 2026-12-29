@@ -577,6 +577,10 @@ fn write_embed_table<W: Write>(
         match table.dtype {
             EmbedDType::F16 => write_f16_matrix(w, name, table),
             EmbedDType::Q8 => write_q8_matrix(w, name, table),
+            EmbedDType::Q4 => {
+                let q8 = table.transcode(EmbedDType::Q8);
+                write_q8_matrix(w, name, &q8)
+            }
             EmbedDType::Fp32 => Err(invalid("compressed embedding marked fp32")),
         }
     } else {
@@ -589,6 +593,10 @@ fn write_lm_head_weight<W: Write>(w: &mut Writer<W>, model: &Model) -> io::Resul
         match table.dtype {
             EmbedDType::F16 => write_f16_matrix(w, "lm_head.weight", table),
             EmbedDType::Q8 => write_q8_matrix(w, "lm_head.weight", table),
+            EmbedDType::Q4 => {
+                let q8 = table.transcode(EmbedDType::Q8);
+                write_q8_matrix(w, "lm_head.weight", &q8)
+            }
             EmbedDType::Fp32 => Err(invalid("compressed lm_head marked fp32")),
         }
     } else {
@@ -1506,6 +1514,10 @@ fn prefault_compressed(table: &CompressedMatrix) {
             prefault_i8(table.q8_data());
             prefault_f32(table.q8_scales());
         }
+        EmbedDType::Q4 => {
+            prefault_bytes(table.q4_data());
+            prefault_u16(table.q4_scales());
+        }
         EmbedDType::Fp32 => {}
     }
 }
@@ -1536,19 +1548,10 @@ fn prefault_mapped_weights(model: &Model) {
 }
 
 fn prefault_mapped_tables(model: &Model) {
-    if let Some(table) = model.embedding.compressed.as_ref() {
-        prefault_compressed(table);
-    }
     if let Some(table) = model.lm_head_c.as_ref() {
-        let tied = model
-            .embedding
-            .compressed
-            .as_ref()
-            .map(|embed| Arc::ptr_eq(embed, table))
-            .unwrap_or(false);
-        if !tied {
-            prefault_compressed(table);
-        }
+        prefault_compressed(table);
+    } else if let Some(table) = model.embedding.compressed.as_ref() {
+        prefault_compressed(table);
     }
 }
 

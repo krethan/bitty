@@ -268,3 +268,164 @@ pub unsafe fn i8_dot4(
     }
     out
 }
+
+/// INT8 activation · Q4 weight row on AVX2+FMA.
+///
+/// # Safety
+/// `a` covers `n_blocks * 32` bytes, `q` covers `n_blocks * 16` packed bytes,
+/// and `a_scale` / `corr4` / `scales` cover `n_blocks` entries.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_dot_i8(
+    a: *const i8,
+    a_scale: *const f32,
+    corr4: *const i32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut bias_corr = 0.0f32;
+    let full = len / Q8_BLOCK;
+    let mut b = 0;
+    while b + 2 <= full {
+        let ao = b * Q8_BLOCK;
+        let raw0 = _mm_loadu_si128(q.add(b * 16) as *const __m128i);
+        let raw1 = _mm_loadu_si128(q.add((b + 1) * 16) as *const __m128i);
+        let w0 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_0f),
+            _mm_and_si128(raw0, mask_0f),
+        );
+        let w1 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_0f),
+            _mm_and_si128(raw1, mask_0f),
+        );
+        let x0 = _mm256_loadu_si256(a.add(ao) as *const __m256i);
+        let x1 = _mm256_loadu_si256(a.add(ao + 32) as *const __m256i);
+        let d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones);
+        let d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones);
+        let sc0 = crate::embed_quant::f16_bits_to_f32(*scales.add(b)) * *a_scale.add(b);
+        let sc1 = crate::embed_quant::f16_bits_to_f32(*scales.add(b + 1)) * *a_scale.add(b + 1);
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_set1_ps(sc0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_set1_ps(sc1), acc1);
+        bias_corr += (*corr4.add(b) as f32) * sc0 + (*corr4.add(b + 1) as f32) * sc1;
+        b += 2;
+    }
+    hsum256(_mm256_add_ps(acc0, acc1)) - bias_corr
+        + crate::lm_head::i4_dot_tail(a, a_scale, q, scales, len, b, n_blocks)
+}
+
+/// Four INT8 activation rows against one Q4 weight row on AVX2+FMA.
+///
+/// # Safety
+/// Activation rows are strided by `stride` bytes and `n_blocks` scales/corr4.
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_dot4_i8(
+    a: *const i8,
+    stride: usize,
+    a_scale: *const f32,
+    corr4: *const i32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> [f32; 4] {
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut bias_corr = [0.0f32; 4];
+    let full = len / Q8_BLOCK;
+    for b in 0..full {
+        let ao = b * Q8_BLOCK;
+        let raw = _mm_loadu_si128(q.add(b * 16) as *const __m128i);
+        let w = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f),
+            _mm_and_si128(raw, mask_0f),
+        );
+        let ws = crate::embed_quant::f16_bits_to_f32(*scales.add(b));
+        for r in 0..4 {
+            let x = _mm256_loadu_si256(a.add(r * stride + ao) as *const __m256i);
+            let d = _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), ones);
+            let sc = ws * *a_scale.add(r * n_blocks + b);
+            acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_set1_ps(sc), acc[r]);
+            bias_corr[r] += (*corr4.add(r * n_blocks + b) as f32) * sc;
+        }
+    }
+    let mut out = [0f32; 4];
+    for r in 0..4 {
+        out[r] = hsum256(acc[r]) - bias_corr[r]
+            + crate::lm_head::i4_dot_tail(
+                a.add(r * stride),
+                a_scale.add(r * n_blocks),
+                q,
+                scales,
+                len,
+                full,
+                n_blocks,
+            );
+    }
+    out
+}
+
+/// FP32 activation · Q4 weight row on AVX2+FMA.
+///
+/// # Safety
+/// Pointers must cover `len` activations, `n_blocks * 16` packed bytes, and `n_blocks` scales.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn q4_dot_f32(
+    x: *const f32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let eight = _mm256_set1_epi32(8);
+    let full = len / Q8_BLOCK;
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..full {
+        let s = b * Q8_BLOCK;
+        let raw = _mm_loadu_si128(q.add(b * 16) as *const __m128i);
+        let lo = _mm_and_si128(raw, mask_0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
+        let f0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(lo), eight));
+        let f1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+            _mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8)),
+            eight,
+        ));
+        let f2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(hi), eight));
+        let f3 = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+            _mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8)),
+            eight,
+        ));
+        let p0 = _mm256_mul_ps(_mm256_loadu_ps(x.add(s)), f0);
+        let p1 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(s + 8)), f1, p0);
+        let p2 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(s + 16)), f2, p1);
+        let p3 = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(s + 24)), f3, p2);
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(b));
+        acc = _mm256_fmadd_ps(p3, _mm256_set1_ps(sc), acc);
+    }
+    let mut total = hsum256(acc);
+    if full < n_blocks {
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(full));
+        let start = full * Q8_BLOCK;
+        let blk = q.add(full * 16);
+        let mut block = 0.0f32;
+        for k in 0..16 {
+            let byte = *blk.add(k);
+            if start + k < len {
+                block += *x.add(start + k) * (((byte & 0x0f) as i32 - 8) as f32);
+            }
+            if start + 16 + k < len {
+                block += *x.add(start + 16 + k) * (((byte >> 4) as i32 - 8) as f32);
+            }
+        }
+        total += block * sc;
+    }
+    total
+}

@@ -237,6 +237,24 @@ impl RmsNorm {
         }
     }
 
+    /// Single-row RMSNorm in place using a precomputed `sum_sq = sum(data[i]^2)`
+    /// (used to fuse `relu2` activation with `ffn_sub_norm`).
+    pub(crate) fn forward_inplace_with_sum_sq(&self, data: &mut [f32], hidden: usize, sum_sq: f32) {
+        if self.kind != NormKind::Rms {
+            self.forward_inplace(data, 1, hidden);
+            return;
+        }
+        let w_row = &self.weight.as_f32_slice()[..hidden];
+        let inv_rms = 1.0 / (sum_sq / hidden as f32 + self.eps).sqrt();
+        if self.one_centered {
+            for j in 0..hidden {
+                data[j] = data[j] * (1.0 + w_row[j]) * inv_rms;
+            }
+        } else {
+            bitllm_tensor::simd::f32_mul_scaled_inplace(&mut data[..hidden], w_row, inv_rms);
+        }
+    }
+
     /// Normalize `rows × hidden` values in place without allocation.
     pub(crate) fn forward_inplace(&self, data: &mut [f32], rows: usize, hidden: usize) {
         let w_slice = self.weight.as_f32_slice();
@@ -253,23 +271,7 @@ impl RmsNorm {
                             row[j] = row[j] * (1.0 + w_row[j]) * inv_rms;
                         }
                     } else {
-                        // Use f32_mul_scaled via a small stack buffer when possible so
-                        // in-place RMSNorm is bit-identical to forward_rms.
-                        const STACK_H: usize = 8192;
-                        if hidden <= STACK_H {
-                            let mut tmp = [0.0f32; STACK_H];
-                            bitllm_tensor::simd::f32_mul_scaled(
-                                row,
-                                w_row,
-                                inv_rms,
-                                &mut tmp[..hidden],
-                            );
-                            row.copy_from_slice(&tmp[..hidden]);
-                        } else {
-                            let mut tmp = vec![0.0f32; hidden];
-                            bitllm_tensor::simd::f32_mul_scaled(row, w_row, inv_rms, &mut tmp);
-                            row.copy_from_slice(&tmp);
-                        }
+                        bitllm_tensor::simd::f32_mul_scaled_inplace(row, w_row, inv_rms);
                     }
                 }
             }

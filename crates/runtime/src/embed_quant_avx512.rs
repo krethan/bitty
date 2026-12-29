@@ -306,3 +306,262 @@ pub unsafe fn i8_dot_bw(
     }
     _mm512_reduce_add_ps(acc) + crate::lm_head::i8_dot_tail(a, a_scale, q, scales, len, b, n_blocks)
 }
+
+/// Unpack two consecutive 32-element Q4 blocks (32 packed bytes -> 64 u8 nibbles in 0..=15).
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn q4_unpack_pair(p: *const u8, mask_0f: __m256i, perm_idx: __m512i) -> __m512i {
+    let raw = _mm256_loadu_si256(p as *const __m256i);
+    let lo = _mm256_and_si256(raw, mask_0f);
+    let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_0f);
+    _mm512_permutex2var_epi64(
+        _mm512_castsi256_si512(lo),
+        perm_idx,
+        _mm512_castsi256_si512(hi),
+    )
+}
+
+/// Convert 4 IEEE F16 scales and multiply by 4 FP32 activation scales.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn q4_load_4scales(scales: *const u16, a_scale: *const f32) -> __m512 {
+    let h4 = _mm_loadl_epi64(scales as *const __m128i);
+    let w4 = _mm512_castps512_ps128(_mm512_cvtph_ps(_mm256_castsi128_si256(h4)));
+    let s4 = _mm_mul_ps(w4, _mm_loadu_ps(a_scale));
+    _mm512_castps128_ps512(s4)
+}
+
+/// Four INT8 activation rows against one Q4 weight row using `vpdpbusd`.
+///
+/// # Safety
+/// Activation rows are strided by `stride` bytes and `n_blocks` scales/corr4.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+pub unsafe fn q4_dot4_vnni(
+    a: *const i8,
+    stride: usize,
+    a_scale: *const f32,
+    corr4: *const i32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> [f32; 4] {
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let perm_idx = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    let idx01 = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    let zero = _mm512_setzero_si512();
+    let mut acc = [_mm512_setzero_ps(); 4];
+    let full = len / Q8_BLOCK;
+    let mut b = 0;
+    while b + 2 <= full {
+        let ao = b * Q8_BLOCK;
+        let w = q4_unpack_pair(q.add(b * 16), mask_0f, perm_idx);
+        let h2 = _mm_cvtsi32_si128((scales.add(b) as *const i32).read_unaligned());
+        let w2 = _mm512_castps512_ps128(_mm512_cvtph_ps(_mm256_castsi128_si256(h2)));
+        for r in 0..4 {
+            let ar = a.add(r * stride + ao);
+            let sr = a_scale.add(r * n_blocks + b);
+            let cr = corr4.add(r * n_blocks + b);
+            let d = _mm512_dpbusd_epi32(zero, w, _mm512_loadu_si512(ar as *const _));
+            let c = _mm512_mask_sub_epi32(
+                _mm512_mask_sub_epi32(d, 0x0001, d, _mm512_set1_epi32(*cr)),
+                0x0100,
+                d,
+                _mm512_set1_epi32(*cr.add(1)),
+            );
+            let s2 = _mm_mul_ps(w2, _mm_castsi128_ps(_mm_loadl_epi64(sr as *const __m128i)));
+            let sc = _mm512_permutexvar_ps(idx01, _mm512_castps128_ps512(s2));
+            acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(c), sc, acc[r]);
+        }
+        b += 2;
+    }
+    let mut out = [0f32; 4];
+    for r in 0..4 {
+        out[r] = _mm512_reduce_add_ps(acc[r])
+            + crate::lm_head::i4_dot_tail(
+                a.add(r * stride),
+                a_scale.add(r * n_blocks),
+                q,
+                scales,
+                len,
+                b,
+                n_blocks,
+            );
+    }
+    out
+}
+
+/// INT8 activation · Q4 weight row on AVX-512BW without VNNI.
+///
+/// # Safety
+/// Same pointer contract as [`q4_dot_vnni`].
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_dot_bw(
+    a: *const i8,
+    a_scale: *const f32,
+    corr4: *const i32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let perm_idx = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    let idx01 = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    let idx23 = _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    let ones = _mm512_set1_epi16(1);
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let full = len / Q8_BLOCK;
+    let mut b = 0;
+    while b + 4 <= full {
+        let ao = b * Q8_BLOCK;
+        let qo = b * 16;
+        let w0 = q4_unpack_pair(q.add(qo), mask_0f, perm_idx);
+        let w1 = q4_unpack_pair(q.add(qo + 32), mask_0f, perm_idx);
+        let x0 = _mm512_loadu_si512(a.add(ao) as *const _);
+        let x1 = _mm512_loadu_si512(a.add(ao + 64) as *const _);
+        let d0 = _mm512_madd_epi16(_mm512_maddubs_epi16(w0, x0), ones);
+        let d1 = _mm512_madd_epi16(_mm512_maddubs_epi16(w1, x1), ones);
+        let c0 = _mm512_mask_sub_epi32(
+            _mm512_mask_sub_epi32(d0, 0x0001, d0, _mm512_set1_epi32(*corr4.add(b))),
+            0x0100,
+            d0,
+            _mm512_set1_epi32(*corr4.add(b + 1)),
+        );
+        let c1 = _mm512_mask_sub_epi32(
+            _mm512_mask_sub_epi32(d1, 0x0001, d1, _mm512_set1_epi32(*corr4.add(b + 2))),
+            0x0100,
+            d1,
+            _mm512_set1_epi32(*corr4.add(b + 3)),
+        );
+        let sc4 = q4_load_4scales(scales.add(b), a_scale.add(b));
+        let s0 = _mm512_permutexvar_ps(idx01, sc4);
+        let s1 = _mm512_permutexvar_ps(idx23, sc4);
+        acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(c0), s0, acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(c1), s1, acc1);
+        b += 4;
+    }
+    _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1))
+        + crate::lm_head::i4_dot_tail(a, a_scale, q, scales, len, b, n_blocks)
+}
+
+/// FP32 activation · Q4 weight row.
+///
+/// # Safety
+/// Pointers must cover `len` activations, `n_blocks * 16` packed bytes, and `n_blocks` scales.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn q4_dot_f32(
+    x: *const f32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let eight = _mm512_set1_epi32(8);
+    let full = len / Q8_BLOCK;
+    let mut acc = _mm512_setzero_ps();
+    for b in 0..full {
+        let s = b * Q8_BLOCK;
+        let raw = _mm_loadu_si128(q.add(b * 16) as *const __m128i);
+        let lo = _mm512_cvtepi32_ps(_mm512_sub_epi32(
+            _mm512_cvtepu8_epi32(_mm_and_si128(raw, mask_0f)),
+            eight,
+        ));
+        let hi = _mm512_cvtepi32_ps(_mm512_sub_epi32(
+            _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f)),
+            eight,
+        ));
+        let p0 = _mm512_mul_ps(_mm512_loadu_ps(x.add(s)), lo);
+        let p1 = _mm512_fmadd_ps(_mm512_loadu_ps(x.add(s + 16)), hi, p0);
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(b));
+        acc = _mm512_fmadd_ps(p1, _mm512_set1_ps(sc), acc);
+    }
+    let mut total = _mm512_reduce_add_ps(acc);
+    if full < n_blocks {
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(full));
+        let start = full * Q8_BLOCK;
+        let blk = q.add(full * 16);
+        let mut block = 0.0f32;
+        for k in 0..16 {
+            let byte = *blk.add(k);
+            if start + k < len {
+                block += *x.add(start + k) * (((byte & 0x0f) as i32 - 8) as f32);
+            }
+            if start + 16 + k < len {
+                block += *x.add(start + 16 + k) * (((byte >> 4) as i32 - 8) as f32);
+            }
+        }
+        total += block * sc;
+    }
+    total
+}
+
+/// Unpack two consecutive 32-element Q4 blocks without `vpermi2q` into
+/// `[b[0..16], b1[0..16], b[16..32], b1[16..32]]` order (matching `a_perm`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn q4_unpack_pair_fast(p: *const u8, mask_0f: __m256i) -> __m512i {
+    let raw = _mm256_loadu_si256(p as *const __m256i);
+    let lo = _mm256_and_si256(raw, mask_0f);
+    let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_0f);
+    _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+}
+
+/// Sequential single-row INT8 · Q4 using `a_perm` (zero `vpermi2q`), 4 blocks (64B) per iter.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_dot_vnni_fast(
+    a_perm: *const i8,
+    a_raw: *const i8,
+    a_scale: *const f32,
+    corr4: *const i32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = _mm256_set1_epi8(0x0f);
+    let idx01 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1);
+    let idx23 = _mm512_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 3);
+    let zero = _mm512_setzero_si512();
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let full = len / Q8_BLOCK;
+    let mut b = 0;
+    while b + 4 <= full {
+        let ao = b * Q8_BLOCK;
+        let qo = b * 16;
+        let w0 = q4_unpack_pair_fast(q.add(qo), mask_0f);
+        let w1 = q4_unpack_pair_fast(q.add(qo + 32), mask_0f);
+        let d0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(a_perm.add(ao) as *const _));
+        let d1 = _mm512_dpbusd_epi32(
+            zero,
+            w1,
+            _mm512_loadu_si512(a_perm.add(ao + 64) as *const _),
+        );
+        let c0 = _mm512_mask_sub_epi32(
+            _mm512_mask_sub_epi32(d0, 0x0001, d0, _mm512_set1_epi32(*corr4.add(b))),
+            0x0010,
+            d0,
+            _mm512_set1_epi32(*corr4.add(b + 1)),
+        );
+        let c1 = _mm512_mask_sub_epi32(
+            _mm512_mask_sub_epi32(d1, 0x0001, d1, _mm512_set1_epi32(*corr4.add(b + 2))),
+            0x0010,
+            d1,
+            _mm512_set1_epi32(*corr4.add(b + 3)),
+        );
+        let sc4 = q4_load_4scales(scales.add(b), a_scale.add(b));
+        let s0 = _mm512_permutexvar_ps(idx01, sc4);
+        let s1 = _mm512_permutexvar_ps(idx23, sc4);
+        acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(c0), s0, acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(c1), s1, acc1);
+        b += 4;
+    }
+    _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1))
+        + crate::lm_head::i4_dot_tail(a_raw, a_scale, q, scales, len, b, n_blocks)
+}

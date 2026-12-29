@@ -191,3 +191,173 @@ pub unsafe fn i8_dot_mull(
     }
     vaddvq_f32(acc) + crate::lm_head::i8_dot_tail(a, a_scale, q, scales, len, full, n_blocks)
 }
+
+/// INT8 activation · Q4 weight row using ARMv8.2 dotprod (`sdot`).
+///
+/// # Safety
+/// `a` covers `n_blocks * 32` bytes, `q` covers `n_blocks * 16` packed bytes,
+/// and `a_scale` / `scales` cover `n_blocks` entries.
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn q4_dot_sdot(
+    a: *const i8,
+    a_scale: *const f32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_u8(8);
+    let zero = vdupq_n_s32(0);
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let full = len / Q8_BLOCK;
+    let mut b = 0;
+    while b + 2 <= full {
+        let ao = b * Q8_BLOCK;
+        let raw0 = vld1q_u8(q.add(b * 16));
+        let lo0 = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(raw0, mask_0f), eight));
+        let hi0 = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(raw0, 4), eight));
+        let d0 = vdotq_s32(
+            vdotq_s32(zero, lo0, vld1q_s8(a.add(ao))),
+            hi0,
+            vld1q_s8(a.add(ao + 16)),
+        );
+        let raw1 = vld1q_u8(q.add((b + 1) * 16));
+        let lo1 = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(raw1, mask_0f), eight));
+        let hi1 = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(raw1, 4), eight));
+        let d1 = vdotq_s32(
+            vdotq_s32(zero, lo1, vld1q_s8(a.add(ao + 32))),
+            hi1,
+            vld1q_s8(a.add(ao + 48)),
+        );
+        let sc0 = crate::embed_quant::f16_bits_to_f32(*scales.add(b)) * *a_scale.add(b);
+        let sc1 = crate::embed_quant::f16_bits_to_f32(*scales.add(b + 1)) * *a_scale.add(b + 1);
+        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(d0), sc0);
+        acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(d1), sc1);
+        b += 2;
+    }
+    vaddvq_f32(vaddq_f32(acc0, acc1))
+        + crate::lm_head::i4_dot_tail(a, a_scale, q, scales, len, b, n_blocks)
+}
+
+/// INT8 activation · Q4 weight row on baseline NEON.
+///
+/// # Safety
+/// Same pointer contract as [`q4_dot_sdot`].
+#[target_feature(enable = "neon")]
+pub unsafe fn q4_dot_mull(
+    a: *const i8,
+    a_scale: *const f32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_u8(8);
+    let mut acc = vdupq_n_f32(0.0);
+    let full = len / Q8_BLOCK;
+    for b in 0..full {
+        let ao = b * Q8_BLOCK;
+        let raw = vld1q_u8(q.add(b * 16));
+        let lo = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(raw, mask_0f), eight));
+        let hi = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(raw, 4), eight));
+        let d = vaddq_s32(
+            mull_dot(lo, vld1q_s8(a.add(ao))),
+            mull_dot(hi, vld1q_s8(a.add(ao + 16))),
+        );
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(b)) * *a_scale.add(b);
+        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(d), sc);
+    }
+    vaddvq_f32(acc) + crate::lm_head::i4_dot_tail(a, a_scale, q, scales, len, full, n_blocks)
+}
+
+/// FP32 activation · Q4 weight row on NEON.
+///
+/// # Safety
+/// Pointers must cover `len` activations, `n_blocks * 16` packed bytes, and `n_blocks` scales.
+#[target_feature(enable = "neon")]
+pub unsafe fn q4_dot_f32(
+    x: *const f32,
+    q: *const u8,
+    scales: *const u16,
+    len: usize,
+    n_blocks: usize,
+) -> f32 {
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_u8(8);
+    let mut acc = vdupq_n_f32(0.0);
+    let full = len / Q8_BLOCK;
+    for b in 0..full {
+        let s = b * Q8_BLOCK;
+        let raw = vld1q_u8(q.add(b * 16));
+        let lo = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(raw, mask_0f), eight));
+        let hi = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(raw, 4), eight));
+        let mut blk = vdupq_n_f32(0.0);
+        let lo16 = vmovl_s8(vget_low_s8(lo));
+        let lo16h = vmovl_s8(vget_high_s8(lo));
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s)),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))),
+        );
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 4)),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))),
+        );
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 8)),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16h))),
+        );
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 12)),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16h))),
+        );
+        let hi16 = vmovl_s8(vget_low_s8(hi));
+        let hi16h = vmovl_s8(vget_high_s8(hi));
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 16)),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))),
+        );
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 20)),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))),
+        );
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 24)),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16h))),
+        );
+        blk = vfmaq_f32(
+            blk,
+            vld1q_f32(x.add(s + 28)),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16h))),
+        );
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(b));
+        acc = vfmaq_n_f32(acc, blk, sc);
+    }
+    let mut total = vaddvq_f32(acc);
+    if full < n_blocks {
+        let sc = crate::embed_quant::f16_bits_to_f32(*scales.add(full));
+        let start = full * Q8_BLOCK;
+        let blk = q.add(full * 16);
+        let mut block = 0.0f32;
+        for k in 0..16 {
+            let byte = *blk.add(k);
+            if start + k < len {
+                block += *x.add(start + k) * (((byte & 0x0f) as i32 - 8) as f32);
+            }
+            if start + 16 + k < len {
+                block += *x.add(start + 16 + k) * (((byte >> 4) as i32 - 8) as f32);
+            }
+        }
+        total += block * sc;
+    }
+    total
+}

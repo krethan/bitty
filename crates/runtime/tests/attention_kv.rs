@@ -282,3 +282,113 @@ fn fp32_cached_sdpa_avx2_matches_scalar_gqa() {
     let diff = max_abs_diff(simd.as_f32_slice(), scalar.as_f32_slice());
     assert!(diff <= 1e-4, "cached SDPA AVX2 vs scalar max abs {diff}");
 }
+
+#[test]
+fn kv_cache_quant_parse_and_auto_threshold() {
+    use bitllm_runtime::{KvCacheDType, KvCacheQuant, ModelConfig};
+
+    assert_eq!(KvCacheQuant::parse("auto").unwrap(), KvCacheQuant::Auto);
+    assert_eq!(KvCacheQuant::parse("int8").unwrap(), KvCacheQuant::Int8);
+    assert_eq!(KvCacheQuant::parse("q8").unwrap(), KvCacheQuant::Int8);
+    assert_eq!(KvCacheQuant::parse("fp32").unwrap(), KvCacheQuant::Fp32);
+    assert!(KvCacheQuant::parse("fp16").is_err());
+
+    let mut small = ModelConfig::tiny_test();
+    small.num_heads = 9;
+    small.num_kv_heads = Some(3);
+    small.hidden_size = 576; // kv_width = 3 * 64 = 192 < 512
+    assert_eq!(
+        KvCacheQuant::Auto.to_dtype_for_config(&small),
+        KvCacheDType::Fp32
+    );
+
+    let mut large = ModelConfig::tiny_test();
+    large.num_heads = 20;
+    large.num_kv_heads = Some(5);
+    large.hidden_size = 2560; // kv_width = 5 * 128 = 640 >= 512
+    assert_eq!(
+        KvCacheQuant::Auto.to_dtype_for_config(&large),
+        KvCacheDType::Q8
+    );
+    assert_eq!(
+        KvCacheQuant::Fp32.to_dtype_for_config(&large),
+        KvCacheDType::Fp32
+    );
+    assert_eq!(
+        KvCacheQuant::Int8.to_dtype_for_config(&small),
+        KvCacheDType::Q8
+    );
+}
+
+#[test]
+fn gqa_grouped_q8_and_fp32_decode_attention_matches_scalar_at_long_context() {
+    use bitllm_runtime::kv_cache::{KvCache, KvCacheDType};
+    use bitllm_runtime::sdpa::{scaled_dot_product_attention_cached_into, with_scalar_attention};
+
+    for dtype in [KvCacheDType::Fp32, KvCacheDType::Q8] {
+        for (num_heads, num_kv_heads, head_dim, ctx_len, softcap) in [
+            (20usize, 5usize, 128usize, 256usize, 0.0f32),
+            (8, 2, 64, 96, 30.0),
+            (4, 4, 48, 40, 0.0),
+        ] {
+            let mut cache = KvCache::with_dtype(1, 1, ctx_len + 4, num_kv_heads, head_dim, dtype);
+            cache.reserve(0, 0, ctx_len);
+            for pos in 0..ctx_len {
+                let k: Vec<f32> = (0..num_kv_heads * head_dim)
+                    .map(|i| (((pos * 31 + i) as f32) * 0.017).sin() * 0.7)
+                    .collect();
+                let v: Vec<f32> = (0..num_kv_heads * head_dim)
+                    .map(|i| (((pos * 19 + i) as f32) * 0.023).cos() * 0.7)
+                    .collect();
+                cache.update_single_token(0, 0, &k, &v, pos);
+            }
+            let q: Vec<f32> = (0..num_heads * head_dim)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.9)
+                .collect();
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let mut out_simd = vec![0.0f32; num_heads * head_dim];
+            let mut out_scalar = vec![0.0f32; num_heads * head_dim];
+            scaled_dot_product_attention_cached_into(
+                &q,
+                &cache,
+                0,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                ctx_len,
+                0,
+                0,
+                ctx_len - 1,
+                scale,
+                softcap,
+                &mut out_simd,
+            );
+            with_scalar_attention(|| {
+                scaled_dot_product_attention_cached_into(
+                    &q,
+                    &cache,
+                    0,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    ctx_len,
+                    0,
+                    0,
+                    ctx_len - 1,
+                    scale,
+                    softcap,
+                    &mut out_scalar,
+                );
+            });
+            let max_err = out_simd
+                .iter()
+                .zip(out_scalar.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "GQA decode SIMD vs scalar mismatch dtype={dtype:?} heads={num_heads}/{num_kv_heads} dim={head_dim} ctx={ctx_len}: {max_err}"
+            );
+        }
+    }
+}
