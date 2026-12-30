@@ -387,6 +387,12 @@ pub fn bench_real_qat() {
     // different gs / A8 / scheme without retraining; load to skip training.
     let save_latent_path = std::env::var("QAT_SAVE_LATENT").ok();
     let load_latent_path = std::env::var("QAT_LOAD_LATENT").ok();
+    // Warm start: load latent weights, then CONTINUE training from them
+    // (unlike QAT_LOAD_LATENT, which skips training). Optimizer moments are
+    // not stored in latent checkpoints, so Adam restarts cold.
+    let init_latent_path = std::env::var("QAT_INIT_LATENT")
+        .ok()
+        .filter(|p| !p.is_empty());
     let win_len: usize = std::env::var("QAT_WIN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -691,6 +697,16 @@ pub fn bench_real_qat() {
             .with_min_delta(min_delta);
     }
     let mut qat = QATModel::new(load_real_model(), qat_cfg);
+    if let Some(path) = &init_latent_path {
+        // Keep the original FP32 model as the frozen distillation teacher before
+        // overwriting `qat.model` with the warm-start latent checkpoint.
+        qat = qat.with_teacher(teacher);
+        load_latent(&mut qat.model, Path::new(path))
+            .unwrap_or_else(|e| panic!("failed to load init latent {path}: {e}"));
+        println!(
+            "  warm start: loaded latent weights from {path} (frozen teacher = original FP32)"
+        );
+    }
     // Periodic latent checkpoints + held-out eval (long runs):
     //   QAT_CKPT_DIR / QAT_CKPT_EVERY  -> <dir>/step_<N>.latent every N steps
     //   QAT_PERIODIC_EVAL=<tokens>     -> held-out ppl / top-1 every
@@ -705,6 +721,28 @@ pub fn bench_real_qat() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // Optional second held-out slice, given as token offsets into the corpus:
+    // QAT_EVAL2_START / QAT_EVAL2_LEN. It must lie inside the held-out prefix
+    // (start + len <= QAT_EVAL_LEN) so it is never sampled for training.
+    let eval2_start: usize = std::env::var("QAT_EVAL2_START")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let eval2_len: usize = std::env::var("QAT_EVAL2_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let eval2_tokens: Vec<u32> = if eval2_len > 0 {
+        assert!(
+            eval2_start + eval2_len <= eval_len,
+            "QAT_EVAL2 slice {}..{} is outside the held-out prefix of {eval_len} tokens",
+            eval2_start,
+            eval2_start + eval2_len
+        );
+        corpus_tokens[eval2_start..eval2_start + eval2_len].to_vec()
+    } else {
+        Vec::new()
+    };
     let eval_every: usize = std::env::var("QAT_PERIODIC_EVAL_EVERY")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -718,6 +756,8 @@ pub fn bench_real_qat() {
         let hook_identity = identity;
         let hook_tokens: Vec<u32> = ppl_tokens[..periodic_eval.min(ppl_tokens.len())].to_vec();
         let hook_ctx = ctx;
+        let hook_tokens2 = eval2_tokens.clone();
+        let hook_eval2_start = eval2_start;
         let hook_steps = steps;
         let mut hook_teacher = load_real_model();
         let t0 = std::time::Instant::now();
@@ -764,6 +804,18 @@ pub fn bench_real_qat() {
                     hook_tokens.len(),
                     te.elapsed().as_secs_f64()
                 );
+                if !hook_tokens2.is_empty() {
+                    let te = std::time::Instant::now();
+                    let (ppl2, acc2, agree2) =
+                        eval_heldout(&mut deployed, &mut hook_teacher, &hook_tokens2, hook_ctx);
+                    eprintln!(
+                        "[long] eval2 step {step}: held-out ppl {ppl2:.2}  next-token top-1 {:.1}%  teacher top-1 agreement {:.1}%  ({} tokens from corpus offset {hook_eval2_start}, {:.1}s)",
+                        acc2 * 100.0,
+                        agree2 * 100.0,
+                        hook_tokens2.len(),
+                        te.elapsed().as_secs_f64()
+                    );
+                }
             }
             let _ = io::stderr().flush();
         }));
