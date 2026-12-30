@@ -317,6 +317,58 @@ fn ln_softmax(row: &[f32], target: usize) -> f64 {
     row[target] as f64 - lse
 }
 
+/// Held-out sliding-window perplexity plus next-token top-1 accuracy and
+/// top-1 agreement with the frozen FP32 teacher, on the same windows.
+fn eval_heldout(
+    model: &mut Model,
+    teacher: &mut Model,
+    tokens: &[u32],
+    ctx: usize,
+) -> (f64, f64, f64) {
+    let vocab = model.config.vocab_size;
+    let mut sum_nll = 0.0;
+    let mut n = 0usize;
+    let mut correct = 0usize;
+    let mut agree = 0usize;
+    let mut i = 0;
+    let argmax = |row: &[f32]| -> usize {
+        let mut best = 0;
+        for (j, &v) in row.iter().enumerate() {
+            if v > row[best] {
+                best = j;
+            }
+        }
+        best
+    };
+    while i + 1 < tokens.len() {
+        let end = (i + ctx + 1).min(tokens.len());
+        let window = &tokens[i..end];
+        model.clear_cache();
+        let logits = model.forward(window);
+        teacher.clear_cache();
+        let t_logits = teacher.forward(window);
+        let slice = logits.as_f32_slice();
+        let t_slice = t_logits.as_f32_slice();
+        for t in 0..window.len() - 1 {
+            let target = window[t + 1] as usize;
+            let row = &slice[t * vocab..(t + 1) * vocab];
+            let t_row = &t_slice[t * vocab..(t + 1) * vocab];
+            sum_nll += -ln_softmax(row, target);
+            let a = argmax(row);
+            if a == target {
+                correct += 1;
+            }
+            if a == argmax(t_row) {
+                agree += 1;
+            }
+            n += 1;
+        }
+        i += ctx;
+    }
+    let d = n.max(1) as f64;
+    ((sum_nll / d).exp(), correct as f64 / d, agree as f64 / d)
+}
+
 /// Run a real-model QAT pass. `steps` controls the budget; the config otherwise
 /// defaults to grouped ternary (the project default) with the FP32 head.
 pub fn bench_real_qat() {
@@ -601,7 +653,7 @@ pub fn bench_real_qat() {
     // QAT: distill deployed graph against frozen FP32 teacher. Use the
     // soft-target KL loss (the perplexity-relevant objective), not raw MSE.
     let mut qat_cfg = QATConfig::new()
-        .with_quant(qcfg)
+        .with_quant(qcfg.clone())
         .with_loss(loss_kind)
         .with_margin(margin)
         .with_ce_mix(ce_mix)
@@ -639,6 +691,83 @@ pub fn bench_real_qat() {
             .with_min_delta(min_delta);
     }
     let mut qat = QATModel::new(load_real_model(), qat_cfg);
+    // Periodic latent checkpoints + held-out eval (long runs):
+    //   QAT_CKPT_DIR / QAT_CKPT_EVERY  -> <dir>/step_<N>.latent every N steps
+    //   QAT_PERIODIC_EVAL=<tokens>     -> held-out ppl / top-1 every
+    //                                    QAT_PERIODIC_EVAL_EVERY steps
+    //                                    (default: checkpoint interval, else 100)
+    let ckpt_dir = std::env::var("QAT_CKPT_DIR").ok().filter(|d| !d.is_empty());
+    let ckpt_every: usize = std::env::var("QAT_CKPT_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let periodic_eval: usize = std::env::var("QAT_PERIODIC_EVAL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let eval_every: usize = std::env::var("QAT_PERIODIC_EVAL_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if ckpt_dir.is_some() { ckpt_every } else { 100 })
+        .max(1);
+    if ckpt_dir.is_some() || periodic_eval > 0 {
+        if let Some(dir) = &ckpt_dir {
+            fs::create_dir_all(dir).unwrap_or_else(|e| panic!("create {dir}: {e}"));
+        }
+        let hook_quant = qcfg.clone();
+        let hook_identity = identity;
+        let hook_tokens: Vec<u32> = ppl_tokens[..periodic_eval.min(ppl_tokens.len())].to_vec();
+        let hook_ctx = ctx;
+        let hook_steps = steps;
+        let mut hook_teacher = load_real_model();
+        let t0 = std::time::Instant::now();
+        let mut last_t = t0;
+        let mut last_step = 0usize;
+        qat.step_hook = Some(Box::new(move |step: usize, model: &Model| {
+            let now = std::time::Instant::now();
+            let since = now.duration_since(last_t).as_secs_f64() / (step - last_step).max(1) as f64;
+            let avg = now.duration_since(t0).as_secs_f64() / step.max(1) as f64;
+            last_t = now;
+            last_step = step;
+            let do_ckpt = ckpt_dir.is_some()
+                && ckpt_every > 0
+                && (step.is_multiple_of(ckpt_every) || step == hook_steps);
+            let do_eval =
+                !hook_tokens.is_empty() && (step.is_multiple_of(eval_every) || step == hook_steps);
+            if do_ckpt || do_eval || log_interval == 0 || step.is_multiple_of(log_interval.max(1)) {
+                eprintln!(
+                    "[long] step {step}/{hook_steps}  {since:.2} s/step (avg {avg:.2})  elapsed {:.0}s",
+                    now.duration_since(t0).as_secs_f64()
+                );
+            }
+            if do_ckpt {
+                let dir = ckpt_dir.as_ref().unwrap();
+                let path = Path::new(dir).join(format!("step_{step}.latent"));
+                let tmp = Path::new(dir).join(format!("step_{step}.latent.tmp"));
+                match save_latent(model, &tmp).and_then(|_| fs::rename(&tmp, &path)) {
+                    Ok(()) => eprintln!("[long] saved {}", path.display()),
+                    Err(e) => eprintln!("[long] checkpoint save failed: {e}"),
+                }
+            }
+            if do_eval {
+                let mut deployed = model.deep_clone();
+                if !hook_identity {
+                    deployed.quantize_ternary_with_config(&hook_quant);
+                }
+                let te = std::time::Instant::now();
+                let (ppl, acc, agree) =
+                    eval_heldout(&mut deployed, &mut hook_teacher, &hook_tokens, hook_ctx);
+                eprintln!(
+                    "[long] eval step {step}: held-out ppl {ppl:.2}  next-token top-1 {:.1}%  teacher top-1 agreement {:.1}%  ({} tokens, {:.1}s)",
+                    acc * 100.0,
+                    agree * 100.0,
+                    hook_tokens.len(),
+                    te.elapsed().as_secs_f64()
+                );
+            }
+            let _ = io::stderr().flush();
+        }));
+    }
     let (train_start, train_end) = if let Some(path) = &load_latent_path {
         // Evaluate a previously trained checkpoint without re-running QAT.
         load_latent(&mut qat.model, Path::new(path))
