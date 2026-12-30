@@ -1582,8 +1582,12 @@ pub struct QATModel {
     /// Optional observer invoked after every optimizer step with the 1-based
     /// step number and the current latent (un-deployed) model. Used by the
     /// benchmark harness for periodic latent checkpointing / held-out eval.
-    pub step_hook: Option<Box<dyn FnMut(usize, &Model)>>,
+    pub step_hook: Option<StepHook>,
 }
+
+/// Observer invoked after every optimizer step with the 1-based step number
+/// and the current latent (un-deployed) model.
+pub type StepHook = Box<dyn FnMut(usize, &Model)>;
 
 impl QATModel {
     pub fn new(model: Model, config: QATConfig) -> Self {
