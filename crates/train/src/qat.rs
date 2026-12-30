@@ -1576,6 +1576,12 @@ fn cached_teacher_forward(
 pub struct QATModel {
     pub config: QATConfig,
     pub model: Model,
+    /// Optional explicit frozen FP32 teacher. When `None`, `train()` clones
+    /// `self.model` at the start of training. Set this via
+    /// [`with_teacher`](Self::with_teacher) when warm-starting `self.model`
+    /// from latent weights so distillation still targets the original FP32
+    /// teacher rather than the drifted unquantized latent weights.
+    pub teacher: Option<Model>,
     /// Eval-window (MSE, top-1) history from the most recent [`train`](Self::train)
     /// call, one entry per logged step when an eval window is configured.
     pub eval_trace: Vec<(usize, f32, f32)>,
@@ -1598,9 +1604,22 @@ impl QATModel {
         Self {
             config,
             model,
+            teacher: None,
             eval_trace: Vec::new(),
             step_hook: None,
         }
+    }
+
+    /// Supply an explicit frozen FP32 teacher model for distillation.
+    /// Required when `self.model` is warm-started from a latent QAT checkpoint
+    /// whose unquantized weights have drifted from the original FP32 model.
+    pub fn with_teacher(mut self, teacher: Model) -> Self {
+        assert!(
+            !teacher.config.sub_ln,
+            "QAT teacher requires sub_ln = false (the FP32 teacher graph has no SubLN)"
+        );
+        self.teacher = Some(teacher);
+        self
     }
 
     /// End-to-end STE-QAT. Computes frozen FP32 teacher logits for `windows`
@@ -1623,7 +1642,10 @@ impl QATModel {
         // `self.model` is the training model; forward it through a deep copy so
         // the teacher can't converge toward the student. `clear_cache` guards
         // against stale KV between windows (cache is shared inside the model).
-        let mut frozen = self.model.deep_clone();
+        let mut frozen = match &self.teacher {
+            Some(teacher) => teacher.deep_clone(),
+            None => self.model.deep_clone(),
+        };
         let cache_limit = self.config.teacher_cache_entries;
         let mut teacher_cache: HashMap<Vec<u32>, Tensor> = HashMap::new();
         let mut rng = crate::training::SeededRng::new(0xC0FFEE);
@@ -3385,6 +3407,42 @@ mod tests {
         assert!(
             bitnet_mse < legacy_mse,
             "BitNet+Adam ternary QAT must beat the legacy absmax/SGD recipe: legacy {legacy_mse:.6} vs bitnet {bitnet_mse:.6}"
+        );
+    }
+
+    #[test]
+    fn with_teacher_distills_explicit_teacher_not_warm_started_latent() {
+        let config = bitllm_runtime::config::ModelConfig::tiny_test();
+        let windows = vec![vec![1, 2, 3, 4, 5, 6, 7, 8]];
+        let eval_window = vec![1, 2, 3, 4, 5, 6, 7, 8];
+
+        let mut fp32_teacher = random_model(&config, 11);
+        fp32_teacher.clear_cache();
+        let target_logits = fp32_teacher.forward(&eval_window);
+
+        let quant = QuantConfig::ternary_bitnet_grouped(8).without_a8();
+        let cfg = QATConfig::new()
+            .with_quant(quant)
+            .with_lr(0.02)
+            .with_steps(40)
+            .with_optimizer(Optimizer::adam());
+
+        // Warm-started student starts from a different latent weight set (seed 99).
+        let mut with_explicit = QATModel::new(random_model(&config, 99), cfg.clone())
+            .with_teacher(random_model(&config, 11));
+        with_explicit.train(&windows);
+        let mut dep_explicit = with_explicit.deploy();
+        let mse_explicit = deployed_mse(&mut dep_explicit, &eval_window, &target_logits);
+
+        // Without `with_teacher`, the trainer clones the student (seed 99) as teacher.
+        let mut without_explicit = QATModel::new(random_model(&config, 99), cfg);
+        without_explicit.train(&windows);
+        let mut dep_implicit = without_explicit.deploy();
+        let mse_implicit = deployed_mse(&mut dep_implicit, &eval_window, &target_logits);
+
+        assert!(
+            mse_explicit < mse_implicit * 0.5,
+            "with_teacher must distill toward explicit FP32 teacher (mse {mse_explicit:.6}) rather than drifted student (mse {mse_implicit:.6})"
         );
     }
 }
